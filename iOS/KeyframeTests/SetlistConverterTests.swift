@@ -195,6 +195,23 @@ final class SetlistConverterTests: XCTestCase {
         XCTAssertTrue(try problems(Element(name: "A", channel: "Empty")).first?.contains("no instrument") == true)
     }
 
+    func testSilenceIsReported() throws {
+        func problems(_ songs: [LibrarySong], _ template: Session? = nil) -> [String] {
+            SetlistConverter.problems(in: convert(songs, template: template).session, expected: [:], installed: ["aumu/keys/Test", "aumu/str1/Test"])
+        }
+        var template = template
+        XCTAssertEqual(problems([try song()]), [])
+        template.channels = [keys]
+        let piano = [Element(name: "Piano", channel: "Keys")]
+        // One silent section is a choice, but a silent song is not
+        let one = try song(elements: piano, sections: [section("Verse", ["Piano": 1]), section("End", [:])])
+        XCTAssertEqual(problems([one], template), [])
+        let none = try song(elements: piano, sections: [section("Verse", ["Piano": 0])])
+        XCTAssertEqual(problems([none], template).count, 1)
+        template.channels = []
+        XCTAssertEqual(problems([try song()], template).count, 1)
+    }
+
     func testElementsOnOneChannelUseTheLouderLevel() throws {
         let song = try song(
             elements: [Element(name: "Soft", channel: "Keys"), Element(name: "Loud", channel: "Keys")],

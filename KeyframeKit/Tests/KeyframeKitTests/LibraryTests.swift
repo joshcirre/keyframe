@@ -36,7 +36,7 @@ final class LibraryTests: XCTestCase {
 
     private let song = """
     {"title": "Holy Forever", "key": "Bb", "bpm": 72,
-     "elements": [{"name": "Pad", "plugin": "aumu/pad1/Test", "bloomPart": "pad"}, {"name": "Guitar", "channel": "guitar"}],
+     "elements": [{"name": "Pad", "plugin": "aumu/pad1/Test"}, {"name": "Guitar", "channel": "guitar"}],
      "sections": [{"name": "Verse", "chords": ["Bb", "Gm7", "Eb/G"], "bars": 8, "fadeSeconds": 4,
                    "elements": [{"element": "Pad", "level": 0.5}, {"element": "Guitar", "level": 1}]}]}
     """
@@ -176,6 +176,21 @@ final class LibraryTests: XCTestCase {
         }
         XCTAssertTrue(report([Element(name: "A", plugin: pad.id)]).warnings.contains { $0.hasSuffix("uses: Keys, Empty, Only hall.") })
         XCTAssertFalse(report(nil).warnings.contains { $0.contains("Silent") })
+        XCTAssertTrue(report([Element(name: "A", plugin: pad.id, bloomPart: .pad)]).problems.first?.contains("Bloom") == true)
+    }
+
+    /// The channels in a report are the open ones, which may not be those of the setlist.
+    func testTheReceiptCountsOnceASetlistHasArrived() throws {
+        try call("save_song", #"{"title": "Song", "key": "G", "bpm": 70, "elements": [{"name": "Piano", "channel": "Keys"}]}"#)
+        try call("save_setlist", #"{"name": "Sunday", "songs": [{"song": "Song"}]}"#)
+        try publishIPad()
+        XCTAssertEqual(try call("check_setlist", #"{"setlist": "Sunday"}"#)["isReady"] as? Bool, false)
+
+        let setlist = try library.setlists().items[0]
+        var device = try library.devices().items[0]
+        device.receipts = [SetlistReceipt(setlistID: setlist.id, revision: try setlist.revision(songs: library.songs().items), receivedAt: Date(), sessionName: "Sunday")]
+        try library.save(device)
+        XCTAssertEqual(try call("check_setlist", #"{"setlist": "Sunday"}"#)["isReady"] as? Bool, true)
     }
 
     func testOldPluginListIsNotTrusted() throws {

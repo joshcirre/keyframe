@@ -46,20 +46,21 @@ public struct Readiness: Codable, Equatable {
             problems.append("No iPad has sent its plugin list, so plugins and channels cannot be checked.")
         }
 
+        let receipt = device?.receipts?.first { $0.setlistID == setlist.id }
+        let hasArrived = receipt != nil && receipt?.isDeleted != true && receipt?.revision == (try? setlist.revision(songs: songs))
         let reports = setlist.items.map { item in
             guard let song = songs.first(where: { $0.id == item.songID }) else {
                 return SongReport(title: "Missing song", problems: ["This song was deleted or cannot be read."], warnings: [])
             }
-            return Self.check(song, item: item, device: device)
+            return Self.check(song, item: item, device: device, hasArrived: hasArrived)
         }
 
         let ready = reports.filter(\.problems.isEmpty).count
-        let receipt = device?.receipts?.first { $0.setlistID == setlist.id }
         if receipt?.isDeleted == true {
             delivery = .deleted
             problems.append("Its session was deleted on the iPad. To send it again, change something in the setlist, such as its notes.")
-        } else if let receipt {
-            delivery = receipt.revision == (try? setlist.revision(songs: songs)) ? .upToDate : .outdated
+        } else if receipt != nil {
+            delivery = hasArrived ? .upToDate : .outdated
         } else {
             delivery = .notReceived
         }
@@ -83,7 +84,9 @@ public struct Readiness: Codable, Equatable {
         return device.plugins.first { $0.id == first }?.kind == .effect
     }
 
-    private static func check(_ song: LibrarySong, item: SetlistItem, device: DeviceInventory?) -> SongReport {
+    /// - Parameter hasArrived: The iPad has its own session for this version, and its receipt says
+    ///   what is wrong with the channels there. The ones that are open now may be others.
+    private static func check(_ song: LibrarySong, item: SetlistItem, device: DeviceInventory?, hasArrived: Bool) -> SongReport {
         var problems: [String] = []
         var warnings: [String] = []
 
@@ -95,11 +98,14 @@ public struct Readiness: Codable, Equatable {
             if element.plugin == nil && element.channel == nil {
                 problems.append("\"\(element.name)\" has no plugin or channel.")
             }
+            if element.bloomPart != nil {
+                problems.append("Keyframe cannot be played by Bloom yet, so nothing plays \"\(element.name)\". Leave out bloomPart if the performer plays it.")
+            }
             guard let device else { continue }
             if let plugin = element.plugin, !device.plugins.contains(where: { $0.id == plugin }) {
                 problems.append("\"\(element.name)\" needs \(plugin), which is not on \(device.name).")
             }
-            if let channel = element.channel {
+            if let channel = element.channel, !hasArrived {
                 let matches = device.channels.filter { $0.name.caseInsensitiveCompare(channel) == .orderedSame }
                 if matches.count != 1 {
                     let reason = matches.isEmpty ? "does not exist" : "is the name of \(matches.count) channels"
@@ -115,7 +121,9 @@ public struct Readiness: Codable, Equatable {
             let silent = device.channels.filter { channel in
                 channel.kind == .instrument && !elements.contains { element in
                     if let name = element.channel { return name.caseInsensitiveCompare(channel.name) == .orderedSame }
+                    // With the plugin on several channels, the iPad adds a new one
                     return element.plugin != nil && element.plugin == channel.plugins.first
+                        && device.channels.filter { $0.kind == .instrument && $0.plugins.first == element.plugin }.count == 1
                 }
             }
             if !silent.isEmpty {
@@ -129,9 +137,9 @@ public struct Readiness: Codable, Equatable {
         for section in sections where hasBloom && (section.chords ?? []).isEmpty {
             warnings.append("Section \"\(section.name)\" has no chords for Bloom.")
         }
-        let used = Set(sections.flatMap { ($0.elements ?? []).map(\.element) })
+        let used = Set(sections.flatMap { ($0.elements ?? []).filter { $0.level > 0 }.map(\.element) })
         for element in elements where !sections.isEmpty && !used.contains(element.name) {
-            warnings.append("\"\(element.name)\" is not used in any section.")
+            warnings.append("\"\(element.name)\" is not heard in any section.")
         }
         return SongReport(title: song.title, problems: problems, warnings: warnings)
     }

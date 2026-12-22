@@ -240,7 +240,7 @@ extension Tool {
         Tool(name: "sync_ipad", summary: "Sends every setlist and gets the plugin list, over iCloud and to paired iPads nearby. For nearby, Keyframe must be open on the iPad.", effect: .syncs, fields: []) { library, _ in
             var result: JSONObject = [:]
             // Fails here if a file cannot be read, because then nothing can be sent either way
-            _ = try library.package(macName: macName)
+            _ = try library.locked { try library.package(macName: macName) }
 
             let pairings = PairingStore.standard(for: library)
             if try pairings.all().isEmpty {

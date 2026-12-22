@@ -18,6 +18,8 @@ final class SetlistReceiver {
         var sessionModifiedAt: Date
         var problems: [String]
         var presetIDs: [UUID]
+        /// Names of the channels that were heard, by id.
+        var channelNames: [UUID: String]
 
         var id: UUID { sessionID }
     }
@@ -43,12 +45,39 @@ final class SetlistReceiver {
         return state.received.reversed().filter { sessionIDs.contains($0.sessionID) }
     }
 
+    /// What cannot be heard in each session as it is now. Set by `checkedReceipts`.
+    private(set) var sessionProblems: [UUID: [String]] = [:]
+
+    /// The receipts, with what is wrong with the sessions now.
+    func checkedReceipts(plugins: [DeviceInventory.Plugin]) async -> [SetlistReceipt] {
+        let work = latest.values.compactMap { received in session(of: received).map { (received, $0) } }
+        let problems = try? await queue.run {
+            let installed = Set(plugins.map(\.id))
+            return Dictionary(uniqueKeysWithValues: work.map { received, session in
+                (received.sessionID, SetlistConverter.problems(in: session, expected: received.channelNames, installed: installed))
+            })
+        }
+        sessionProblems = problems ?? [:]
+        let sessionIDs = latest.mapValues(\.sessionID)
+        return receipts.map { receipt in
+            var receipt = receipt
+            let found = sessionIDs[receipt.setlistID].flatMap { sessionProblems[$0] } ?? []
+            receipt.problems = (receipt.problems ?? []) + found
+            return receipt
+        }
+    }
+
+    /// As it is now, also if it is open and was not saved yet.
+    private func session(of received: Received) -> Session? {
+        guard let saved = store.savedSessions.first(where: { $0.id == received.sessionID }) else { return nil }
+        return saved.id == store.currentSession.id ? store.currentSession : saved
+    }
+
     /// With what the performer did to the sessions since they arrived.
     var receipts: [SetlistReceipt] {
         latest.values.map { received in
             var receipt = received.receipt
-            if let saved = store.savedSessions.first(where: { $0.id == received.sessionID }) {
-                let session = saved.id == store.currentSession.id ? store.currentSession : saved
+            if let session = session(of: received) {
                 receipt.removedPresets = Set(received.presetIDs).subtracting(session.songs.map(\.id)).count
             } else {
                 receipt.isDeleted = true
@@ -111,7 +140,11 @@ final class SetlistReceiver {
         let changed = try await queue.run {
             try package.setlists
                 .filter { ($0.date ?? firstDay) >= firstDay }
-                .map { (setlist: $0, revision: try $0.revision(songs: package.songs)) }
+                .map { setlist in
+                    // One that is too large is refused below, and takes long to go through
+                    let isTooLarge = setlist.presetCount(songs: package.songs) > LibrarySetlist.maximumPresetCount
+                    return (setlist: setlist, revision: isTooLarge ? "" : try setlist.revision(songs: package.songs))
+                }
                 .filter { known[$0.setlist.id] != $0.revision }
         }
 
@@ -127,8 +160,8 @@ final class SetlistReceiver {
             }
         }
 
-        // A Mac with a clock that is ahead must not block what it sends after that is fixed
-        state.packageDates[package.macID] = min(package.sentAt, now)
+        // A Mac makes every date later than the one before, even if its clock is wrong
+        state.packageDates[package.macID] = package.sentAt
         if failures.isEmpty {
             state.lastSync = now
             state.lastRoute = route
@@ -150,7 +183,7 @@ final class SetlistReceiver {
     ) async throws {
         let template = store.currentSession
         let file = packageFile(setlistID: setlist.id, revision: revision)
-        let result = try await queue.run {
+        let (result, heard) = try await queue.run {
             try setlist.validate(songs: package.songs)
             // Chords, fades and notes are not in the session, so keep them for when they can be used
             let songIDs = Set(setlist.items.map(\.songID))
@@ -159,7 +192,9 @@ final class SetlistReceiver {
             source.songs.removeAll { !songIDs.contains($0.id) }
             try Self.write(source, to: file)
 
-            return SetlistConverter.convert(setlist, songs: package.songs, template: template, plugins: plugins)
+            let result = SetlistConverter.convert(setlist, songs: package.songs, template: template, plugins: plugins)
+            let heard = SetlistConverter.heardChannels(in: result.session).reduce(into: Set<UUID>()) { $0.formUnion($1.channelIDs) }
+            return (result, heard)
         }
 
         // Nothing may wait between this choice and the import, or the performer could open the old session
@@ -192,7 +227,8 @@ final class SetlistReceiver {
             sessionID: session.id,
             sessionModifiedAt: session.modifiedAt,
             problems: result.problems,
-            presetIDs: session.songs.map(\.id)
+            presetIDs: session.songs.map(\.id),
+            channelNames: Dictionary(uniqueKeysWithValues: session.channels.filter { heard.contains($0.id) }.map { ($0.id, $0.name) })
         ))
         arrivals.removeAll { $0 == session.name }
         arrivals.append(session.name)

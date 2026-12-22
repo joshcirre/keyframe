@@ -230,6 +230,58 @@ struct SetlistConverter {
     }
 }
 
+// MARK: - Checking
+
+extension SetlistConverter {
+    /// What cannot be heard in a received session as it is now. The performer may have changed it,
+    /// or removed a plugin from the iPad, since it arrived.
+    /// - Parameter expected: Names of the channels that were used when it arrived, by id.
+    static func problems(in session: Session, expected: [UUID: String], installed: Set<String>) -> [String] {
+        var problems: [String] = []
+        let channelIDs = Set(session.channels.map(\.id))
+        for (id, name) in expected.sorted(by: { $0.value < $1.value }) where !channelIDs.contains(id) {
+            problems.append("The channel \"\(name)\" was removed.")
+        }
+
+        let heard = heardChannels(in: session)
+        for channel in session.channels where channel.kind == .instrument && heard.contains(where: { $0.channelIDs.contains(channel.id) }) {
+            if let instrument = channel.instrument {
+                if !installed.contains(instrument.inventoryID) {
+                    problems.append("The channel \"\(channel.name)\" needs \(instrument.name), which is not on this iPad.")
+                }
+            } else {
+                problems.append("The channel \"\(channel.name)\" has no instrument.")
+            }
+            if channel.midiSourceName == "__none__" {
+                problems.append("The channel \"\(channel.name)\" gets no notes, because its MIDI input is NONE.")
+            }
+        }
+        for song in heard where song.channelIDs.isEmpty {
+            problems.append("\(song.name) has no sound in any section.")
+        }
+        return problems
+    }
+
+    /// Channels that are on in at least one preset of each song.
+    static func heardChannels(in session: Session) -> [(name: String, channelIDs: Set<UUID>)] {
+        var songs: [(name: String, channelIDs: Set<UUID>)] = []
+        for preset in session.songs {
+            let states = Dictionary(preset.channelStates.map { ($0.channelId, $0) }, uniquingKeysWith: { $1 })
+            let heard = session.channels.filter { channel in
+                let state = states[channel.id]
+                return !(state?.muted ?? channel.isMuted) && (state?.volume ?? channel.volume) > 0
+            }.map(\.id)
+            let name = preset.songName ?? preset.name
+            if let index = songs.firstIndex(where: { $0.name == name }) {
+                songs[index].channelIDs.formUnion(heard)
+            } else {
+                songs.append((name, Set(heard)))
+            }
+        }
+        return songs
+    }
+}
+
 extension PluginConfiguration {
     /// What a Mac calls this plugin.
     var inventoryID: String {

@@ -191,7 +191,7 @@ struct MacSyncSection: View {
                             }
                         }
 
-                        ForEach(received.problems, id: \.self) { note($0, color: TEColors.red) }
+                        ForEach(received.problems + (sync.receiver.sessionProblems[received.sessionID] ?? []), id: \.self) { note($0, color: TEColors.red) }
                     }
                 }
             }

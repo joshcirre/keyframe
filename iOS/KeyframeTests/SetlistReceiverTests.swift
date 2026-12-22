@@ -107,6 +107,11 @@ final class SetlistReceiverTests: XCTestCase {
         XCTAssertEqual(store.savedSessions.count, 1)
     }
 
+    func testOlderPackageFromAClockThatIsAheadIsIgnored() async throws {
+        sentAt = Date(timeIntervalSinceNow: 5000)
+        try await testOlderPackageThatArrivesLateIsIgnored()
+    }
+
     func testOlderPackageThatArrivesLateIsIgnored() async throws {
         let old = package()
         song.bpm = 80
@@ -163,6 +168,39 @@ final class SetlistReceiverTests: XCTestCase {
         XCTAssertEqual(store.currentSession, open)
         XCTAssertEqual(store.savedSessions.map(\.name), ["Sunday", "Sunday (2)"])
         XCTAssertEqual(store.savedSessions.map { $0.songs[0].bpm }, [68, 80])
+    }
+
+    func testReceiptSaysWhatCannotBeHeardNow() async throws {
+        let plugin = DeviceInventory.Plugin(id: "aumu/pad1/Test", name: "Dreamy Pad", manufacturer: "Test", kind: .instrument)
+        func problems(_ plugins: [DeviceInventory.Plugin]) async -> [String] {
+            await receiver.checkedReceipts(plugins: plugins).first?.problems ?? ["No receipt"]
+        }
+        func assertProblem(_ text: String, _ plugins: [DeviceInventory.Plugin], line: UInt = #line) async {
+            let problems = await problems(plugins)
+            XCTAssertTrue(problems.contains { $0.contains(text) }, "\(problems)", line: line)
+        }
+        song.elements = [Element(name: "Pad", plugin: plugin.id)]
+        try await receiver.receive(package(), over: .nearby) { [plugin] }
+        var found = await problems([plugin])
+        XCTAssertEqual(found, [])
+
+        // Removed from the iPad
+        await assertProblem("not on this iPad", [])
+        let imported = store.savedSessions[0]
+        store.savedSessions[0].channels[1].midiSourceName = "__none__"
+        await assertProblem("gets no notes", [plugin])
+        store.savedSessions[0].channels[1].instrument = nil
+        await assertProblem("no instrument", [plugin])
+        XCTAssertEqual(receiver.sessionProblems[imported.id]?.isEmpty, false)
+        store.savedSessions[0].channels.removeAll()
+        await assertProblem("\"Dreamy Pad\" was removed", [plugin])
+        await assertProblem("no sound", [plugin])
+
+        // Another open session does not matter
+        store.savedSessions[0] = imported
+        store.currentSession.channels = []
+        found = await problems([plugin])
+        XCTAssertEqual(found, [])
     }
 
     func testRemovedPresetsAreReported() async throws {

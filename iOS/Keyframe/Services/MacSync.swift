@@ -173,10 +173,15 @@ final class MacSync {
 
     private func inventory() async -> DeviceInventory {
         let plugins = await installedPlugins()
+        let receipts = await receiver.checkedReceipts(plugins: plugins)
+        // Always later than the one before, also after the clock was set back
+        let key = "macSyncLastPublished"
+        let publishedAt = Date().after(UserDefaults.standard.object(forKey: key) as? Date)
+        UserDefaults.standard.set(publishedAt, forKey: key)
         return DeviceInventory(
             id: deviceID,
             name: UIDevice.current.name,
-            publishedAt: Date(),
+            publishedAt: publishedAt,
             plugins: plugins,
             channels: store.currentSession.channels.map { channel in
                 .init(
@@ -185,7 +190,7 @@ final class MacSync {
                     kind: channel.kind == .instrument ? .instrument : .audioInput
                 )
             },
-            receipts: receiver.receipts
+            receipts: receipts
         )
     }
 

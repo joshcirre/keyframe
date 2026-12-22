@@ -81,39 +81,57 @@ extension LibrarySetlist {
     }
 }
 
+extension Date {
+    /// This date, or just after `previous` if that is later.
+    public func after(_ previous: Date?) -> Date {
+        // More than the thousandths of a second that are kept
+        previous.map { max(self, $0 + 0.002) } ?? self
+    }
+}
+
 extension Library {
     private struct Mac: Codable {
         var formatVersion = libraryFormatVersion
         var id = UUID()
+        var lastSentAt: Date?
     }
+
+    private var macFile: URL { directory.appending(path: "Mac.json") }
 
     /// Identifies this library to an iPad. Made on first use.
     public func macID() throws -> UUID {
-        let file = directory.appending(path: "Mac.json")
-        if let data = try? Data(contentsOf: file) {
-            let mac: Mac = try Self.decode(data)
-            return mac.id
-        }
+        try mac().id
+    }
+
+    private func mac() throws -> Mac {
+        let file = macFile
+        if let data = try? Data(contentsOf: file) { return try Self.decode(data) }
         let mac = Mac()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         do {
             try Self.encode(mac).write(to: file, options: .withoutOverwriting)
-            return mac.id
+            return mac
         } catch CocoaError.fileWriteFileExists {
             // Another process was first
-            let mac: Mac = try Self.decode(Data(contentsOf: file))
-            return mac.id
+            return try Self.decode(Data(contentsOf: file))
         }
     }
 
     /// Fails if any file cannot be read, so that an iPad never takes part of a library for all of it.
+    /// Call it inside `locked`, or it could mix songs from before and after a change.
     public func package(macName: String) throws -> SetlistPackage {
         let songs = try songs(), setlists = try setlists()
         let problems = songs.problems + setlists.problems
         guard problems.isEmpty else {
             throw LibraryError("Some files cannot be read: \(problems.joined(separator: "; "))")
         }
-        return SetlistPackage(macID: try macID(), macName: macName, songs: songs.items, setlists: setlists.items)
+        // Always later than the one before, also after the clock was set back, so that an iPad
+        // can tell which is newer when they come in different ways
+        var mac = try mac()
+        let sentAt = Date().after(mac.lastSentAt)
+        mac.lastSentAt = sentAt
+        try Self.encode(mac).write(to: macFile, options: .atomic)
+        return SetlistPackage(macID: mac.id, macName: macName, sentAt: sentAt, songs: songs.items, setlists: setlists.items)
     }
 
     /// Takes a report from iCloud, unless a newer one is here already.

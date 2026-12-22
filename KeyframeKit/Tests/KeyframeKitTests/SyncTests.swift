@@ -170,6 +170,37 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(count, 0)
     }
 
+    /// MIDI arrives on the main thread of the iPad, so a request must not be read there.
+    func testRequestsAreReadOffTheMainThread() async throws {
+        let key = PairingCode().key
+        let listener = try NWListener(using: .nearby(keys: [("test", key)]))
+        defer { listener.cancel() }
+        let accepted = AsyncStream<NWConnection> { continuation in
+            listener.newConnectionHandler = { continuation.yield($0) }
+        }
+        listener.start(queue: .global())
+        for _ in 0..<200 where (listener.port?.rawValue ?? 0) == 0 { try await Task.sleep(for: .milliseconds(10)) }
+
+        let client = NWConnection(to: .hostPort(host: "127.0.0.1", port: try XCTUnwrap(listener.port)), using: .nearby(keys: [("test", key)]))
+        defer { client.cancel() }
+        async let opened: Void = client.open(on: .global())
+        var incoming = accepted.makeAsyncIterator()
+        let next = await incoming.next()
+        let server = try XCTUnwrap(next)
+        defer { server.cancel() }
+        try await server.open(on: .global())
+        try await opened
+        try await client.sendRequest(NearbyRequest(macID: UUID(), macName: "Studio"), key: key)
+
+        let wasOnMain = OSAllocatedUnfairLock(initialState: true)
+        // This test is on the main actor, as the host is. The key is asked for after decoding.
+        _ = try await server.receiveRequest { @Sendable _ in
+            wasOnMain.withLock { $0 = pthread_main_np() != 0 }
+            return key
+        }
+        XCTAssertFalse(wasOnMain.withLock { $0 })
+    }
+
     func testConnectionsThatSayNothingAreLimited() async throws {
         let host = makeHost()
         host.start()
@@ -202,6 +233,23 @@ final class SyncTests: XCTestCase {
         _ = try await client.pair(code: host.beginPairing(), with: endpoint(of: host))
         try await client.sync(with: endpoint(of: host), pairing: macPairings.all()[0])
         XCTAssertEqual(try library.devices().items.map(\.name), ["Stage iPad"])
+    }
+
+    /// An iPad gets them over two routes, so the date alone has to tell which is newer.
+    func testEveryPackageIsLaterThanTheOneBefore() throws {
+        let file = library.directory.appending(path: "Mac.json")
+        let id = try library.macID()
+        // The clock was an hour ahead and has been set right
+        let ahead = Date(timeIntervalSinceNow: 3600)
+        let text = "{\"formatVersion\": 1, \"id\": \"\(id)\", \"lastSentAt\": \"\(ahead.formatted(.iso8601))\"}"
+        try Data(text.utf8).write(to: file)
+        var last = ahead - 1
+        for _ in 0..<20 {
+            let package: SetlistPackage = try Library.decode(Library.encode(library.package(macName: "Studio")))
+            XCTAssertGreaterThan(package.sentAt, last)
+            XCTAssertEqual(package.macID, id)
+            last = package.sentAt
+        }
     }
 
     func testReportsInTheSameSecondAreToldApart() throws {

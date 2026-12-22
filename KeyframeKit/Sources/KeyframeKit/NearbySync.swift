@@ -40,13 +40,13 @@ extension NWConnection {
         try await sendBody(Data(HMAC<SHA256>.authenticationCode(for: body, using: key)) + body)
     }
 
+    /// Not on the main actor, because a large request would delay MIDI there.
     /// - Parameter key: The key this request has to be signed with, if there is one.
-    @MainActor
-    func receiveRequest(key: (NearbyRequest) throws -> SymmetricKey?) async throws -> NearbyRequest {
+    func receiveRequest(key: (NearbyRequest) async throws -> SymmetricKey?) async throws -> NearbyRequest {
         let message = try await receiveBody()
         let signature = message.prefix(SHA256.byteCount), body = message.dropFirst(SHA256.byteCount)
         let request: NearbyRequest = try Library.decode(Data(body))
-        guard let key = try key(request), HMAC<SHA256>.isValidAuthenticationCode(signature, authenticating: body, using: key) else {
+        guard let key = try await key(request), HMAC<SHA256>.isValidAuthenticationCode(signature, authenticating: body, using: key) else {
             throw LibraryError("The request is not from a paired Mac.")
         }
         return request
@@ -278,8 +278,8 @@ public final class NearbyHost {
 
     /// Looked up when the request is there, because the Mac may have been forgotten or the code
     /// may have run out after it connected.
-    private func key(for request: NearbyRequest) throws -> SymmetricKey? {
-        if request.newSecret != nil { return code?.key }
+    nonisolated private func key(for request: NearbyRequest) async throws -> SymmetricKey? {
+        if request.newSecret != nil { return await code?.key }
         return try pairings.all().first { $0.deviceID == request.macID }?.key
     }
 
@@ -287,6 +287,8 @@ public final class NearbyHost {
         var response = NearbyResponse(deviceID: deviceID, deviceName: deviceName)
         do {
             if let secret = request.newSecret {
+                // Another Mac may have used it while this request was checked
+                guard code != nil else { throw LibraryError("The pairing code is no longer valid.") }
                 guard secret.count == 32 else { throw LibraryError("The pairing request is not valid.") }
                 try pairings.add(Pairing(deviceID: request.macID, name: request.macName, secret: secret))
                 endPairing()
@@ -353,12 +355,12 @@ public struct NearbyClient: Sendable {
     }
 
     func sync(with endpoint: NWEndpoint, pairing: Pairing) async throws {
-        let request = NearbyRequest(macID: try library.macID(), macName: macName, package: try library.package(macName: macName))
+        let request = NearbyRequest(macID: try library.macID(), macName: macName, package: try library.locked { try library.package(macName: macName) })
         let response = try await exchange(request, with: endpoint, identity: request.macID.uuidString, key: pairing.key)
         guard let inventory = response.inventory, inventory.id == pairing.deviceID else {
             throw LibraryError("\(pairing.name) sent an unexpected answer.")
         }
-        // It comes straight from the iPad, so it is the newest, whatever its clock says
+        // It comes straight from the iPad, so it is the newest
         try library.save(inventory)
     }
 
