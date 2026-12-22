@@ -484,7 +484,8 @@ final class MIDIEngine {
 
     // MARK: - Control Callbacks
 
-    @ObservationIgnored var onSongTrigger: ((Int, Int, String?) -> Void)?       // (note, channel, sourceName) - for triggering songs
+    /// Returns true when a song matched, so the note can be consumed instead of sounding.
+    @ObservationIgnored var onSongTrigger: ((Int, Int, String?) -> Bool)?       // (note, channel, sourceName) - for triggering songs
     @ObservationIgnored var onVolumeNoteControl: ((Int, Int, Int, String?) -> Void)? // (note, velocity, channel, sourceName) - for fader control
     @ObservationIgnored var onFaderControl: ((Int, Int, Int, String?) -> Void)? // (cc, value, channel, sourceName) - for fader control
 
@@ -1403,7 +1404,7 @@ final class MIDIEngine {
 
         // Song trigger callback (checked before instrument routing)
         DispatchQueue.main.async { [weak self] in
-            self?.onSongTrigger?(Int(note), midiChannel, sourceName)
+            _ = self?.onSongTrigger?(Int(note), midiChannel, sourceName)
         }
 
         guard let audioEngine = audioEngine else { return }

@@ -7,6 +7,33 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		0DDF463C0572DE8BBC5B81E3 /* TEDesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002022 /* TEDesignSystem.swift */; };
+		1D9DFCE54D3626104765A480 /* LayoutDebugger.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002023 /* LayoutDebugger.swift */; };
+		212B8D2BB3741F8FE008DC1F /* MacAudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002002 /* MacAudioEngine.swift */; };
+		250CA870C9993BEB32F6BE39 /* PluginWindowManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002012 /* PluginWindowManager.swift */; };
+		287918DF46438D510197E011 /* MacMIDIEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002004 /* MacMIDIEngine.swift */; };
+		2F2C4FAA2AB01119764B99C2 /* MixerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002008 /* MixerView.swift */; };
+		5446DFC4AE4320E922A0F891 /* MacChannelStrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002003 /* MacChannelStrip.swift */; };
+		62157C79C9C193D5B87AC2AF /* MacSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002006 /* MacSession.swift */; };
+		6EEC5EF91A1DAA3AC87F0958 /* MacMIDITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B32D85B642EB78B5B05359E /* MacMIDITests.swift */; };
+		7B44231527813700538FF785 /* SessionRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13F492CE89AEFD9DD0212514 /* SessionRecovery.swift */; };
+		821485B068BAE7D5E765DA10 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002009 /* SettingsView.swift */; };
+		8539BD0BDE214E29D2CF8A6A /* ZoneEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002019 /* ZoneEditorView.swift */; };
+		8864A3C0E7D6D688944CB6A9 /* KeyframeDocument.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002015 /* KeyframeDocument.swift */; };
+		8992F9D18211EE2F1957623A /* ChannelDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002013 /* ChannelDetailView.swift */; };
+		8B0DB05A16C0F99B68634F44 /* KeyframeDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002024 /* KeyframeDiscovery.swift */; };
+		948C6892EED05049D549BCD0 /* MacAudioTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBDC5F90C75153A736846FDE /* MacAudioTests.swift */; };
+		B081547B4D80B9B74644CF4E /* SetlistEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002018 /* SetlistEditorView.swift */; };
+		BB6B2E46032528CBD27F111A /* SetlistView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002017 /* SetlistView.swift */; };
+		C037E12FEB05E15BDCD7E052 /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1B571CD567A5D04BA90558F1 /* Cocoa.framework */; };
+		C83ECFC8985880A0EA6CD7BC /* SessionRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13F492CE89AEFD9DD0212514 /* SessionRecovery.swift */; };
+		D7727D4D9C3085625046E9C5 /* MacDocumentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 680759BD2D1F3AAD9D33EF15 /* MacDocumentTests.swift */; };
+		DEBBA13D6B617A413344BCEB /* SmokeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6FF6F7622AEFEAD007E8839E /* SmokeTests.swift */; };
+		E231AFD36A3C339214E66F22 /* BackingTrackView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002020 /* BackingTrackView.swift */; };
+		EF3E4F6C07DAD13F1E07F1D0 /* SharedTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002007 /* SharedTypes.swift */; };
+		F4169E93D0057FE20598857A /* PresetGridView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002014 /* PresetGridView.swift */; };
+		F4AC2705E08AEF347AE465A4 /* AppearanceManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002021 /* AppearanceManager.swift */; };
+		FCD1DD786448628F1ABB3779 /* MacPluginManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002005 /* MacPluginManager.swift */; };
 		MAC001001 /* KeyframeMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002001 /* KeyframeMacApp.swift */; };
 		MAC001002 /* MacAudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002002 /* MacAudioEngine.swift */; };
 		MAC001003 /* MacChannelStrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002003 /* MacChannelStrip.swift */; };
@@ -33,6 +60,13 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		13F492CE89AEFD9DD0212514 /* SessionRecovery.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SessionRecovery.swift; sourceTree = "<group>"; };
+		1B571CD567A5D04BA90558F1 /* Cocoa.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Cocoa.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX10.15.sdk/System/Library/Frameworks/Cocoa.framework; sourceTree = DEVELOPER_DIR; };
+		3B32D85B642EB78B5B05359E /* MacMIDITests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MacMIDITests.swift; sourceTree = "<group>"; };
+		680759BD2D1F3AAD9D33EF15 /* MacDocumentTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MacDocumentTests.swift; sourceTree = "<group>"; };
+		6FF6F7622AEFEAD007E8839E /* SmokeTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SmokeTests.swift; sourceTree = "<group>"; };
+		D710672A16732C7B056F4DB6 /* KeyframeMacTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = KeyframeMacTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		FBDC5F90C75153A736846FDE /* MacAudioTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MacAudioTests.swift; sourceTree = "<group>"; };
 		MAC002001 /* KeyframeMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyframeMacApp.swift; sourceTree = "<group>"; };
 		MAC002002 /* MacAudioEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacAudioEngine.swift; sourceTree = "<group>"; };
 		MAC002003 /* MacChannelStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacChannelStrip.swift; sourceTree = "<group>"; };
@@ -43,7 +77,6 @@
 		MAC002008 /* MixerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MixerView.swift; sourceTree = "<group>"; };
 		MAC002009 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		MAC002010 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
-		MAC003000 /* KeyframeMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = KeyframeMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		MAC002011 /* KeyframeMac.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = KeyframeMac.entitlements; sourceTree = "<group>"; };
 		MAC002012 /* PluginWindowManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluginWindowManager.swift; sourceTree = "<group>"; };
 		MAC002013 /* ChannelDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelDetailView.swift; sourceTree = "<group>"; };
@@ -59,9 +92,18 @@
 		MAC002023 /* LayoutDebugger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LayoutDebugger.swift; sourceTree = "<group>"; };
 		MAC002024 /* KeyframeDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyframeDiscovery.swift; sourceTree = "<group>"; };
 		MAC002025 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		MAC003000 /* KeyframeMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = KeyframeMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
+		49114C983AAB946E9ACE1523 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C037E12FEB05E15BDCD7E052 /* Cocoa.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		MAC004001 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -72,15 +114,45 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		858CDAF0BEC73A6EA72EDEBF /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				B41B53E16185D753C5796ADC /* OS X */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		B41B53E16185D753C5796ADC /* OS X */ = {
+			isa = PBXGroup;
+			children = (
+				1B571CD567A5D04BA90558F1 /* Cocoa.framework */,
+			);
+			name = "OS X";
+			sourceTree = "<group>";
+		};
+		CA81F83850FE7A79E3324157 /* KeyframeMacTests */ = {
+			isa = PBXGroup;
+			children = (
+				6FF6F7622AEFEAD007E8839E /* SmokeTests.swift */,
+				680759BD2D1F3AAD9D33EF15 /* MacDocumentTests.swift */,
+				3B32D85B642EB78B5B05359E /* MacMIDITests.swift */,
+				FBDC5F90C75153A736846FDE /* MacAudioTests.swift */,
+			);
+			name = KeyframeMacTests;
+			path = KeyframeMacTests;
+			sourceTree = "<group>";
+		};
 		MAC005000 = {
 			isa = PBXGroup;
 			children = (
-				MAC005001 /* KeyframeMac */,
+				MAC005001 /* . */,
 				MAC005005 /* Products */,
+				858CDAF0BEC73A6EA72EDEBF /* Frameworks */,
+				CA81F83850FE7A79E3324157 /* KeyframeMacTests */,
 			);
 			sourceTree = "<group>";
 		};
-		MAC005001 /* KeyframeMac */ = {
+		MAC005001 /* . */ = {
 			isa = PBXGroup;
 			children = (
 				MAC002001 /* KeyframeMacApp.swift */,
@@ -94,23 +166,7 @@
 				MAC002016 /* Info.plist */,
 				MAC002025 /* PrivacyInfo.xcprivacy */,
 			);
-			path = ".";
-			sourceTree = "<group>";
-		};
-		MAC005007 /* Network */ = {
-			isa = PBXGroup;
-			children = (
-				MAC002024 /* KeyframeDiscovery.swift */,
-			);
-			path = Network;
-			sourceTree = "<group>";
-		};
-		MAC005006 /* Debug */ = {
-			isa = PBXGroup;
-			children = (
-				MAC002023 /* LayoutDebugger.swift */,
-			);
-			path = Debug;
+			path = .;
 			sourceTree = "<group>";
 		};
 		MAC005002 /* Engine */ = {
@@ -132,6 +188,7 @@
 				MAC002015 /* KeyframeDocument.swift */,
 				MAC002021 /* AppearanceManager.swift */,
 				MAC002022 /* TEDesignSystem.swift */,
+				13F492CE89AEFD9DD0212514 /* SessionRecovery.swift */,
 			);
 			path = Models;
 			sourceTree = "<group>";
@@ -156,13 +213,47 @@
 			isa = PBXGroup;
 			children = (
 				MAC003000 /* KeyframeMac.app */,
+				D710672A16732C7B056F4DB6 /* KeyframeMacTests.xctest */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		MAC005006 /* Debug */ = {
+			isa = PBXGroup;
+			children = (
+				MAC002023 /* LayoutDebugger.swift */,
+			);
+			path = Debug;
+			sourceTree = "<group>";
+		};
+		MAC005007 /* Network */ = {
+			isa = PBXGroup;
+			children = (
+				MAC002024 /* KeyframeDiscovery.swift */,
+			);
+			path = Network;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
+		AB9520A7F4A31C763779B8E3 /* KeyframeMacTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 681A840F5012084D7881C903 /* Build configuration list for PBXNativeTarget "KeyframeMacTests" */;
+			buildPhases = (
+				FD469961C82B9E7838FF63AC /* Sources */,
+				49114C983AAB946E9ACE1523 /* Frameworks */,
+				E050068C40081F52A27702EC /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = KeyframeMacTests;
+			productName = KeyframeMacTests;
+			productReference = D710672A16732C7B056F4DB6 /* KeyframeMacTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 		MAC006000 /* KeyframeMac */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = MAC008001 /* Build configuration list for PBXNativeTarget "KeyframeMac" */;
@@ -209,11 +300,19 @@
 			projectRoot = "";
 			targets = (
 				MAC006000 /* KeyframeMac */,
+				AB9520A7F4A31C763779B8E3 /* KeyframeMacTests */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		E050068C40081F52A27702EC /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		MAC006002 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -226,6 +325,38 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		FD469961C82B9E7838FF63AC /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				DEBBA13D6B617A413344BCEB /* SmokeTests.swift in Sources */,
+				212B8D2BB3741F8FE008DC1F /* MacAudioEngine.swift in Sources */,
+				5446DFC4AE4320E922A0F891 /* MacChannelStrip.swift in Sources */,
+				287918DF46438D510197E011 /* MacMIDIEngine.swift in Sources */,
+				FCD1DD786448628F1ABB3779 /* MacPluginManager.swift in Sources */,
+				62157C79C9C193D5B87AC2AF /* MacSession.swift in Sources */,
+				EF3E4F6C07DAD13F1E07F1D0 /* SharedTypes.swift in Sources */,
+				2F2C4FAA2AB01119764B99C2 /* MixerView.swift in Sources */,
+				821485B068BAE7D5E765DA10 /* SettingsView.swift in Sources */,
+				250CA870C9993BEB32F6BE39 /* PluginWindowManager.swift in Sources */,
+				8992F9D18211EE2F1957623A /* ChannelDetailView.swift in Sources */,
+				F4169E93D0057FE20598857A /* PresetGridView.swift in Sources */,
+				8864A3C0E7D6D688944CB6A9 /* KeyframeDocument.swift in Sources */,
+				BB6B2E46032528CBD27F111A /* SetlistView.swift in Sources */,
+				B081547B4D80B9B74644CF4E /* SetlistEditorView.swift in Sources */,
+				8539BD0BDE214E29D2CF8A6A /* ZoneEditorView.swift in Sources */,
+				E231AFD36A3C339214E66F22 /* BackingTrackView.swift in Sources */,
+				F4AC2705E08AEF347AE465A4 /* AppearanceManager.swift in Sources */,
+				0DDF463C0572DE8BBC5B81E3 /* TEDesignSystem.swift in Sources */,
+				1D9DFCE54D3626104765A480 /* LayoutDebugger.swift in Sources */,
+				8B0DB05A16C0F99B68634F44 /* KeyframeDiscovery.swift in Sources */,
+				7B44231527813700538FF785 /* SessionRecovery.swift in Sources */,
+				D7727D4D9C3085625046E9C5 /* MacDocumentTests.swift in Sources */,
+				6EEC5EF91A1DAA3AC87F0958 /* MacMIDITests.swift in Sources */,
+				948C6892EED05049D549BCD0 /* MacAudioTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		MAC006001 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -251,12 +382,39 @@
 				MAC001020 /* TEDesignSystem.swift in Sources */,
 				MAC001021 /* LayoutDebugger.swift in Sources */,
 				MAC001022 /* KeyframeDiscovery.swift in Sources */,
+				C83ECFC8985880A0EA6CD7BC /* SessionRecovery.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin XCBuildConfiguration section */
+		2BE6609C03CF30A755039AA6 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.keyframe.mac.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		EBFC74C474BA06BD33188903 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				MACOSX_DEPLOYMENT_TARGET = 14.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.keyframe.mac.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
 		MAC009001 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -434,6 +592,15 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
+		681A840F5012084D7881C903 /* Build configuration list for PBXNativeTarget "KeyframeMacTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2BE6609C03CF30A755039AA6 /* Release */,
+				EBFC74C474BA06BD33188903 /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 		MAC008000 /* Build configuration list for PBXProject "KeyframeMac" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (

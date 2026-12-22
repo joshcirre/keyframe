@@ -8,7 +8,9 @@ class AppDelegate: NSObject, UIApplicationDelegate {
     }
 }
 
+#if !KEYFRAME_TESTS
 @main
+#endif
 struct KeyframeApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
 

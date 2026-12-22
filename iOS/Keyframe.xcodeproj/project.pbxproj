@@ -7,6 +7,30 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		0F6F5A14349558269A78D0AB /* RemoteModeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6061 /* RemoteModeView.swift */; };
+		1E333A432CE090242B81C698 /* AUv3HostManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6043 /* AUv3HostManager.swift */; };
+		2AFF574B9B9930468F7ADB17 /* HostTransportClock.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AE5DADE06A8C2ED5BE19404 /* HostTransportClock.swift */; };
+		2EEFA46DFF244A0DC16E9FD4 /* AppearanceToggleButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6073 /* AppearanceToggleButton.swift */; };
+		393EFBEC99EED5CEBC582A4C /* ChannelDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6031 /* ChannelDetailView.swift */; };
+		3A27183E430ADD281E7392DB /* ScaleEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6020 /* ScaleEngine.swift */; };
+		499E264EE9A6CDCB1B7D6C70 /* PluginBrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6032 /* PluginBrowserView.swift */; };
+		4B17799A1D4A6258116E7701 /* PerformanceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6030 /* PerformanceView.swift */; };
+		4CB5ECE1B8EDA7FA3629298B /* BluetoothMIDIView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6035 /* BluetoothMIDIView.swift */; };
+		4FEFFB04BBB196B5D37EB43D /* AIPresetGeneratorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6072 /* AIPresetGeneratorView.swift */; };
+		507F6F5CB60C96F1DE613D4D /* Constants.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6024 /* Constants.swift */; };
+		51E4E39F70A7197E54A66DB1 /* HostTransportClock.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AE5DADE06A8C2ED5BE19404 /* HostTransportClock.swift */; };
+		522CA16B043BF3238601E48B /* PerformanceSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6034 /* PerformanceSettingsView.swift */; };
+		554984C90D6AE9F3841C98AA /* ChordMapView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6005 /* ChordMapView.swift */; };
+		5B1C60495297E80A8FF5E9DC /* ExternalMIDIMessageEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6036 /* ExternalMIDIMessageEditorView.swift */; };
+		6DCCCACED369753FBD100270 /* PersistenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78E90EC24458D0BF39EDC579 /* PersistenceTests.swift */; };
+		6F62B68A231C9A36C2E4222C /* SessionFileStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 547F6E431F4A3DC2FEA4B3B2 /* SessionFileStore.swift */; };
+		722F212C9B27E58F647A3D3B /* KeyframeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6001 /* KeyframeApp.swift */; };
+		77FD8DE47FE5245C80B762F0 /* ExternalMIDIMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6051 /* ExternalMIDIMessage.swift */; };
+		79981064E639621E21DE2772 /* ModeSelectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6062 /* ModeSelectionView.swift */; };
+		7ED1D83577E52812D8A69325 /* KeyframeRemoteHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6063 /* KeyframeRemoteHost.swift */; };
+		8073B000DC82309441977635 /* ChannelStrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6041 /* ChannelStrip.swift */; };
+		80AD2493619894A815425E1C /* AudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6040 /* AudioEngine.swift */; };
+		813FC7B65A835B1F3472E6C2 /* MIDIEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6042 /* MIDIEngine.swift */; };
 		8A1B2C3D4E5F6001 /* KeyframeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6001 /* KeyframeApp.swift */; };
 		8A1B2C3D4E5F6005 /* ChordMapView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6005 /* ChordMapView.swift */; };
 		8A1B2C3D4E5F600B /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F600B /* Assets.xcassets */; };
@@ -39,9 +63,31 @@
 		8A1B2C3D4E5F6071 /* AIPresetGeneratorService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6071 /* AIPresetGeneratorService.swift */; };
 		8A1B2C3D4E5F6072 /* AIPresetGeneratorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6072 /* AIPresetGeneratorView.swift */; };
 		8A1B2C3D4E5F6073 /* AppearanceToggleButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6073 /* AppearanceToggleButton.swift */; };
+		9122ACDBB579CE23A5D7BA13 /* MIDIRoutingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61D7C33F48D6868035EFBF20 /* MIDIRoutingTests.swift */; };
+		928244F2582282B312ECA2C3 /* ChordEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6021 /* ChordEngine.swift */; };
+		9CFFBDD5E277D675A7FCBFA8 /* PluginCatalogService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6070 /* PluginCatalogService.swift */; };
+		A688852BB479BA6EAF1946CF /* Session.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6050 /* Session.swift */; };
+		B2688EA5548D22E1B6A93FF8 /* AudioRestoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7DF2971A92679AECBC03152 /* AudioRestoreTests.swift */; };
+		B30E4DD75F1093E784DEEAD9 /* ChordMapping.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6023 /* ChordMapping.swift */; };
+		BB8ADBD8A102A8EA1BE42BE3 /* KeyframeRemote.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6060 /* KeyframeRemote.swift */; };
+		BC5E1E24BD7DFA9F635D0DE5 /* PerformanceSongEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6033 /* PerformanceSongEditorView.swift */; };
+		BCE1073125CDA045DD15AA77 /* Song.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6025 /* Song.swift */; };
+		C007085062C50CCACCC35A0C /* SessionFileStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 547F6E431F4A3DC2FEA4B3B2 /* SessionFileStore.swift */; };
+		D2595E91902BFF337CF32E46 /* AIPresetGeneratorService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6071 /* AIPresetGeneratorService.swift */; };
+		D7A2BC27FD86F224D4268E4F /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 67887432FD0B205EE1B73A67 /* Foundation.framework */; };
+		D7F87E74FE4AF70C5E6355BB /* MIDIPreset.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6026 /* MIDIPreset.swift */; };
+		E2CB06F0D5841FDE734B5AC0 /* AppearanceManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6052 /* AppearanceManager.swift */; };
+		F199E8FC67925AC70054FC37 /* SmokeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4BBFC54D608A38668AE0870C /* SmokeTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		4BBFC54D608A38668AE0870C /* SmokeTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SmokeTests.swift; sourceTree = "<group>"; };
+		547F6E431F4A3DC2FEA4B3B2 /* SessionFileStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SessionFileStore.swift; sourceTree = "<group>"; };
+		55ACE33E4E0E3AAA8F331E02 /* KeyframeTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = KeyframeTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		5AE5DADE06A8C2ED5BE19404 /* HostTransportClock.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = HostTransportClock.swift; sourceTree = "<group>"; };
+		61D7C33F48D6868035EFBF20 /* MIDIRoutingTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MIDIRoutingTests.swift; sourceTree = "<group>"; };
+		67887432FD0B205EE1B73A67 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS14.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
+		78E90EC24458D0BF39EDC579 /* PersistenceTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = PersistenceTests.swift; sourceTree = "<group>"; };
 		9A1B2C3D4E5F6001 /* KeyframeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyframeApp.swift; sourceTree = "<group>"; };
 		9A1B2C3D4E5F6005 /* ChordMapView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChordMapView.swift; sourceTree = "<group>"; };
 		9A1B2C3D4E5F600B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -76,10 +122,19 @@
 		9A1B2C3D4E5F6071 /* AIPresetGeneratorService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIPresetGeneratorService.swift; sourceTree = "<group>"; };
 		9A1B2C3D4E5F6072 /* AIPresetGeneratorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIPresetGeneratorView.swift; sourceTree = "<group>"; };
 		9A1B2C3D4E5F6073 /* AppearanceToggleButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceToggleButton.swift; sourceTree = "<group>"; };
+		C7DF2971A92679AECBC03152 /* AudioRestoreTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AudioRestoreTests.swift; sourceTree = "<group>"; };
 		CA1B2C3D4E5F6000 /* Keyframe.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Keyframe.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
+		B5216DF59C292E23EECE5661 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				D7A2BC27FD86F224D4268E4F /* Foundation.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		FA2B2C3D4E5F6001 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -90,12 +145,42 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		3558B1836289AE6E97812169 /* iOS */ = {
+			isa = PBXGroup;
+			children = (
+				67887432FD0B205EE1B73A67 /* Foundation.framework */,
+			);
+			name = iOS;
+			sourceTree = "<group>";
+		};
+		68E5ECD8446FDBAD6E27B941 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				3558B1836289AE6E97812169 /* iOS */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		EAADBF28AE05F15E82ED548A /* KeyframeTests */ = {
+			isa = PBXGroup;
+			children = (
+				4BBFC54D608A38668AE0870C /* SmokeTests.swift */,
+				78E90EC24458D0BF39EDC579 /* PersistenceTests.swift */,
+				61D7C33F48D6868035EFBF20 /* MIDIRoutingTests.swift */,
+				C7DF2971A92679AECBC03152 /* AudioRestoreTests.swift */,
+			);
+			name = KeyframeTests;
+			path = KeyframeTests;
+			sourceTree = "<group>";
+		};
 		GA1B2C3D4E5F6000 = {
 			isa = PBXGroup;
 			children = (
 				GA1B2C3D4E5F6001 /* Keyframe */,
 				GA3B2C3D4E5F6001 /* Shared */,
 				GA4B2C3D4E5F6001 /* Products */,
+				68E5ECD8446FDBAD6E27B941 /* Frameworks */,
+				EAADBF28AE05F15E82ED548A /* KeyframeTests */,
 			);
 			sourceTree = "<group>";
 		};
@@ -141,6 +226,7 @@
 				9A1B2C3D4E5F6052 /* AppearanceManager.swift */,
 				9A1B2C3D4E5F6051 /* ExternalMIDIMessage.swift */,
 				9A1B2C3D4E5F6050 /* Session.swift */,
+				547F6E431F4A3DC2FEA4B3B2 /* SessionFileStore.swift */,
 			);
 			path = Models;
 			sourceTree = "<group>";
@@ -161,6 +247,7 @@
 				9A1B2C3D4E5F6041 /* ChannelStrip.swift */,
 				9A1B2C3D4E5F6042 /* MIDIEngine.swift */,
 				9A1B2C3D4E5F6043 /* AUv3HostManager.swift */,
+				5AE5DADE06A8C2ED5BE19404 /* HostTransportClock.swift */,
 			);
 			path = Engine;
 			sourceTree = "<group>";
@@ -191,6 +278,7 @@
 			isa = PBXGroup;
 			children = (
 				CA1B2C3D4E5F6000 /* Keyframe.app */,
+				55ACE33E4E0E3AAA8F331E02 /* KeyframeTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -198,6 +286,23 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
+		34A21A7227A9CCEA226502FC /* KeyframeTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = E632F92CD4FED5DB8BE74C5A /* Build configuration list for PBXNativeTarget "KeyframeTests" */;
+			buildPhases = (
+				97AB100DE1B3E4AF17E2DB7B /* Sources */,
+				B5216DF59C292E23EECE5661 /* Frameworks */,
+				F714E3EA8F4F3F420A4AA1FF /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = KeyframeTests;
+			productName = KeyframeTests;
+			productReference = 55ACE33E4E0E3AAA8F331E02 /* KeyframeTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 		TA1B2C3D4E5F6000 /* Keyframe */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = XA1B2C3D4E5F6001 /* Build configuration list for PBXNativeTarget "Keyframe" */;
@@ -244,11 +349,19 @@
 			projectRoot = "";
 			targets = (
 				TA1B2C3D4E5F6000 /* Keyframe */,
+				34A21A7227A9CCEA226502FC /* KeyframeTests */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		F714E3EA8F4F3F420A4AA1FF /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		RA1B2C3D4E5F6001 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -261,6 +374,49 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		97AB100DE1B3E4AF17E2DB7B /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F199E8FC67925AC70054FC37 /* SmokeTests.swift in Sources */,
+				554984C90D6AE9F3841C98AA /* ChordMapView.swift in Sources */,
+				4B17799A1D4A6258116E7701 /* PerformanceView.swift in Sources */,
+				393EFBEC99EED5CEBC582A4C /* ChannelDetailView.swift in Sources */,
+				499E264EE9A6CDCB1B7D6C70 /* PluginBrowserView.swift in Sources */,
+				BC5E1E24BD7DFA9F635D0DE5 /* PerformanceSongEditorView.swift in Sources */,
+				522CA16B043BF3238601E48B /* PerformanceSettingsView.swift in Sources */,
+				A688852BB479BA6EAF1946CF /* Session.swift in Sources */,
+				E2CB06F0D5841FDE734B5AC0 /* AppearanceManager.swift in Sources */,
+				80AD2493619894A815425E1C /* AudioEngine.swift in Sources */,
+				8073B000DC82309441977635 /* ChannelStrip.swift in Sources */,
+				813FC7B65A835B1F3472E6C2 /* MIDIEngine.swift in Sources */,
+				1E333A432CE090242B81C698 /* AUv3HostManager.swift in Sources */,
+				3A27183E430ADD281E7392DB /* ScaleEngine.swift in Sources */,
+				928244F2582282B312ECA2C3 /* ChordEngine.swift in Sources */,
+				B30E4DD75F1093E784DEEAD9 /* ChordMapping.swift in Sources */,
+				507F6F5CB60C96F1DE613D4D /* Constants.swift in Sources */,
+				BCE1073125CDA045DD15AA77 /* Song.swift in Sources */,
+				D7F87E74FE4AF70C5E6355BB /* MIDIPreset.swift in Sources */,
+				4CB5ECE1B8EDA7FA3629298B /* BluetoothMIDIView.swift in Sources */,
+				5B1C60495297E80A8FF5E9DC /* ExternalMIDIMessageEditorView.swift in Sources */,
+				77FD8DE47FE5245C80B762F0 /* ExternalMIDIMessage.swift in Sources */,
+				BB8ADBD8A102A8EA1BE42BE3 /* KeyframeRemote.swift in Sources */,
+				7ED1D83577E52812D8A69325 /* KeyframeRemoteHost.swift in Sources */,
+				0F6F5A14349558269A78D0AB /* RemoteModeView.swift in Sources */,
+				79981064E639621E21DE2772 /* ModeSelectionView.swift in Sources */,
+				9CFFBDD5E277D675A7FCBFA8 /* PluginCatalogService.swift in Sources */,
+				D2595E91902BFF337CF32E46 /* AIPresetGeneratorService.swift in Sources */,
+				4FEFFB04BBB196B5D37EB43D /* AIPresetGeneratorView.swift in Sources */,
+				2EEFA46DFF244A0DC16E9FD4 /* AppearanceToggleButton.swift in Sources */,
+				722F212C9B27E58F647A3D3B /* KeyframeApp.swift in Sources */,
+				6F62B68A231C9A36C2E4222C /* SessionFileStore.swift in Sources */,
+				51E4E39F70A7197E54A66DB1 /* HostTransportClock.swift in Sources */,
+				6DCCCACED369753FBD100270 /* PersistenceTests.swift in Sources */,
+				9122ACDBB579CE23A5D7BA13 /* MIDIRoutingTests.swift in Sources */,
+				B2688EA5548D22E1B6A93FF8 /* AudioRestoreTests.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		SA1B2C3D4E5F6001 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -295,12 +451,47 @@
 				8A1B2C3D4E5F6071 /* AIPresetGeneratorService.swift in Sources */,
 				8A1B2C3D4E5F6072 /* AIPresetGeneratorView.swift in Sources */,
 				8A1B2C3D4E5F6073 /* AppearanceToggleButton.swift in Sources */,
+				C007085062C50CCACCC35A0C /* SessionFileStore.swift in Sources */,
+				2AFF574B9B9930468F7ADB17 /* HostTransportClock.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin XCBuildConfiguration section */
+		42EE7A89ADF61216DE8986BA /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.keyframe.mki.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) KEYFRAME_TESTS";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		E3A8F02E707FC01D27B6BA8A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_OBJC_WEAK = NO;
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.keyframe.mki.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "$(inherited) KEYFRAME_TESTS";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
 		YA0B2C3D4E5F6001 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -493,6 +684,15 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
+		E632F92CD4FED5DB8BE74C5A /* Build configuration list for PBXNativeTarget "KeyframeTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				42EE7A89ADF61216DE8986BA /* Release */,
+				E3A8F02E707FC01D27B6BA8A /* Debug */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
 		XA0B2C3D4E5F6001 /* Build configuration list for PBXProject "Keyframe" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (

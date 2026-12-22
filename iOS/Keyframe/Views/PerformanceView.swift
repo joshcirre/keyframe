@@ -560,10 +560,10 @@ struct PerformanceView: View {
         }
 
         // Set up MIDI song trigger callback
-        midiEngine.onSongTrigger = { [weak sessionStore, weak midiEngine, weak audioEngine] (note: Int, channel: Int, sourceName: String?) in
+        midiEngine.onSongTrigger = { [weak sessionStore, weak midiEngine, weak audioEngine] (note: Int, channel: Int, sourceName: String?) -> Bool in
             guard let sessionStore = sessionStore,
                   let midiEngine = midiEngine,
-                  let audioEngine = audioEngine else { return }
+                  let audioEngine = audioEngine else { return false }
 
             // Find a song that matches this note trigger
             for song in sessionStore.currentSession.songs {
@@ -596,10 +596,11 @@ struct PerformanceView: View {
                                 midiEngine.sendExternalMIDIMessages(song.externalMIDIMessages)
                             }
                         }
-                        break
+                        return true
                     }
                 }
             }
+            return false
         }
 
         // Set up MIDI fader control callback
