@@ -150,6 +150,30 @@ final class AudioRestoreTests: XCTestCase {
         XCTAssertEqual(store.currentSession.channels[0].effects[0].presetData, garbage)
     }
 
+    func testUnreadablePresetStaysProtectedWhenThePluginHasNothingToSave() async throws {
+        let description = AudioComponentDescription(
+            componentType: kAudioUnitType_Effect, componentSubType: 0x6E73_7461, componentManufacturer: 0x7465_7374,
+            componentFlags: 0, componentFlagsMask: 0
+        )
+        AUAudioUnit.registerSubclass(StatelessUnit.self, as: description, name: "Test: Stateless", version: 1)
+        let garbage = Data("not a preset".utf8)
+        var plugin = PluginConfiguration.effect(description.componentSubType, presetData: garbage)
+        plugin.componentManufacturer = description.componentManufacturer
+        let store = SessionStore(directory: directory)
+        store.currentSession.channels = [ChannelConfiguration(effects: [plugin])]
+        let engine = makeEngine()
+        await restore(store.currentSession.channels, on: engine)
+        let strip = engine.channelStrips[0]
+        XCTAssertEqual(strip.unreadableSlots.map(\.id), [plugin.id])
+
+        store.recoveryMessage = nil
+        store.useCurrentSound(ofSlot: plugin.id, in: strip)
+
+        XCTAssertNotNil(store.recoveryMessage)
+        XCTAssertEqual(strip.unreadableSlots.map(\.id), [plugin.id])
+        XCTAssertEqual(store.currentSession.channels[0].effects[0].presetData, garbage)
+    }
+
     func testRepeatedPedalStillSetsItsMappedParameter() async throws {
         let engine = makeEngine()
         await restore([ChannelConfiguration(instrument: .sampler)], on: engine)
@@ -844,6 +868,24 @@ private extension ChannelConfiguration {
 // MARK: - Test Loader
 
 /// Loads real Audio Units, but can delay, hold back or fail chosen ones.
+/// An effect with no state to save.
+private final class StatelessUnit: AUAudioUnit {
+    private var inputs: AUAudioUnitBusArray!
+    private var outputs: AUAudioUnitBusArray!
+
+    override init(componentDescription: AudioComponentDescription, options: AudioComponentInstantiationOptions = []) throws {
+        try super.init(componentDescription: componentDescription, options: options)
+        let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
+        inputs = AUAudioUnitBusArray(audioUnit: self, busType: .input, busses: [try AUAudioUnitBus(format: format)])
+        outputs = AUAudioUnitBusArray(audioUnit: self, busType: .output, busses: [try AUAudioUnitBus(format: format)])
+    }
+
+    override var inputBusses: AUAudioUnitBusArray { inputs }
+    override var outputBusses: AUAudioUnitBusArray { outputs }
+    override var internalRenderBlock: AUInternalRenderBlock { { _, _, _, _, _, _, _ in noErr } }
+    override var fullState: [String: Any]? { get { nil } set {} }
+}
+
 private final class TestLoader {
     static let missingSubType: UInt32 = 0x6E6F_7065  // 'nope'
 

@@ -476,6 +476,67 @@ final class MIDIRoutingTests: XCTestCase {
         }
     }
 
+    func testRampedPedalComesUpWhateverHeldIt() {
+        func rampedEngine(rampTime: Double = 1) -> MIDIEngine {
+            let engine = makeEngine(makeStrips(1))
+            engine.expressionAxes = []
+            engine.globalExpressionEnabled = true
+            engine.globalExpressionSourceName = "Keys"
+            engine.globalExpressionInputCC = 11
+            engine.globalExpressionOutputCC = 64
+            engine.globalExpressionRampTime = rampTime
+            sent = []
+            return engine
+        }
+        func settle(_ engine: MIDIEngine) { for _ in 0..<120 { engine.updateRampedValues() } }
+
+        // Two channels feed one ramp
+        var engine = rampedEngine()
+        play(engine, 0xB1, 11, 127)
+        settle(engine)
+        play(engine, 0xB2, 11, 0)
+        play(engine, 0xB1, 11, 0)
+        settle(engine)
+        XCTAssertEqual(pedals.last, [64, 0])
+
+        // Ramp turned on while the pedal is down
+        engine = rampedEngine(rampTime: 0)
+        play(engine, 0xB0, 11, 127)
+        engine.globalExpressionRampTime = 1
+        play(engine, 0xB0, 11, 0)
+        settle(engine)
+        XCTAssertEqual(pedals, [[64, 127], [64, 0]])
+
+        // Settings changed while the ramp holds the pedal
+        for change in [{ (engine: MIDIEngine) in engine.globalExpressionOutputCC = 1 },
+                       { $0.globalExpressionEnabled = false }, { $0.globalExpressionRampTime = 0 }] {
+            engine = rampedEngine()
+            play(engine, 0xB0, 11, 127)
+            settle(engine)
+            XCTAssertGreaterThan(pedals.last?[1] ?? 0, 120)
+            change(engine)
+            XCTAssertEqual(pedals.last, [64, 0])
+        }
+    }
+
+    func testInvertedRampStaysUpAfterPanic() {
+        let engine = makeEngine(makeStrips(1))
+        engine.expressionAxes = []
+        engine.globalExpression2Enabled = true
+        engine.globalExpression2Invert = true
+        engine.globalExpressionSourceName = "Keys"
+        engine.globalExpression2InputCC = 11
+        engine.globalExpression2OutputCC = 64
+        engine.globalExpression2RampTime = 1
+        play(engine, 0xB0, 11, 0)
+        for _ in 0..<60 { engine.updateRampedValues() }
+        engine.panicAllNotesOff()
+        sent = []
+        play(engine, 0xB0, 11, 125)
+        for _ in 0..<60 { engine.updateRampedValues() }
+        XCTAssertLessThanOrEqual(pedals.map { $0[1] }.max() ?? 0, 2)
+    }
+
     func testPanicForgetsPedals() {
         let engine = makeEngine(makeStrips(1))
         play(engine, 0xB0, 64, 127, from: 1)

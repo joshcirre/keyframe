@@ -262,6 +262,7 @@ final class MIDIEngine {
     /// CC number to output to all instruments (default: CC1 = modulation)
     var globalExpressionOutputCC: Int = 1 {
         didSet {
+            axis1Control = nil
             scheduleSettingsSave(.chordPad)
         }
     }
@@ -269,6 +270,7 @@ final class MIDIEngine {
     /// Whether global expression is enabled
     var globalExpressionEnabled: Bool = false {
         didSet {
+            axis1Control = nil
             scheduleSettingsSave(.chordPad)
         }
     }
@@ -292,6 +294,7 @@ final class MIDIEngine {
     /// CC number to output for second axis (default: CC74 = filter)
     var globalExpression2OutputCC: Int = 74 {
         didSet {
+            axis2Control = nil
             scheduleSettingsSave(.chordPad)
         }
     }
@@ -299,6 +302,7 @@ final class MIDIEngine {
     /// Whether second axis is enabled
     var globalExpression2Enabled: Bool = false {
         didSet {
+            axis2Control = nil
             scheduleSettingsSave(.chordPad)
         }
     }
@@ -409,6 +413,7 @@ final class MIDIEngine {
     /// Ramp time for axis 1 in seconds (0 = instant, up to 2 seconds)
     var globalExpressionRampTime: Double = 0.0 {
         didSet {
+            axis1Control = nil
             scheduleSettingsSave(.chordPad)
         }
     }
@@ -416,6 +421,7 @@ final class MIDIEngine {
     /// Ramp time for axis 2 in seconds
     var globalExpression2RampTime: Double = 0.0 {
         didSet {
+            axis2Control = nil
             scheduleSettingsSave(.chordPad)
         }
     }
@@ -425,8 +431,19 @@ final class MIDIEngine {
     @ObservationIgnored var axis1TargetValue: Double = 0.0
     @ObservationIgnored var axis2CurrentValue: Double = 64.0  // Start at center for filter
     @ObservationIgnored var axis2TargetValue: Double = 64.0
-    @ObservationIgnored private var axis1Control: PedalControl?
-    @ObservationIgnored private var axis2Control: PedalControl?
+    /// What each ramp holds a pedal down as, when its output is mapped to one. The ramp has a
+    /// single value however many channels feed it, so it is a control of its own.
+    @ObservationIgnored private var axis1Control: PedalControl? {
+        didSet { releasePedals(heldBy: oldValue, replacedBy: axis1Control) }
+    }
+    @ObservationIgnored private var axis2Control: PedalControl? {
+        didSet { releasePedals(heldBy: oldValue, replacedBy: axis2Control) }
+    }
+
+    private static func rampControl(axis: UInt8, sourceName: String?) -> PedalControl {
+        PedalControl(sourceName: sourceName, channel: .max, inputCC: axis)
+    }
+
     @ObservationIgnored private var rampTimer: Timer?
 
     /// Legacy property for backwards compatibility
@@ -661,7 +678,7 @@ final class MIDIEngine {
     @ObservationIgnored private var consumedNotes: Set<String> = []
 
     private func movePedal(_ cc: UInt8, to value: UInt8, from control: PedalControl, on strip: ChannelStrip) {
-        movedPedals.insert(MovedPedal(channelId: strip.id, cc: cc))
+        movedPedals.insert(MovedPedal(channelId: strip.id, cc: cc, control: control))
         if let output = strip.movePedal(cc, to: value, from: control) {
             sendCC(cc, value: output, to: strip)
         }
@@ -670,6 +687,7 @@ final class MIDIEngine {
     private struct MovedPedal: Hashable {
         let channelId: UUID
         let cc: UInt8
+        let control: PedalControl
     }
 
     /// Pedals moved by the CC being processed
@@ -677,10 +695,19 @@ final class MIDIEngine {
 
     /// Expression can be mapped to a pedal, which must then be tracked like any other pedal
     private func sendExpression(_ cc: UInt8, value: UInt8, from control: PedalControl?, to strip: ChannelStrip) {
-        if let control, Self.pedalCCs.contains(cc) {
+        guard Self.pedalCCs.contains(cc) else { return sendCC(cc, value: value, to: strip) }
+        // A ramp has no control after its settings change, until it is next moved
+        if let control {
             movePedal(cc, to: value, from: control, on: strip)
-        } else {
-            sendCC(cc, value: value, to: strip)
+        }
+    }
+
+    private func releasePedals(heldBy control: PedalControl?, replacedBy newControl: PedalControl?) {
+        guard let control, control != newControl else { return }
+        for strip in channelStrips {
+            for (cc, holder) in strip.heldPedals where holder == control {
+                movePedal(cc, to: 0, from: control, on: strip)
+            }
         }
     }
 
@@ -694,8 +721,9 @@ final class MIDIEngine {
             axis1TargetValue = 0
         }
         if isStopped(axis2Control, globalExpression2OutputCC) {
-            axis2CurrentValue = 0
-            axis2TargetValue = 0
+            let up: Double = globalExpression2Invert ? 127 : 0
+            axis2CurrentValue = up
+            axis2TargetValue = up
         }
     }
 
@@ -1636,15 +1664,14 @@ final class MIDIEngine {
         let isPedal = Self.pedalCCs.contains(cc)
 
         let control = PedalControl(sourceName: sourceName, channel: channel, inputCC: cc)
-        var isRamped = false
 
         // A pedal that was held before its routing or mapping changed must still come up
         movedPedals.removeAll(keepingCapacity: true)
         defer {
-            if value == 0 && !isRamped {
+            if value == 0 {
                 for strip in channelStrips {
                     for (cc, holder) in strip.heldPedals
-                    where holder == control && !movedPedals.contains(MovedPedal(channelId: strip.id, cc: cc)) {
+                    where holder == control && !movedPedals.contains(MovedPedal(channelId: strip.id, cc: cc, control: control)) {
                         movePedal(cc, to: 0, from: control, on: strip)
                     }
                 }
@@ -1762,8 +1789,7 @@ final class MIDIEngine {
             // If ramping is enabled, set target and let timer handle output
             if globalExpressionRampTime > 0 {
                 axis1TargetValue = Double(value)
-                axis1Control = control
-                isRamped = true
+                axis1Control = Self.rampControl(axis: 1, sourceName: sourceName)
             } else {
                 // Immediate output
                 for strip in channelStrips where isPlayable(strip) && (!strip.isChordPadTarget || !legacySkipChords) {
@@ -1786,8 +1812,7 @@ final class MIDIEngine {
             // If ramping is enabled, set target and let timer handle output
             if globalExpression2RampTime > 0 {
                 axis2TargetValue = Double(value)
-                axis2Control = control
-                isRamped = true
+                axis2Control = Self.rampControl(axis: 2, sourceName: sourceName)
             } else {
                 // Immediate output
                 let outputValue = globalExpression2Invert ? (127 - value) : value
