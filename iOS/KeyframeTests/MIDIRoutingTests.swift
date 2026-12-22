@@ -33,7 +33,7 @@ final class MIDIRoutingTests: XCTestCase {
 
     private func makeStrips(_ count: Int) -> [ChannelStrip] {
         (0..<count).map { index in
-            let strip = ChannelStrip(engine: audioEngine, index: index)
+            let strip = ChannelStrip(engine: audioEngine, index: index, pluginLoader: { _, _ in })
             strip.midiSourceName = nil
             strip.scaleFilterEnabled = false
             return strip
@@ -249,6 +249,15 @@ final class MIDIRoutingTests: XCTestCase {
         sent = []
         play(engine, 0x82, 60)
         XCTAssertEqual(sent, [])
+    }
+
+    func testReleaseAllNotesLetsTailsRing() {
+        let engine = makeEngine(makeStrips(1))
+        play(engine, 0x90, 60, 100)
+        sent = []
+        engine.releaseAllNotes()
+        XCTAssertEqual(sent, [Sent(strip: 0, bytes: [0x80, 60, 0])])
+        XCTAssertFalse(engine.hasActiveNoteState)
     }
 
     func testPanicCancelsStrumAndArp() async throws {

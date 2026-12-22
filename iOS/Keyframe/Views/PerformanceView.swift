@@ -119,6 +119,14 @@ struct PerformanceView: View {
             UIApplication.shared.isIdleTimerDisabled = true
             setupEngines()
         }
+        .alert("Session Recovery", isPresented: Binding(
+            get: { sessionStore.recoveryMessage != nil },
+            set: { if !$0 { sessionStore.recoveryMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(sessionStore.recoveryMessage ?? "")
+        }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = wasIdleTimerDisabled
             remoteHost.stopAdvertising()

@@ -2264,6 +2264,25 @@ final class MIDIEngine {
     /// Silence every instrument. Never skipped: a synth can be stuck on a note, or on a
     /// sustain pedal that was unplugged, while nothing is tracked here.
     func panicAllNotesOff() {
+        releaseAllNotes()
+        consumedNotes.removeAll()
+        heldPedals.removeAll()
+
+        // Sent raw, so that a plugin parameter mapped to one of these CCs keeps its value
+        for strip in channelStrips where isPlayable(strip) {
+            for channel: UInt8 in 0..<16 {
+                for cc in Self.pedalCCs + [Self.allNotesOffCC, Self.allSoundOffCC] {
+                    sendRaw([0xB0 | channel, cc, 0], to: strip)
+                }
+            }
+        }
+
+        updateLastMessage("PANIC: All Notes Off")
+    }
+
+    /// Let go of every held note but let tails and pedals ring. For musical changes, such as
+    /// a new key in Free Mode, where a panic would cut the sound dead.
+    func releaseAllNotes() {
         for sourceKey in Set(pendingChordStrums.keys).union(chordArpTimers.keys) {
             cancelPendingChordPlayback(for: sourceKey)
         }
@@ -2280,21 +2299,8 @@ final class MIDIEngine {
 
         activeNotes.removeAll()
         outputNoteRefCount.removeAll()
-        consumedNotes.removeAll()
-        heldPedals.removeAll()
-
-        // Sent raw, so that a plugin parameter mapped to one of these CCs keeps its value
-        for strip in channelStrips where isPlayable(strip) {
-            for channel: UInt8 in 0..<16 {
-                for cc in Self.pedalCCs + [Self.allNotesOffCC, Self.allSoundOffCC] {
-                    sendRaw([0xB0 | channel, cc, 0], to: strip)
-                }
-            }
-        }
-
-        updateLastMessage("PANIC: All Notes Off")
     }
-    
+
     // MARK: - Helpers
 
     @ObservationIgnored private var pendingLastMessage: (() -> String)?

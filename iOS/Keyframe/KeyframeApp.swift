@@ -200,6 +200,7 @@ final class PerformanceCoordinator {
         guard isReady else { return }
         sessionStore.syncPluginStateFromAudioEngine()
         save()
+        sessionStore.flushPendingSave()
     }
 
     // MARK: - Songs
@@ -306,7 +307,7 @@ final class PerformanceCoordinator {
 
     private func releaseHeldNotes() {
         if midiEngine.hasActiveNoteState {
-            midiEngine.panicAllNotesOff()
+            midiEngine.releaseAllNotes()
         }
     }
 
