@@ -60,7 +60,7 @@ struct ScaleEngine {
 
         // Find nearest scale note above
         var noteAbove: Int? = nil
-        for i in (noteInt + 1)...127 {
+        for i in stride(from: noteInt + 1, through: 127, by: 1) {
             if isInScale(note: UInt8(i), root: root, scale: scale) {
                 noteAbove = i
                 break
@@ -137,13 +137,12 @@ struct ScaleEngine {
     ///   - root: Root note (0-11)
     ///   - scale: Scale type
     ///   - octave: MIDI octave (0-10, middle C is octave 5)
-    /// - Returns: MIDI note number
-    static func noteForDegree(_ degree: Int, root: Int, scale: ScaleType, octave: Int = 4) -> UInt8 {
-        guard degree >= 1 && degree <= 7 else { return 60 } // Default to middle C
+    /// - Returns: Note number, which can be outside 0-127 until any transpose is applied
+    static func noteForDegree(_ degree: Int, root: Int, scale: ScaleType, octave: Int = 4) -> Int? {
+        guard degree >= 1 && degree <= 7 else { return nil }
         
         let interval = scale.intervals[degree - 1]
-        let baseNote = octave * 12 + root + interval
-        return UInt8(min(127, max(0, baseNote)))
+        return octave * 12 + root + interval
     }
     
     // MARK: - Note Filtering

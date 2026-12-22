@@ -1,5 +1,6 @@
 import Foundation
 import AudioToolbox
+import UIKit
 
 // MARK: - Unified MIDI Control Bindings
 
@@ -239,7 +240,7 @@ extension ChannelConfiguration: Codable {
         pan = try container.decodeIfPresent(Float.self, forKey: .pan) ?? 0.0
         isMuted = try container.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
         midiChannel = try container.decodeIfPresent(Int.self, forKey: .midiChannel) ?? 0
-        midiSourceName = try container.decodeIfPresent(String.self, forKey: .midiSourceName) ?? "__none__"
+        midiSourceName = try container.decodeIfPresent(String.self, forKey: .midiSourceName)  // Missing means ALL: NONE is stored as "__none__"
         scaleFilterEnabled = try container.decodeIfPresent(Bool.self, forKey: .scaleFilterEnabled) ?? true
         isChordPadTarget = try container.decodeIfPresent(Bool.self, forKey: .isChordPadTarget) ?? false
         // New fields - default to false/0 if missing
@@ -523,32 +524,81 @@ final class SessionStore {
     var currentSession: Session
     var savedSessions: [Session] = []
 
-    @ObservationIgnored private let userDefaults = UserDefaults.standard
-    @ObservationIgnored private let currentSessionKey = "currentSession"
-    @ObservationIgnored private let savedSessionsKey = "savedSessions"
+    /// Set when stored sessions could not be read or written. The UI shows it and may clear it.
+    var recoveryMessage: String?
 
-    private init() {
-        // Load current session or create default
-        if let data = userDefaults.data(forKey: currentSessionKey),
-           let session = try? JSONDecoder().decode(Session.self, from: data) {
-            currentSession = session
-        } else {
-            currentSession = Session.defaultSession()
-        }
-        
-        // Load saved sessions
-        if let data = userDefaults.data(forKey: savedSessionsKey),
-           let sessions = try? JSONDecoder().decode([Session].self, from: data) {
-            savedSessions = sessions
+    @ObservationIgnored private let fileStore: SessionFileStore
+    @ObservationIgnored private let saveDelay: TimeInterval
+    @ObservationIgnored private var pendingSave: DispatchWorkItem?
+    /// Last version of each saved session sent to disk, so saving one does not rewrite the others.
+    @ObservationIgnored private var storedSessions: [UUID: Session]
+    @ObservationIgnored private var failedSaves: Set<SessionFileStore.Slot> = []
+
+    private convenience init() {
+        self.init(directory: SessionFileStore.defaultDirectory, legacyDefaults: .standard)
+    }
+
+    init(directory: URL, legacyDefaults: UserDefaults? = nil, saveDelay: TimeInterval = 0.5) {
+        let fileStore = SessionFileStore(directory: directory)
+        let contents = fileStore.load(migratingFrom: legacyDefaults)
+
+        self.fileStore = fileStore
+        self.saveDelay = saveDelay
+        currentSession = contents.current ?? Session.defaultSession()
+        savedSessions = contents.saved
+        storedSessions = Dictionary(contents.saved.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        recoveryMessage = contents.problems.isEmpty ? nil : contents.problems.joined(separator: "\n")
+
+        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willTerminateNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.flushPendingSave() }
+            }
         }
     }
-    
+
+    /// Schedules a save. Calls made while one is already scheduled share it, so a fader
+    /// sweep writes at most once per `saveDelay` and never waits longer than that.
     func saveCurrentSession() {
         currentSession.touch()
-        
-        if let data = try? JSONEncoder().encode(currentSession) {
-            userDefaults.set(data, forKey: currentSessionKey)
+
+        guard pendingSave == nil else { return }
+        let save = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.writeCurrentSession() }
         }
+        pendingSave = save
+        DispatchQueue.main.asyncAfter(deadline: .now() + saveDelay, execute: save)
+    }
+
+    /// Writes any scheduled save and waits until everything is on disk.
+    func flushPendingSave() {
+        if pendingSave != nil {
+            writeCurrentSession()
+        }
+        fileStore.waitForPendingWrites()
+    }
+
+    private func writeCurrentSession() {
+        pendingSave?.cancel()
+        pendingSave = nil
+        write(currentSession, to: .current)
+    }
+
+    private func write(_ session: Session, to slot: SessionFileStore.Slot) {
+        fileStore.save(session, to: slot) { [weak self] error in
+            DispatchQueue.main.async {
+                self?.finishedSaving(session, to: slot, error: error)
+            }
+        }
+    }
+
+    private func finishedSaving(_ session: Session, to slot: SessionFileStore.Slot, error: Error?) {
+        guard let error else {
+            failedSaves.remove(slot)
+            return
+        }
+        // Report once, not on every retry, so that the message can be dismissed.
+        guard failedSaves.insert(slot).inserted else { return }
+        recoveryMessage = "\"\(session.name)\" could not be saved: \(error.localizedDescription)"
     }
 
     var controlBindings: [ControlBinding] {
@@ -617,8 +667,16 @@ final class SessionStore {
     }
     
     func saveSessions() {
-        if let data = try? JSONEncoder().encode(savedSessions) {
-            userDefaults.set(data, forKey: savedSessionsKey)
+        for session in savedSessions where storedSessions[session.id] != session || failedSaves.contains(.saved(session.id)) {
+            storedSessions[session.id] = session
+            write(session, to: .saved(session.id))
+        }
+
+        let remainingIDs = Set(savedSessions.map(\.id))
+        for id in storedSessions.keys where !remainingIDs.contains(id) {
+            storedSessions[id] = nil
+            failedSaves.remove(.saved(id))
+            fileStore.deleteSavedSession(id: id)
         }
     }
     
