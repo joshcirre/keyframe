@@ -97,6 +97,7 @@ button, a, summary { -webkit-tap-highlight-color: transparent; }
 .legal-layout article section { padding: 0 0 34px; margin-bottom: 34px; border-bottom: 1px solid var(--line); }
 .legal-layout h2 { margin: 0 0 13px; font-size: 24px; font-weight: 650; letter-spacing: -.03em; }
 .legal-layout p { margin: 0; color: #5f5b54; font-size: 15px; line-height: 1.75; }
+.legal-layout p + p { margin-top: 14px; }
 .legal-layout p a { text-decoration: underline; text-decoration-color: var(--orange); text-underline-offset: 3px; }
 .support-grid { padding: 75px clamp(22px, 7vw, 110px); display: grid; grid-template-columns: repeat(5, 1fr); }
 .support-grid article { min-height: 270px; padding: 24px; border-top: 2px solid var(--ink); border-right: 1px solid var(--line); }
