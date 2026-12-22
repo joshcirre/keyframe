@@ -106,6 +106,16 @@ final class MacPluginManager: ObservableObject {
 
 // MARK: - Plugin Info
 
+extension MacPluginConfiguration {
+    init(_ plugin: MacPluginInfo) {
+        self.init(
+            name: plugin.name,
+            manufacturerName: plugin.manufacturerName,
+            audioComponentDescription: plugin.audioComponentDescription
+        )
+    }
+}
+
 struct MacPluginInfo: Identifiable, Equatable {
     let id = UUID()
     let name: String

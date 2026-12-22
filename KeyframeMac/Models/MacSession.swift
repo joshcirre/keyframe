@@ -139,16 +139,34 @@ final class MacSessionStore: ObservableObject {
 
     // Document state for file-based storage
     @Published var currentFileURL: URL?
-    @Published var isDocumentDirty: Bool = false
+    @Published var isDocumentDirty: Bool = false {
+        didSet {
+            // Remembered so work that never reached a file still prompts after a relaunch
+            if oldValue != isDocumentDirty {
+                defaults.set(isDocumentDirty, forKey: documentDirtyKey)
+            }
+        }
+    }
 
     // MARK: - Persistence
 
+    let defaults: UserDefaults
+    private let recovery: SessionRecovery
     private let sessionsKey = "mac.savedSessions"
     private let currentSessionKey = "mac.currentSession"
+    private let documentDirtyKey = "mac.currentSessionIsDirty"
+
+    /// Stored shows that could not be read at launch. The original bytes are kept.
+    private(set) var unreadableData: [UnreadableSessionData] = []
+
+    /// The security-scoped file this session is being edited from
+    var scopedFileURL: URL?
 
     // MARK: - Initialization
 
-    private init() {
+    init(defaults: UserDefaults = .standard, recovery: SessionRecovery? = nil) {
+        self.defaults = defaults
+        self.recovery = recovery ?? SessionRecovery(defaults: defaults)
         currentSession = MacSession()
         loadSessions()
         loadCurrentSession()
@@ -156,45 +174,57 @@ final class MacSessionStore: ObservableObject {
 
     // MARK: - Session Management
 
+    /// Record an edit: updates the crash-recovery copy and marks the document edited.
     func saveCurrentSession() {
         // NOTE: Only saves to UserDefaults (fast).
         // File saves are explicit via File > Save menu (triggers AU state sync).
+        persistCurrentSession()
 
-        let defaults = UserDefaults.standard
-
-        if let data = try? JSONEncoder().encode(currentSession) {
-            defaults.set(data, forKey: currentSessionKey)
-        }
-
-        // Mark document as dirty if we have a file URL
-        if currentFileURL != nil {
+        // Untitled sessions count too - they have nowhere else to live
+        if !isDocumentDirty {
             isDocumentDirty = true
         }
     }
 
-    func loadCurrentSession() {
-        let defaults = UserDefaults.standard
+    /// Update the crash-recovery copy without treating it as an edit
+    func persistCurrentSession() {
+        do {
+            defaults.set(try JSONEncoder().encode(currentSession), forKey: currentSessionKey)
+        } catch {
+            print("MacSessionStore: Failed to store session: \(error)")
+        }
+    }
 
-        if let data = defaults.data(forKey: currentSessionKey),
-           let session = try? JSONDecoder().decode(MacSession.self, from: data) {
-            currentSession = session
+    func loadCurrentSession() {
+        guard let data = defaults.data(forKey: currentSessionKey) else { return }
+
+        do {
+            currentSession = try JSONDecoder().decode(MacSession.self, from: data).migrated()
+            // Older versions never recorded this, so assume there may be unsaved work
+            isDocumentDirty = defaults.object(forKey: documentDirtyKey) as? Bool
+                ?? !currentSession.channels.isEmpty
+        } catch {
+            print("MacSessionStore: Failed to read current session: \(error)")
+            unreadableData.append(recovery.setAside(data, label: "Last Session", error: error))
         }
     }
 
     func saveSessions() {
-        let defaults = UserDefaults.standard
-
-        if let data = try? JSONEncoder().encode(savedSessions) {
-            defaults.set(data, forKey: sessionsKey)
+        do {
+            defaults.set(try JSONEncoder().encode(savedSessions), forKey: sessionsKey)
+        } catch {
+            print("MacSessionStore: Failed to store saved sessions: \(error)")
         }
     }
 
     func loadSessions() {
-        let defaults = UserDefaults.standard
+        guard let data = defaults.data(forKey: sessionsKey) else { return }
 
-        if let data = defaults.data(forKey: sessionsKey),
-           let sessions = try? JSONDecoder().decode([MacSession].self, from: data) {
-            savedSessions = sessions
+        let (sessions, error) = SessionRecovery.decodeSessions(from: data)
+        savedSessions = sessions.map { $0.migrated() }
+        if let error {
+            print("MacSessionStore: Failed to read some saved sessions: \(error)")
+            unreadableData.append(recovery.setAside(data, label: "Saved Sessions", error: error))
         }
     }
 
@@ -206,7 +236,7 @@ final class MacSessionStore: ObservableObject {
     }
 
     func loadSession(_ session: MacSession) {
-        currentSession = session
+        currentSession = session.migrated()
         saveCurrentSession()
     }
 
@@ -287,6 +317,7 @@ final class MacSessionStore: ObservableObject {
         currentSession.controlBindings?.removeAll { binding in
             binding.actions.contains { $0.channelId == channelId }
         }
+        currentSession.midiMappings.removeAll { $0.targetChannelId == channelId }
         currentSession.channels.remove(at: index)
         saveCurrentSession()
     }
@@ -478,6 +509,11 @@ final class MacSessionStore: ObservableObject {
 // MARK: - Session Model
 
 struct MacSession: Codable, Identifiable {
+    /// 1 (or missing): channel references used ids that changed every launch.
+    /// 2: channel references use the channel configuration's id.
+    static let currentFormatVersion = 2
+
+    var formatVersion = MacSession.currentFormatVersion
     var id = UUID()
     var name: String = "Untitled Session"
     var channels: [MacChannelConfiguration] = []
@@ -1246,8 +1282,8 @@ extension AudioComponentDescription: Codable {
             componentType: try container.decode(UInt32.self, forKey: .componentType),
             componentSubType: try container.decode(UInt32.self, forKey: .componentSubType),
             componentManufacturer: try container.decode(UInt32.self, forKey: .componentManufacturer),
-            componentFlags: try container.decode(UInt32.self, forKey: .componentFlags),
-            componentFlagsMask: try container.decode(UInt32.self, forKey: .componentFlagsMask)
+            componentFlags: try container.decodeIfPresent(UInt32.self, forKey: .componentFlags) ?? 0,
+            componentFlagsMask: try container.decodeIfPresent(UInt32.self, forKey: .componentFlagsMask) ?? 0
         )
     }
 
@@ -1266,5 +1302,356 @@ extension AudioComponentDescription: Equatable {
         lhs.componentType == rhs.componentType &&
         lhs.componentSubType == rhs.componentSubType &&
         lhs.componentManufacturer == rhs.componentManufacturer
+    }
+}
+
+// MARK: - Migration
+
+extension MacSession {
+    /// Bring sessions saved by older versions up to date.
+    ///
+    /// Older versions gave every channel a new id at each launch, so stored channel
+    /// references point at ids that no longer exist. References are repaired only from
+    /// the channel index recorded alongside them; anything else is left untouched.
+    func migrated() -> MacSession {
+        guard formatVersion < Self.currentFormatVersion else { return self }
+
+        var session = self
+        let channelIds = channels.map(\.id)
+        let knownIds = Set(channelIds)
+
+        // What each old id referred to, wherever a channel state recorded it.
+        // An id seen at two positions is ambiguous and is not used for mappings.
+        let allStates = presets.flatMap(\.channelStates) + songs.flatMap { $0.sections.flatMap(\.channelStates) }
+        var positions: [UUID: Set<Int>] = [:]
+        for state in allStates where !knownIds.contains(state.channelId) {
+            if let index = state.channelIndex, channelIds.indices.contains(index) {
+                positions[state.channelId, default: []].insert(index)
+            }
+        }
+
+        func migrate(_ states: [MacChannelState]) -> [MacChannelState] {
+            var taken = Set(states.map(\.channelId)).intersection(knownIds)
+            return states.map { original in
+                var state = original
+                // Solo did nothing when these were captured, so a stored flag was never
+                // heard. It counts again once the section is re-captured.
+                state.isSoloed = false
+
+                if !knownIds.contains(state.channelId),
+                   let index = state.channelIndex,
+                   channelIds.indices.contains(index),
+                   taken.insert(channelIds[index]).inserted {
+                    state.channelId = channelIds[index]
+                }
+                return state
+            }
+        }
+
+        for index in session.presets.indices {
+            session.presets[index].channelStates = migrate(session.presets[index].channelStates)
+        }
+        for songIndex in session.songs.indices {
+            for index in session.songs[songIndex].sections.indices {
+                session.songs[songIndex].sections[index].channelStates =
+                    migrate(session.songs[songIndex].sections[index].channelStates)
+            }
+        }
+        for index in session.midiMappings.indices {
+            guard let target = session.midiMappings[index].targetChannelId,
+                  !knownIds.contains(target),
+                  let candidates = positions[target], candidates.count == 1,
+                  let position = candidates.first else { continue }
+            session.midiMappings[index].targetChannelId = channelIds[position]
+        }
+
+        session.formatVersion = Self.currentFormatVersion
+        return session
+    }
+}
+
+// MARK: - Live State Capture
+
+extension MacSession {
+    /// Copy mixer settings from the running strips, matched by channel id
+    mutating func captureMixerState(from strips: [MacChannelStrip]) {
+        for strip in strips {
+            guard let index = channels.firstIndex(where: { $0.id == strip.id }) else { continue }
+            channels[index].volume = strip.volume
+            channels[index].pan = strip.pan
+            channels[index].isMuted = strip.isMuted
+        }
+    }
+
+    /// Copy everything the running strips know, including plugin state.
+    ///
+    /// A plugin with no live instance (missing on this Mac, failed, still loading) is left
+    /// exactly as configured. Only an explicit removal deletes a declared plugin.
+    mutating func captureLiveState(from strips: [MacChannelStrip]) {
+        captureMixerState(from: strips)
+
+        for strip in strips {
+            guard let index = channels.firstIndex(where: { $0.id == strip.id }) else { continue }
+            channels[index].midiChannel = strip.midiChannel
+            channels[index].midiSourceName = strip.midiSourceName
+            channels[index].scaleFilterEnabled = strip.scaleFilterEnabled
+            channels[index].isChordPadTarget = strip.isChordPadTarget
+
+            if let info = strip.instrumentInfo, let instrument = strip.instrument {
+                let description = instrument.audioComponentDescription
+                if channels[index].instrument == nil {
+                    channels[index].instrument = MacPluginConfiguration(
+                        name: info.name,
+                        manufacturerName: info.manufacturerName,
+                        audioComponentDescription: description
+                    )
+                }
+                if channels[index].instrument?.audioComponentDescription == description,
+                   let state = strip.saveInstrumentState() {
+                    channels[index].instrument?.presetData = state
+                }
+            }
+
+            for effectIndex in channels[index].effects.indices {
+                if let state = strip.saveEffectState(id: channels[index].effects[effectIndex].id) {
+                    channels[index].effects[effectIndex].presetData = state
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Tolerant Decoding
+
+// Synthesized Codable ignores property defaults, so a field added in a later version would
+// make every older file unreadable. These decoders default missing fields instead. A field
+// that is present but invalid still fails, so damaged data is reported and never replaced.
+
+private extension KeyedDecodingContainer {
+    func value<T: Decodable>(_ key: Key, default fallback: @autoclosure () -> T) throws -> T {
+        try decodeIfPresent(T.self, forKey: key) ?? fallback()
+    }
+
+    func optional<T: Decodable>(_ key: Key) throws -> T? {
+        try decodeIfPresent(T.self, forKey: key)
+    }
+}
+
+extension MacSession {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        // Every version has written channels. Requiring it keeps an unrelated JSON file
+        // from opening as an empty show.
+        channels = try c.decode([MacChannelConfiguration].self, forKey: .channels)
+        formatVersion = try c.value(.formatVersion, default: 1)
+        id = try c.value(.id, default: UUID())
+        name = try c.value(.name, default: "Untitled Session")
+        presets = try c.value(.presets, default: [])
+        songs = try c.value(.songs, default: [])
+        activePresetId = try c.optional(.activePresetId)
+        masterVolume = try c.value(.masterVolume, default: 1)
+        midiMappings = try c.value(.midiMappings, default: [])
+        presetTriggerMappings = try c.value(.presetTriggerMappings, default: [])
+        songTriggerMappings = try c.value(.songTriggerMappings, default: [])
+        controlBindings = try c.optional(.controlBindings)
+        setlists = try c.value(.setlists, default: [])
+        activeSetlistId = try c.optional(.activeSetlistId)
+        spilloverEnabled = try c.value(.spilloverEnabled, default: true)
+    }
+}
+
+extension Setlist {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.value(.id, default: UUID())
+        name = try c.value(.name, default: "New Setlist")
+        entries = try c.value(.entries, default: [])
+        currentIndex = try c.value(.currentIndex, default: 0)
+    }
+}
+
+extension SetlistEntry {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.value(.id, default: UUID())
+        presetId = try c.decode(UUID.self, forKey: .presetId)
+        notes = try c.value(.notes, default: "")
+        pauseAfter = try c.value(.pauseAfter, default: false)
+    }
+}
+
+extension KeyboardZone {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.value(.id, default: UUID())
+        name = try c.value(.name, default: "Zone")
+        lowNote = try c.value(.lowNote, default: 0)
+        highNote = try c.value(.highNote, default: 127)
+        transpose = try c.value(.transpose, default: 0)
+        velocityCurve = try c.value(.velocityCurve, default: .linear)
+        velocityFixed = try c.value(.velocityFixed, default: 100)
+        isEnabled = try c.value(.isEnabled, default: true)
+    }
+}
+
+extension MacPluginConfiguration {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.value(.id, default: UUID())
+        name = try c.value(.name, default: "Plugin")
+        manufacturerName = try c.value(.manufacturerName, default: "")
+        audioComponentDescription = try c.decode(AudioComponentDescription.self, forKey: .audioComponentDescription)
+        presetData = try c.optional(.presetData)
+        isBypassed = try c.value(.isBypassed, default: false)
+    }
+}
+
+extension MacPreset {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.value(.id, default: UUID())
+        name = try c.value(.name, default: "New Preset")
+        songName = try c.optional(.songName)
+        rootNote = try c.optional(.rootNote)
+        scale = try c.optional(.scale)
+        filterMode = try c.value(.filterMode, default: .snap)
+        bpm = try c.optional(.bpm)
+        channelStates = try c.value(.channelStates, default: [])
+        order = try c.value(.order, default: 0)
+        triggerSourceName = try c.optional(.triggerSourceName)
+        triggerChannel = try c.optional(.triggerChannel)
+        triggerNote = try c.optional(.triggerNote)
+        externalMIDIMessages = try c.value(.externalMIDIMessages, default: [])
+        backingTrack = try c.optional(.backingTrack)
+    }
+}
+
+extension MacSong {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.value(.id, default: UUID())
+        name = try c.value(.name, default: "New Song")
+        bpm = try c.optional(.bpm)
+        rootNote = try c.optional(.rootNote)
+        scale = try c.optional(.scale)
+        externalMIDIMessages = try c.value(.externalMIDIMessages, default: [])
+        sections = try c.value(.sections, default: [])
+        order = try c.value(.order, default: 0)
+    }
+}
+
+extension SongSection {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.value(.id, default: UUID())
+        name = try c.value(.name, default: "New Section")
+        channelStates = try c.value(.channelStates, default: [])
+        externalMIDIMessages = try c.value(.externalMIDIMessages, default: [])
+        order = try c.value(.order, default: 0)
+    }
+}
+
+extension BackingTrack {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.value(.id, default: UUID())
+        name = try c.value(.name, default: "Backing Track")
+        fileBookmark = try c.optional(.fileBookmark)
+        filePath = try c.optional(.filePath)
+        startPosition = try c.value(.startPosition, default: 0)
+        volume = try c.value(.volume, default: 1)
+        isStereoSplit = try c.value(.isStereoSplit, default: false)
+        clickVolume = try c.value(.clickVolume, default: 1)
+        musicVolume = try c.value(.musicVolume, default: 1)
+        autoStart = try c.value(.autoStart, default: true)
+        loopEnabled = try c.value(.loopEnabled, default: false)
+    }
+}
+
+extension MacChannelState {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.value(.id, default: UUID())
+        channelId = try c.decode(UUID.self, forKey: .channelId)
+        channelIndex = try c.optional(.channelIndex)
+        volume = try c.value(.volume, default: 1)
+        pan = try c.value(.pan, default: 0)
+        isMuted = try c.value(.isMuted, default: false)
+        isSoloed = try c.value(.isSoloed, default: false)
+    }
+}
+
+extension MIDICCMapping {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.value(.id, default: UUID())
+        cc = try c.decode(Int.self, forKey: .cc)
+        channel = try c.optional(.channel)
+        sourceName = try c.optional(.sourceName)
+        target = try c.decode(MIDIMappingTarget.self, forKey: .target)
+        targetChannelId = try c.optional(.targetChannelId)
+        targetPluginId = try c.optional(.targetPluginId)
+        targetParameterIndex = try c.optional(.targetParameterIndex)
+        displayName = try c.value(.displayName, default: "")
+    }
+}
+
+extension PresetTriggerMapping {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.value(.id, default: UUID())
+        triggerType = try c.decode(PresetTriggerType.self, forKey: .triggerType)
+        channel = try c.optional(.channel)
+        sourceName = try c.optional(.sourceName)
+        data1 = try c.decode(Int.self, forKey: .data1)
+        data2Min = try c.optional(.data2Min)
+        data2Max = try c.optional(.data2Max)
+        presetIndex = try c.decode(Int.self, forKey: .presetIndex)
+        displayName = try c.value(.displayName, default: "")
+    }
+}
+
+extension SongTriggerMapping {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.value(.id, default: UUID())
+        triggerType = try c.decode(PresetTriggerType.self, forKey: .triggerType)
+        channel = try c.optional(.channel)
+        sourceName = try c.optional(.sourceName)
+        data1 = try c.decode(Int.self, forKey: .data1)
+        data2Min = try c.optional(.data2Min)
+        data2Max = try c.optional(.data2Max)
+        targetSongId = try c.decode(UUID.self, forKey: .targetSongId)
+        targetSectionIndex = try c.optional(.targetSectionIndex)
+        displayName = try c.value(.displayName, default: "")
+    }
+}
+
+extension ControlAction {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.value(.id, default: UUID())
+        kind = try c.decode(ControlActionKind.self, forKey: .kind)
+        channelId = try c.decode(UUID.self, forKey: .channelId)
+        pluginId = try c.optional(.pluginId)
+        parameterKeyPath = try c.optional(.parameterKeyPath)
+        parameterAddress = try c.optional(.parameterAddress)
+        displayName = try c.value(.displayName, default: "")
+        outputMinimum = try c.value(.outputMinimum, default: 0)
+        outputMaximum = try c.value(.outputMaximum, default: 1)
+        isInverted = try c.value(.isInverted, default: false)
+    }
+}
+
+extension ControlBinding {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.value(.id, default: UUID())
+        name = try c.value(.name, default: "")
+        input = try c.decode(ControlMIDIInput.self, forKey: .input)
+        behavior = try c.value(.behavior, default: .continuous)
+        actions = try c.value(.actions, default: [])
+        consumesEvent = try c.value(.consumesEvent, default: true)
+        isEnabled = try c.value(.isEnabled, default: true)
     }
 }

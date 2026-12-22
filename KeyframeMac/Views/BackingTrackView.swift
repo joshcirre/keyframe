@@ -66,7 +66,7 @@ struct BackingTrackView: View {
 
             // Transport controls
             HStack(spacing: 16) {
-                Button(action: { audioEngine.playBackingTrack() }) {
+                Button(action: { audioEngine.toggleBackingTrackPlayback() }) {
                     Image(systemName: audioEngine.isBackingTrackPlaying ? "pause.fill" : "play.fill")
                         .font(.title2)
                 }

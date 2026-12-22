@@ -148,7 +148,8 @@ struct ChannelDetailView: View {
                 }
             }
 
-            if let info = channel.instrumentInfo {
+            // The configured instrument is listed even when it is not running on this Mac
+            if let info = channel.instrumentInfo ?? config.instrument.map({ MacAUInfo($0) }) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(info.name)
@@ -157,11 +158,12 @@ struct ChannelDetailView: View {
                         Text(info.manufacturerName)
                             .font(TEFonts.mono(10))
                             .foregroundColor(colors.secondaryText)
+                        pluginProblem(isLoaded: channel.isInstrumentLoaded, keepsSavedState: channel.hasUnreadableInstrumentState)
                     }
 
                     Spacer()
 
-                    Button(action: { channel.unloadInstrument() }) {
+                    Button(action: { MacShowController.shared.removeInstrument(from: channel) }) {
                         Image(systemName: "xmark")
                             .font(TEFonts.mono(10, weight: .bold))
                             .foregroundColor(colors.error)
@@ -210,38 +212,39 @@ struct ChannelDetailView: View {
 
     private var effectsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("EFFECTS (\(channel.effects.count)/\(channel.maxEffects))")
+            Text("EFFECTS (\(channel.effectSlots.count)/\(channel.maxEffects))")
                 .font(TEFonts.mono(10, weight: .bold))
                 .foregroundColor(colors.secondaryText)
 
-            ForEach(Array(channel.effectInfos.enumerated()), id: \.offset) { index, info in
+            ForEach(Array(channel.effectSlots.enumerated()), id: \.element.id) { index, slot in
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(info.name)
+                        Text(slot.info.name)
                             .font(TEFonts.mono(12, weight: .bold))
                             .foregroundColor(colors.primaryText)
-                        Text(info.manufacturerName)
+                        Text(slot.info.manufacturerName)
                             .font(TEFonts.mono(10))
                             .foregroundColor(colors.secondaryText)
+                        pluginProblem(isLoaded: slot.unit != nil, keepsSavedState: slot.keepsSavedState)
                     }
 
                     Spacer()
 
                     // Bypass toggle
                     Button(action: {
-                        let isBypassed = channel.effects[index].auAudioUnit.shouldBypassEffect
-                        channel.setEffectBypassed(!isBypassed, at: index)
+                        channel.setEffectBypassed(!channel.isEffectBypassed(at: index), at: index)
                     }) {
                         Text("BYP")
                             .font(TEFonts.mono(9, weight: .bold))
-                            .foregroundColor(channel.effects[index].auAudioUnit.shouldBypassEffect ? colors.warning : colors.secondaryText)
+                            .foregroundColor(channel.isEffectBypassed(at: index) ? colors.warning : colors.secondaryText)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 4)
-                            .background(channel.effects[index].auAudioUnit.shouldBypassEffect ? colors.warning.opacity(0.2) : Color.clear)
+                            .background(channel.isEffectBypassed(at: index) ? colors.warning.opacity(0.2) : Color.clear)
                             .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
                     }
                     .buttonStyle(.plain)
                     .help("Toggle Bypass")
+                    .disabled(slot.unit == nil)
 
                     // Editor button
                     PluginEditorButton(
@@ -252,8 +255,8 @@ struct ChannelDetailView: View {
                     )
 
                     Button("Control", systemImage: "slider.horizontal.3") {
-                        guard config.effects.indices.contains(index) else { return }
-                        effectControlTarget = MacEffectControlTarget(effectIndex: index, plugin: config.effects[index])
+                        guard let plugin = config.effects.first(where: { $0.id == slot.id }) else { return }
+                        effectControlTarget = MacEffectControlTarget(effectIndex: index, plugin: plugin)
                     }
                     .labelStyle(.iconOnly)
                     .buttonStyle(.plain)
@@ -262,12 +265,9 @@ struct ChannelDetailView: View {
 
                     // Remove button
                     Button(action: {
-                        if config.effects.indices.contains(index) {
-                            let pluginId = config.effects[index].id
-                            MacSessionStore.shared.removeControlBindings(channelId: config.id, pluginId: pluginId)
-                            midiEngine.controlBindings = MacSessionStore.shared.controlBindings
-                            config.effects.remove(at: index)
-                        }
+                        MacSessionStore.shared.removeControlBindings(channelId: config.id, pluginId: slot.id)
+                        midiEngine.controlBindings = MacSessionStore.shared.controlBindings
+                        config.effects.removeAll { $0.id == slot.id }
                         channel.removeEffect(at: index)
                         MacSessionStore.shared.saveCurrentSession()
                     }) {
@@ -284,7 +284,7 @@ struct ChannelDetailView: View {
                 .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
             }
 
-            if channel.effects.count < channel.maxEffects {
+            if channel.effectSlots.count < channel.maxEffects {
                 Button(action: { showingEffectBrowser = true }) {
                     HStack {
                         Image(systemName: "plus")
@@ -386,6 +386,13 @@ struct ChannelDetailView: View {
                 .menuStyle(.borderlessButton)
             }
 
+            if midiEngine.isSourceMissing(config.midiSourceName) {
+                Text("SOURCE MISSING. ANY SOURCE ON THIS CHANNEL PLAYS UNTIL IT RETURNS.")
+                    .font(TEFonts.mono(9, weight: .bold))
+                    .foregroundColor(colors.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             // Scale filter toggle
             teToggle("SCALE FILTER", isOn: $config.scaleFilterEnabled)
 
@@ -462,6 +469,20 @@ struct ChannelDetailView: View {
     }
 
     // MARK: - Helper Views
+
+    @ViewBuilder
+    private func pluginProblem(isLoaded: Bool, keepsSavedState: Bool) -> some View {
+        if !isLoaded {
+            Text(channel.isLoading ? "LOADING" : "NOT LOADED ON THIS MAC")
+                .font(TEFonts.mono(9, weight: .bold))
+                .foregroundColor(colors.warning)
+        } else if keepsSavedState {
+            Text("SAVED SOUND UNREADABLE, KEPT AS IT WAS")
+                .font(TEFonts.mono(9, weight: .bold))
+                .foregroundColor(colors.warning)
+                .help("Changes made in this plugin will not be saved. Remove it and add it again to start over.")
+        }
+    }
 
     private func teToggle(_ label: String, isOn: Binding<Bool>) -> some View {
         Button(action: { isOn.wrappedValue.toggle() }) {
@@ -855,43 +876,18 @@ struct PluginBrowserSheet: View {
     }
 
     private func loadPlugin(_ plugin: MacPluginInfo) {
+        // Setting the config also saves it, so the plugin persists across force-quit
+        let configuration = MacPluginConfiguration(plugin)
         if category == .instrument {
-            channel.loadInstrument(plugin.audioComponentDescription) { success, error in
+            channel.loadInstrument(configuration) { success, error in
                 if success {
-                    channel.instrumentInfo = MacAUInfo(
-                        name: plugin.name,
-                        manufacturerName: plugin.manufacturerName,
-                        componentType: plugin.audioComponentDescription.componentType,
-                        componentSubType: plugin.audioComponentDescription.componentSubType,
-                        componentManufacturer: plugin.audioComponentDescription.componentManufacturer
-                    )
-
-                    config.instrument = MacPluginConfiguration(
-                        name: plugin.name,
-                        manufacturerName: plugin.manufacturerName,
-                        audioComponentDescription: plugin.audioComponentDescription
-                    )
-
-                    // Save to UserDefaults so instrument persists across force-quit
-                    MacSessionStore.shared.saveCurrentSession()
+                    config.instrument = configuration
                 }
             }
         } else {
-            channel.addEffect(plugin.audioComponentDescription) { success, error in
+            channel.addEffect(configuration) { success, error in
                 if success {
-                    channel.effectInfos.append(MacAUInfo(
-                        name: plugin.name,
-                        manufacturerName: plugin.manufacturerName,
-                        componentType: plugin.audioComponentDescription.componentType,
-                        componentSubType: plugin.audioComponentDescription.componentSubType,
-                        componentManufacturer: plugin.audioComponentDescription.componentManufacturer
-                    ))
-
-                    config.effects.append(MacPluginConfiguration(
-                        name: plugin.name,
-                        manufacturerName: plugin.manufacturerName,
-                        audioComponentDescription: plugin.audioComponentDescription
-                    ))
+                    config.effects.append(configuration)
                 }
             }
         }
