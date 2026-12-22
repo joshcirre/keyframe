@@ -45,6 +45,18 @@
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Keyframe uses the local network to connect with Mac and iPad hosts for remote control of synths, presets, and mixer settings.</string>
+	<key>NSUbiquitousContainers</key>
+	<dict>
+		<key>iCloud.com.keyframe.mki</key>
+		<dict>
+			<key>NSUbiquitousContainerIsDocumentScopePublic</key>
+			<true/>
+			<key>NSUbiquitousContainerName</key>
+			<string>Keyframe</string>
+			<key>NSUbiquitousContainerSupportedFolderLevels</key>
+			<string>Any</string>
+		</dict>
+	</dict>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UIRequiredDeviceCapabilities</key>

@@ -78,16 +78,29 @@ final class SyncTests: XCTestCase {
         XCTAssertNil(host.port)
     }
 
-    /// Finds the host by browsing. Needs local network access, so it only runs when asked.
+    /// Needs local network access, so it only runs when asked. It does not connect: the Mac
+    /// firewall ignores connections to unsigned programs, such as this test, except on loopback.
     func testDiscovery() async throws {
         try XCTSkipIf(ProcessInfo.processInfo.environment["KEYFRAME_TEST_DISCOVERY"] == nil)
         let host = makeHost()
         host.start()
         defer { host.stop() }
-        let name = try await client.pair(code: host.beginPairing())
-        XCTAssertEqual(name, "Stage iPad")
-        let synced = try await client.sync()
-        XCTAssertEqual(synced, ["Stage iPad"])
+        _ = host.beginPairing()
+        let id = ipadID
+        let found = try await NearbyClient.browse(for: 8) { $0.deviceID == id && $0.isPairing }
+        XCTAssertTrue(found.contains { $0.deviceID == id && $0.isPairing })
+    }
+
+    func testSilentHostTimesOut() async throws {
+        let listener = try NWListener(using: .tcp)
+        listener.newConnectionHandler = { $0.start(queue: .global()) }  // Never speaks TLS
+        listener.start(queue: .global())
+        defer { listener.cancel() }
+        for _ in 0..<200 where (listener.port?.rawValue ?? 0) == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        let connection = NWConnection(to: .hostPort(host: "127.0.0.1", port: try XCTUnwrap(listener.port)), using: .nearby(keys: [("test", PairingCode().key)]))
+        await assertThrows("did not answer in time") {
+            try await connection.limited(to: 0.3) { try await connection.open(on: .global()) }
+        }
     }
 
     func testWrongCodeAndUnknownMacAreRefused() async throws {

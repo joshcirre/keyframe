@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 
 /// Everything an agent can do. The command line and the MCP server both run these.
@@ -382,3 +383,4 @@ private func describe(_ setlist: LibrarySetlist, in library: Library) throws -> 
     }
     return result
 }
+#endif

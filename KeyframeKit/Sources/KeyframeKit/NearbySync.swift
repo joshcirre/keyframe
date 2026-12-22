@@ -84,12 +84,20 @@ extension NWConnection {
         let timeout = Task { [weak self] in
             try await Task.sleep(for: .seconds(seconds))
             self?.cancel()
+            throw LibraryError("The other device was found but did not answer in time.")
         }
         defer {
             timeout.cancel()
             cancel()
         }
-        return try await body()
+        do {
+            return try await body()
+        } catch {
+            // The timeout closed the connection, so its reason is the real one
+            timeout.cancel()
+            if case .failure(let reason as LibraryError) = await timeout.result { throw reason }
+            throw error
+        }
     }
 }
 
@@ -295,7 +303,7 @@ public struct NearbyClient: Sendable {
     private func exchange(_ request: NearbyRequest, with endpoint: NWEndpoint, identity: String, key: SymmetricKey) async throws -> NearbyResponse {
         let connection = NWConnection(to: endpoint, using: .nearby(keys: [(identity, key)]))
         let isPairing = request.newSecret != nil
-        return try await connection.limited(to: 40) {
+        return try await connection.limited(to: 20) {
             do {
                 try await connection.open(on: DispatchQueue(label: "keyframe.nearby.client"))
             } catch NWError.tls {
@@ -315,7 +323,7 @@ public struct NearbyClient: Sendable {
     }
 
     /// Collects iPads until the time is up or `isEnough` accepts one.
-    private static func browse(for seconds: Double, until isEnough: @escaping @Sendable (FoundIPad) -> Bool) async throws -> [FoundIPad] {
+    static func browse(for seconds: Double, until isEnough: @escaping @Sendable (FoundIPad) -> Bool) async throws -> [FoundIPad] {
         let parameters = NWParameters()
         parameters.includePeerToPeer = true
         let browser = NWBrowser(for: .bonjourWithTXTRecord(type: NWParameters.nearbyService, domain: nil), using: parameters)

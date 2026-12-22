@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 
 /// Answers Model Context Protocol messages, one JSON object per line.
@@ -78,3 +79,4 @@ public struct MCPServer {
         return try? JSONSerialization.data(withJSONObject: message, options: [.withoutEscapingSlashes])
     }
 }
+#endif

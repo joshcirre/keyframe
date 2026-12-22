@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 
 /// Runs a tool from command line arguments: `save-song --title "Goodness" --bpm 63`.
@@ -72,3 +73,4 @@ public enum KeyframeCommand {
 extension Tool {
     var commandName: String { name.replacingOccurrences(of: "_", with: "-") }
 }
+#endif
