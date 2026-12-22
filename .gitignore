@@ -12,3 +12,6 @@ website/.env.*
 !website/.env.example
 website/npm-debug.log*
 website/*.tsbuildinfo
+
+# Swift packages
+.build/

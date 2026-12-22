@@ -1,0 +1,188 @@
+import Foundation
+
+/// Raise this when older apps could no longer read a file correctly.
+public let libraryFormatVersion = 1
+
+/// One sound in a song, such as a pad or a steel guitar.
+public struct Element: Codable, Equatable, Sendable {
+    /// Unique within the song. Sections refer to it.
+    public var name: String
+    /// A plugin on the iPad, as listed by the iPad.
+    public var plugin: String?
+    /// The name of a channel that is already set up on the iPad.
+    public var channel: String?
+    /// What Bloom plays on this element. Without it, the performer plays it.
+    public var bloomPart: BloomPart?
+}
+
+public enum BloomPart: String, Codable, CaseIterable, Sendable {
+    case pad, strings, synth, steel, bass
+}
+
+public struct ElementLevel: Codable, Equatable, Sendable {
+    public var element: String
+    /// 0 is silent and 1 is full.
+    public var level: Double
+}
+
+public struct SongSection: Codable, Equatable, Sendable {
+    public var name: String
+    /// The progression, one chord per item, for Bloom and for the performer.
+    public var chords: [Chord]?
+    public var bars: Int?
+    /// Elements that sound in this section. Any other element is silent.
+    public var elements: [ElementLevel]?
+    /// How long elements take to reach their new level.
+    public var fadeSeconds: Double?
+    public var notes: String?
+}
+
+public struct LibrarySong: Codable, Equatable, Identifiable, Sendable {
+    public var formatVersion = libraryFormatVersion
+    public var id = UUID()
+    public var title: String
+    public var artist: String?
+    /// The key that is heard.
+    public var key: MusicalKey?
+    /// The key the performer's hands play in, when it differs, for example with transpose.
+    public var playedKey: MusicalKey?
+    public var bpm: Double?
+    public var timeSignature: String?
+    public var notes: String?
+    /// Where the details came from, such as a Planning Center song.
+    public var links: [String]?
+    public var elements: [Element]?
+    public var sections: [SongSection]?
+    public var modifiedAt = Date()
+
+    public func validate() throws {
+        try requireName(title, "title")
+        try validateBPM(bpm)
+        if let timeSignature, timeSignature.range(of: #"^[1-9][0-9]?/(2|4|8|16)$"#, options: .regularExpression) == nil {
+            throw LibraryError("\"\(timeSignature)\" is not a time signature. Write it like 4/4 or 6/8.")
+        }
+
+        var names: Set<String> = []
+        for element in elements ?? [] {
+            try requireName(element.name, "element name")
+            guard names.insert(element.name).inserted else {
+                throw LibraryError("Two elements are called \"\(element.name)\". Element names must be unique in a song.")
+            }
+        }
+        for section in sections ?? [] {
+            try requireName(section.name, "section name")
+            if let bars = section.bars, bars < 1 {
+                throw LibraryError("Section \"\(section.name)\" needs at least 1 bar.")
+            }
+            if let fade = section.fadeSeconds, !(0...120).contains(fade) {
+                throw LibraryError("The fade in section \"\(section.name)\" must be between 0 and 120 seconds.")
+            }
+            var used: Set<String> = []
+            for level in section.elements ?? [] {
+                guard names.contains(level.element) else {
+                    throw LibraryError("Section \"\(section.name)\" uses \"\(level.element)\", which is not one of the song's elements.")
+                }
+                guard used.insert(level.element).inserted else {
+                    throw LibraryError("Section \"\(section.name)\" lists \"\(level.element)\" twice.")
+                }
+                guard (0...1).contains(level.level) else {
+                    throw LibraryError("The level of \"\(level.element)\" in section \"\(section.name)\" must be between 0 and 1.")
+                }
+            }
+        }
+    }
+}
+
+public struct SetlistItem: Codable, Equatable, Sendable {
+    public var songID: UUID
+    /// Replaces the song's own value for this setlist only.
+    public var key: MusicalKey?
+    public var bpm: Double?
+    public var notes: String?
+}
+
+public struct LibrarySetlist: Codable, Equatable, Identifiable, Sendable {
+    public var formatVersion = libraryFormatVersion
+    public var id = UUID()
+    public var name: String
+    /// yyyy-MM-dd. A plain date, so it cannot move with the time zone.
+    public var date: String?
+    public var notes: String?
+    public var items: [SetlistItem] = []
+    public var modifiedAt = Date()
+
+    public func validate() throws {
+        try requireName(name, "name")
+        if let date {
+            let style = Date.ISO8601FormatStyle(timeZone: .gmt).year().month().day()
+            guard let parsed = try? style.parse(date), parsed.formatted(style) == date else {
+                throw LibraryError("\"\(date)\" is not a date. Write it like 2027-01-03.")
+            }
+        }
+        for item in items { try validateBPM(item.bpm) }
+    }
+}
+
+/// What an iPad says it has. The iPad writes this. Nothing on the Mac may change it.
+public struct DeviceInventory: Codable, Equatable, Identifiable, Sendable {
+    public struct Plugin: Codable, Equatable, Identifiable, Sendable {
+        /// "type/subtype/manufacturer" codes, which stay the same when a plugin is renamed.
+        public var id: String
+        public var name: String
+        public var manufacturer: String
+        public var kind: Kind
+
+        public init(id: String, name: String, manufacturer: String, kind: Kind) {
+            self.id = id
+            self.name = name
+            self.manufacturer = manufacturer
+            self.kind = kind
+        }
+    }
+
+    public enum Kind: String, Codable, CaseIterable, Sendable {
+        case instrument, effect, midi
+    }
+
+    public struct Channel: Codable, Equatable, Identifiable, Sendable {
+        public var id: UUID
+        public var name: String
+        /// Plugin ids, instrument first.
+        public var plugins: [String]
+
+        public init(id: UUID, name: String, plugins: [String]) {
+            self.id = id
+            self.name = name
+            self.plugins = plugins
+        }
+    }
+
+    public var formatVersion = libraryFormatVersion
+    public var id: UUID
+    public var name: String
+    public var publishedAt: Date
+    public var plugins: [Plugin]
+    /// Channels in the session that was open.
+    public var channels: [Channel]
+
+    public init(id: UUID, name: String, publishedAt: Date, plugins: [Plugin], channels: [Channel]) {
+        self.id = id
+        self.name = name
+        self.publishedAt = publishedAt
+        self.plugins = plugins
+        self.channels = channels
+    }
+}
+
+private func requireName(_ text: String, _ label: String) throws {
+    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        throw LibraryError("The \(label) cannot be empty.")
+    }
+}
+
+private func validateBPM(_ bpm: Double?) throws {
+    guard let bpm else { return }
+    guard (20...300).contains(bpm) else {
+        throw LibraryError("\(bpm.formatted()) BPM is outside 20 to 300.")
+    }
+}
