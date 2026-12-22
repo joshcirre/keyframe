@@ -5,7 +5,7 @@ import AudioToolbox
 struct AIGeneratedChannel: Codable {
     let instrumentName: String
     let presetName: String?
-    let effects: [AIGeneratedEffect]
+    var effects: [AIGeneratedEffect]
     let suggestedName: String
     let reasoning: String?
 }
@@ -151,7 +151,9 @@ final class AIPresetGeneratorService {
         // Track which strips we create for preset application
         var createdStrips: [(ChannelStrip, AIGeneratedChannel)] = []
         
-        for (channelIndex, generatedChannel) in setup.channels.enumerated() {
+        for (channelIndex, requestedChannel) in setup.channels.enumerated() {
+            var generatedChannel = requestedChannel
+
             // Find the instrument in our catalog
             guard let instrumentEntry = catalog.findInstrument(named: generatedChannel.instrumentName) else {
                 print("AIPresetGenerator: Could not find instrument '\(generatedChannel.instrumentName)'")
@@ -167,9 +169,17 @@ final class AIPresetGeneratorService {
             // Update strip name
             strip.name = generatedChannel.suggestedName
             
+            let instrumentConfig = PluginConfiguration(
+                name: instrumentEntry.name,
+                manufacturerName: instrumentEntry.manufacturerName,
+                componentType: instrumentEntry.componentDescription.componentType,
+                componentSubType: instrumentEntry.componentDescription.componentSubType,
+                componentManufacturer: instrumentEntry.componentDescription.componentManufacturer
+            )
+
             // Load instrument and wait for it to fully initialize
             let instrumentSuccess = await withCheckedContinuation { continuation in
-                strip.loadInstrument(instrumentEntry.componentDescription) { success, error in
+                strip.loadInstrument(instrumentEntry.componentDescription, id: instrumentConfig.id, name: instrumentConfig.name) { success, error in
                     if !success {
                         print("AIPresetGenerator: Failed to load instrument '\(instrumentEntry.name)': \(error?.localizedDescription ?? "unknown")")
                     }
@@ -195,22 +205,35 @@ final class AIPresetGeneratorService {
                 componentManufacturer: instrumentEntry.componentDescription.componentManufacturer
             )
             
-            // Load effects sequentially with delays
-            for generatedEffect in generatedChannel.effects {
+            // Load effects sequentially with delays. Only the ones that load are saved and
+            // given a preset, so both stay in step with the chain.
+            var effectConfigs: [PluginConfiguration] = []
+            generatedChannel.effects = []
+            for generatedEffect in requestedChannel.effects {
                 guard let effectEntry = catalog.findEffect(named: generatedEffect.effectName) else {
                     print("AIPresetGenerator: Could not find effect '\(generatedEffect.effectName)'")
                     continue
                 }
                 
-                await withCheckedContinuation { continuation in
-                    strip.addEffect(effectEntry.componentDescription) { success, error in
+                let effectConfig = PluginConfiguration(
+                    name: effectEntry.name,
+                    manufacturerName: effectEntry.manufacturerName,
+                    componentType: effectEntry.componentDescription.componentType,
+                    componentSubType: effectEntry.componentDescription.componentSubType,
+                    componentManufacturer: effectEntry.componentDescription.componentManufacturer
+                )
+                let effectSuccess = await withCheckedContinuation { continuation in
+                    strip.addEffect(effectEntry.componentDescription, id: effectConfig.id, name: effectConfig.name) { success, error in
                         if !success {
                             print("AIPresetGenerator: Failed to load effect '\(effectEntry.name)': \(error?.localizedDescription ?? "unknown")")
                         }
-                        continuation.resume()
+                        continuation.resume(returning: success)
                     }
                 }
-                
+                guard effectSuccess else { continue }
+                effectConfigs.append(effectConfig)
+                generatedChannel.effects.append(generatedEffect)
+
                 // Store effect info
                 strip.effectInfos.append(AUv3Info(
                     name: effectEntry.name,
@@ -244,28 +267,8 @@ final class AIPresetGeneratorService {
                 midiSourceName: midiSourceName
             )
             
-            // Set up instrument plugin configuration
-            channelConfig.instrument = PluginConfiguration(
-                name: instrumentEntry.name,
-                manufacturerName: instrumentEntry.manufacturerName,
-                componentType: instrumentEntry.componentDescription.componentType,
-                componentSubType: instrumentEntry.componentDescription.componentSubType,
-                componentManufacturer: instrumentEntry.componentDescription.componentManufacturer
-            )
-            
-            // Add effect configurations
-            for generatedEffect in generatedChannel.effects {
-                if let effectEntry = catalog.findEffect(named: generatedEffect.effectName) {
-                    let effectConfig = PluginConfiguration(
-                        name: effectEntry.name,
-                        manufacturerName: effectEntry.manufacturerName,
-                        componentType: effectEntry.componentDescription.componentType,
-                        componentSubType: effectEntry.componentDescription.componentSubType,
-                        componentManufacturer: effectEntry.componentDescription.componentManufacturer
-                    )
-                    channelConfig.effects.append(effectConfig)
-                }
-            }
+            channelConfig.instrument = instrumentConfig
+            channelConfig.effects = effectConfigs
             
             // Add to session
             sessionStore.currentSession.channels.append(channelConfig)

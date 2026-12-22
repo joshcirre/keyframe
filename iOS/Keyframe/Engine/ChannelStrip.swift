@@ -1,6 +1,81 @@
 import AVFoundation
 import AudioToolbox
+import Synchronization
 import UIKit
+
+// MARK: - Plugin Slots
+
+/// Creates an Audio Unit. Tests replace this to control completion order and failures.
+typealias PluginLoader = (AudioComponentDescription, @escaping @Sendable (AVAudioUnit?, Error?) -> Void) -> Void
+
+enum PluginLoadError: LocalizedError {
+    case timedOut
+    case missingUnit
+    case channelUnavailable
+    case maximumEffects
+
+    var errorDescription: String? {
+        switch self {
+        case .timedOut: return "Plugin did not respond"
+        case .missingUnit: return "Plugin returned no audio unit"
+        case .channelUnavailable: return "Channel is no longer available"
+        case .maximumEffects: return "Maximum effects reached"
+        }
+    }
+}
+
+enum PluginSlotStatus: Equatable {
+    case waiting
+    case loading
+    case loaded
+    case failed(String)
+}
+
+/// One plugin position in a channel. The slot exists whether or not the plugin loaded, so
+/// a missing plugin keeps its place in the chain and its saved state.
+struct PluginSlot: Identifiable {
+    /// Matches `PluginConfiguration.id`.
+    let id: UUID
+    let name: String
+    let componentDescription: AudioComponentDescription
+    fileprivate(set) var status: PluginSlotStatus = .waiting
+    fileprivate(set) var isBypassed = false
+    fileprivate(set) var audioUnit: AVAudioUnit?
+
+    /// Saved preset waiting to be applied once the plugin loads.
+    fileprivate var pendingState: Data?
+    /// The saved preset could not be read, so it must not be replaced by the live state.
+    fileprivate(set) var keepsSavedState = false
+    /// Identifies the newest load attempt so older results can be ignored.
+    fileprivate var attempt = 0
+
+    var isFailed: Bool {
+        if case .failed = status { return true }
+        return false
+    }
+
+    fileprivate init(_ config: PluginConfiguration) {
+        id = config.id
+        name = config.name
+        componentDescription = config.audioComponentDescription
+        isBypassed = config.isBypassed
+        pendingState = config.presetData
+    }
+
+    fileprivate init(id: UUID, name: String, componentDescription: AudioComponentDescription) {
+        self.id = id
+        self.name = name
+        self.componentDescription = componentDescription
+    }
+}
+
+/// The physical control holding a pedal down. One controller can have a pedal on each channel,
+/// and any of its CCs can be mapped to a pedal.
+struct PedalControl: Hashable {
+    let sourceName: String?
+    let channel: UInt8
+    let inputCC: UInt8
+}
 
 /// Represents a single channel strip with instrument, effects, and mixing controls
 @Observable
@@ -9,7 +84,8 @@ final class ChannelStrip: Identifiable {
 
     // MARK: - Properties
 
-    let id = UUID()
+    /// Same as the channel's `ChannelConfiguration.id`.
+    let id: UUID
     var index: Int
     var name: String
     var kind: ChannelKind = .instrument
@@ -19,21 +95,56 @@ final class ChannelStrip: Identifiable {
     private weak var engine: AVAudioEngine?
     private let mixer = AVAudioMixerNode()
 
+    private(set) var instrumentSlot: PluginSlot? {
+        didSet {
+            // A new instrument starts with its pedals up
+            if oldValue?.audioUnit !== instrumentSlot?.audioUnit {
+                pedals.removeAll()
+            }
+        }
+    }
+
+    /// Insert effects (up to 4) in configured order, including any that failed to load.
+    /// Effect indices everywhere refer to this list, which lines up with the saved configuration.
+    private(set) var effectSlots: [PluginSlot] = []
+
     /// The instrument AUv3 (synthesizer/sampler)
-    private(set) var instrument: AVAudioUnit?
+    var instrument: AVAudioUnit? { instrumentSlot?.audioUnit }
     var instrumentInfo: AUv3Info?
 
-    /// Live hardware input source for audio channels.
-    @ObservationIgnored private var audioInputNode: AVAudioNode?
-
-    /// Insert effects chain (up to 4)
-    private(set) var effects: [AVAudioUnit] = []
+    /// Loaded effects only. Use `effectSlots` when an index has to match the configuration.
+    var effects: [AVAudioUnit] { effectSlots.compactMap(\.audioUnit) }
     var effectInfos: [AUv3Info] = []
     let maxEffects = 4
     @ObservationIgnored private var effectParameterCache: [String: AUParameter] = [:]
-    
-    /// Observable bypass states (SwiftUI can't observe AVAudioUnit properties directly)
-    var effectBypasses: [Bool] = []
+
+    var effectBypasses: [Bool] { effectSlots.map(\.isBypassed) }
+
+    var failedSlots: [PluginSlot] {
+        ([instrumentSlot].compactMap { $0 } + effectSlots).filter(\.isFailed)
+    }
+
+    /// Plugins playing their default sound because their saved one could not be read.
+    var unreadableSlots: [PluginSlot] {
+        ([instrumentSlot].compactMap { $0 } + effectSlots).filter(\.keepsSavedState)
+    }
+
+    /// Where live hardware input arrives for audio channels. AudioEngine connects the
+    /// hardware node to every channel's input mixer, so channels never touch it themselves.
+    @ObservationIgnored private(set) var inputMixer: AVAudioMixerNode?
+
+    /// Set by AudioEngine while live input would feed back. Kept apart from volume and mute,
+    /// which belong to the performer and are saved.
+    @ObservationIgnored var isInputSilenced = false {
+        didSet { inputMixer?.outputVolume = isInputSilenced ? 0 : 1 }
+    }
+
+    @ObservationIgnored private let pluginLoader: PluginLoader
+    @ObservationIgnored private let pluginLoadTimeout: TimeInterval
+    @ObservationIgnored private let clock: HostTransportClock
+
+    /// Asks AudioEngine to check this channel's connections after its chain changes.
+    @ObservationIgnored var onChainRebuilt: (() -> Void)?
 
     /// Output node for connecting to master
     var outputNode: AVAudioMixerNode { mixer }
@@ -110,23 +221,33 @@ final class ChannelStrip: Identifiable {
 
     var peakLevel: Float = -60.0
     @ObservationIgnored private var meterTap: Bool = false
-    @ObservationIgnored nonisolated(unsafe) var pendingPeakLevel: Float = -60.0  // Written by audio thread, read by AudioEngine
+    @ObservationIgnored private let pendingPeakLevel = Atomic<UInt32>((-60 as Float).bitPattern)  // Written by audio thread
 
     // MARK: - State
 
     var isInstrumentLoaded: Bool { instrument != nil }
-    private(set) var isLoading: Bool = false
-
-    // MARK: - Host Musical Context
-
-    /// Current tempo for this channel's plugins
-    private var hostTempo: Double = 120.0
-    private var hostIsPlaying: Bool = true
+    private var pendingInstrumentID: UUID?
+    var isLoading: Bool {
+        pendingInstrumentID != nil
+            || instrumentSlot?.status == .loading
+            || effectSlots.contains { $0.status == .loading }
+    }
 
     // MARK: - Initialization
     
-    init(engine: AVAudioEngine, index: Int) {
+    init(
+        engine: AVAudioEngine,
+        index: Int,
+        id: UUID = UUID(),
+        clock: HostTransportClock = HostTransportClock(),
+        pluginLoadTimeout: TimeInterval = 10,
+        pluginLoader: @escaping PluginLoader
+    ) {
         self.engine = engine
+        self.id = id
+        self.clock = clock
+        self.pluginLoadTimeout = pluginLoadTimeout
+        self.pluginLoader = pluginLoader
         self.index = index
         self.name = "Channel \(index + 1)"
         
@@ -151,7 +272,7 @@ final class ChannelStrip: Identifiable {
 
     /// Called by AudioEngine's consolidated metering timer
     func updateMeterFromEngine() {
-        let pending = pendingPeakLevel
+        let pending = Float(bitPattern: pendingPeakLevel.load(ordering: .relaxed))
         let newLevel = max(pending, peakLevel - 2.0)
         // Guard against NaN propagation
         peakLevel = newLevel.isFinite ? newLevel : -60
@@ -182,90 +303,234 @@ final class ChannelStrip: Identifiable {
         } else {
             db = -60
         }
-        pendingPeakLevel = db.isFinite ? db : -60
+        pendingPeakLevel.store((db.isFinite ? db : -60).bitPattern, ordering: .relaxed)
     }
     
-    // MARK: - Instrument Loading
-    
-    /// Load an AUv3 instrument into this channel
-    func loadInstrument(_ description: AudioComponentDescription, completion: @escaping (Bool, Error?) -> Void) {
-        guard let engine = engine else {
-            completion(false, NSError(domain: "ChannelStrip", code: 1, userInfo: [NSLocalizedDescriptionKey: "Engine not available"]))
-            return
+    // MARK: - Configuration
+
+    /// Apply everything saved for this channel except its plugins.
+    func apply(_ config: ChannelConfiguration) {
+        applyRouting(config)
+        volume = config.volume
+        pan = config.pan
+        isMuted = config.isMuted
+    }
+
+    /// Apply MIDI routing and mappings. Mixer values are left alone because the live strip
+    /// is the source of truth for them while playing.
+    func applyRouting(_ config: ChannelConfiguration) {
+        audioOutputPairIndex = config.audioOutputPairIndex
+        midiChannel = config.midiChannel
+        midiSourceName = config.midiSourceName
+        scaleFilterEnabled = config.scaleFilterEnabled
+        isChordPadTarget = config.isChordPadTarget
+        isSingleNoteTarget = config.isSingleNoteTarget
+        octaveTranspose = config.octaveTranspose
+        ccParameterMappings = config.ccParameterMappings
+        rebuildCCParamCache()
+    }
+
+    // MARK: - Plugin Restore
+
+    /// Reserve a slot for every configured plugin. Nothing loads until `loadWaitingPlugins`.
+    func prepareSlots(from config: ChannelConfiguration) {
+        instrumentSlot = config.instrument.map { PluginSlot($0) }
+        effectSlots = config.effects.map { PluginSlot($0) }
+    }
+
+    /// Load every waiting slot, one at a time and in chain order.
+    func loadWaitingPlugins(onProgress: (PluginSlot) -> Void = { _ in }) async {
+        for id in ([instrumentSlot?.id].compactMap { $0 } + effectSlots.map(\.id)) {
+            guard let slot = slot(id), slot.status == .waiting else { continue }
+            onProgress(slot)
+            await load(slotID: id)
         }
+        rebuildAudioChain()
+        rebuildCCParamCache()
+    }
 
-        kind = .instrument
-        
-        isLoading = true
-        
-        // Unload existing instrument first
-        unloadInstrument()
-        
-        AVAudioUnit.instantiate(with: description, options: []) { [weak self] audioUnit, error in
-            guard let self = self else { return }
-            
-            DispatchQueue.main.async {
-                self.isLoading = false
-                
-                if let error = error {
-                    print("ChannelStrip \(self.index): Failed to load instrument: \(error)")
-                    completion(false, error)
-                    return
-                }
-                
-                guard let audioUnit = audioUnit else {
-                    completion(false, NSError(domain: "ChannelStrip", code: 2, userInfo: [NSLocalizedDescriptionKey: "AudioUnit is nil"]))
-                    return
-                }
-                
-                self.instrument = audioUnit
-                engine.attach(audioUnit)
-
-                // Apply musical context for tempo sync
-                self.applyMusicalContext(to: audioUnit.auAudioUnit)
-
-                // Connect instrument to first effect or directly to mixer
-                self.rebuildAudioChain()
-                
-                // Ensure channel stays connected to master after chain rebuild
-                AudioEngine.shared.ensureChannelConnections()
-
-                // Rebuild CC-to-parameter cache now that instrument is loaded
-                self.rebuildCCParamCache()
-
-                print("ChannelStrip \(self.index): Loaded instrument")
-                completion(true, nil)
+    /// Give up on plugins that have not finished. Whatever arrives later is dropped.
+    func abandonPendingLoads() {
+        for slot in [instrumentSlot].compactMap({ $0 }) + effectSlots where slot.status == .waiting || slot.status == .loading {
+            updateSlot(slot.id) {
+                $0.status = .failed("Skipped")
+                $0.attempt += 1
             }
         }
     }
-    
+
+    /// Try a failed plugin again, keeping its place, bypass and saved state.
+    func retryPlugin(id: UUID) async {
+        guard slot(id)?.isFailed == true else { return }
+        guard await load(slotID: id) else { return }
+        rebuildAudioChain()
+        onChainRebuilt?()
+        rebuildCCParamCache()
+    }
+
+    @discardableResult
+    private func load(slotID id: UUID) async -> Bool {
+        updateSlot(id) {
+            $0.status = .loading
+            $0.attempt += 1
+        }
+        guard let slot = slot(id) else { return false }
+
+        let result = await instantiate(slot.componentDescription)
+
+        // The channel may have been removed, or this load superseded, while waiting.
+        guard let engine, let current = self.slot(id),
+              current.attempt == slot.attempt, current.status == .loading else {
+            print("ChannelStrip \(index): Ignored late result for '\(slot.name)'")
+            return false
+        }
+
+        switch result {
+        case .success(let audioUnit):
+            engine.attach(audioUnit)
+            applyMusicalContext(to: audioUnit.auAudioUnit)
+            let state = deserializeAUState(current.pendingState)
+            if let state {
+                audioUnit.auAudioUnit.fullState = state
+            }
+            if current.isBypassed {
+                audioUnit.auAudioUnit.shouldBypassEffect = true
+            }
+            updateSlot(id) {
+                $0.audioUnit = audioUnit
+                $0.keepsSavedState = current.pendingState != nil && state == nil
+                $0.pendingState = nil
+                $0.status = .loaded
+            }
+            print("ChannelStrip \(index): Loaded '\(slot.name)'")
+            return true
+        case .failure(let error):
+            updateSlot(id) { $0.status = .failed(error.localizedDescription) }
+            print("ChannelStrip \(index): Failed to load '\(slot.name)': \(error)")
+            return false
+        }
+    }
+
+    /// Create an Audio Unit, giving up after the timeout. Exactly one result is reported.
+    private func instantiate(_ description: AudioComponentDescription) async -> Result<AVAudioUnit, Error> {
+        await withCheckedContinuation { continuation in
+            var isFinished = false  // Main queue only
+            func finish(_ result: Result<AVAudioUnit, Error>) {
+                guard !isFinished else { return }
+                isFinished = true
+                continuation.resume(returning: result)
+            }
+
+            pluginLoader(description) { audioUnit, error in
+                DispatchQueue.main.async {
+                    if let audioUnit {
+                        finish(.success(audioUnit))
+                    } else {
+                        finish(.failure(error ?? PluginLoadError.missingUnit))
+                    }
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + pluginLoadTimeout) {
+                finish(.failure(PluginLoadError.timedOut))
+            }
+        }
+    }
+
+    private func slot(_ id: UUID) -> PluginSlot? {
+        if instrumentSlot?.id == id { return instrumentSlot }
+        return effectSlots.first { $0.id == id }
+    }
+
+    private func updateSlot(_ id: UUID, _ change: (inout PluginSlot) -> Void) {
+        if instrumentSlot?.id == id {
+            change(&instrumentSlot!)
+        } else if let index = effectSlots.firstIndex(where: { $0.id == id }) {
+            change(&effectSlots[index])
+        }
+    }
+
+    /// Detach a slot's plugin from the graph.
+    private func unload(_ slot: PluginSlot) {
+        guard let audioUnit = slot.audioUnit else { return }
+        // Clear blocks before detaching to avoid dangling references
+        audioUnit.auAudioUnit.musicalContextBlock = nil
+        audioUnit.auAudioUnit.transportStateBlock = nil
+        engine?.detach(audioUnit)
+    }
+
+    // MARK: - Instrument Loading
+
+    /// Load an AUv3 instrument into this channel. The current instrument keeps playing
+    /// until the new one is ready, and stays if the new one fails.
+    func loadInstrument(
+        _ description: AudioComponentDescription,
+        id: UUID,
+        name: String = "Instrument",
+        completion: @escaping (Bool, Error?) -> Void
+    ) {
+        var slot = PluginSlot(id: id, name: name, componentDescription: description)
+        pendingInstrumentID = slot.id
+
+        Task {
+            let result = await instantiate(description)
+
+            guard let engine, pendingInstrumentID == slot.id else {
+                completion(false, PluginLoadError.channelUnavailable)
+                return
+            }
+            pendingInstrumentID = nil
+
+            switch result {
+            case .success(let audioUnit):
+                unloadInstrument()
+                kind = .instrument
+                engine.attach(audioUnit)
+                applyMusicalContext(to: audioUnit.auAudioUnit)
+                slot.audioUnit = audioUnit
+                slot.status = .loaded
+                instrumentSlot = slot
+
+                rebuildAudioChain()
+                onChainRebuilt?()
+                rebuildCCParamCache()
+
+                print("ChannelStrip \(index): Loaded instrument")
+                completion(true, nil)
+            case .failure(let error):
+                print("ChannelStrip \(index): Failed to load instrument: \(error)")
+                completion(false, error)
+            }
+        }
+    }
+
     /// Unload the current instrument
     func unloadInstrument() {
-        guard let instrument = instrument, let engine = engine else { return }
-
-        // Clear blocks before detaching to avoid dangling references
-        instrument.auAudioUnit.musicalContextBlock = nil
-        instrument.auAudioUnit.transportStateBlock = nil
-
-        engine.detach(instrument)
-        self.instrument = nil
-        self.instrumentInfo = nil
+        guard let slot = instrumentSlot else { return }
+        unload(slot)
+        instrumentSlot = nil
+        instrumentInfo = nil
 
         rebuildAudioChain()
-        AudioEngine.shared.ensureChannelConnections()
+        onChainRebuilt?()
     }
 
     /// Use the device/interface input as this channel's audio source.
-    func useAudioInput(_ inputNode: AVAudioNode) {
+    /// AudioEngine must rebuild the input fan-out afterwards.
+    func useAudioInput() {
+        guard let engine else { return }
         kind = .audioInput
-        audioInputNode = inputNode
 
-        if let instrument, let engine {
-            instrument.auAudioUnit.musicalContextBlock = nil
-            instrument.auAudioUnit.transportStateBlock = nil
-            engine.detach(instrument)
-            self.instrument = nil
-            self.instrumentInfo = nil
+        if let slot = instrumentSlot {
+            unload(slot)
+            instrumentSlot = nil
+            instrumentInfo = nil
+        }
+
+        if inputMixer == nil {
+            let node = AVAudioMixerNode()
+            engine.attach(node)
+            node.outputVolume = isInputSilenced ? 0 : 1
+            inputMixer = node
         }
 
         midiSourceName = "__none__"
@@ -278,151 +543,122 @@ final class ChannelStrip: Identifiable {
     /// Use an AUv3 instrument as this channel's audio source.
     func useInstrumentSource() {
         kind = .instrument
-        audioInputNode = nil
+        if let inputMixer {
+            engine?.detach(inputMixer)
+            self.inputMixer = nil
+        }
         rebuildAudioChain()
     }
-    
+
     // MARK: - Effects Chain
-    
+
     /// Add an effect to the insert chain
-    func addEffect(_ description: AudioComponentDescription, completion: @escaping (Bool, Error?) -> Void) {
-        guard let engine = engine else {
-            completion(false, NSError(domain: "ChannelStrip", code: 1, userInfo: [NSLocalizedDescriptionKey: "Engine not available"]))
+    func addEffect(
+        _ description: AudioComponentDescription,
+        id: UUID,
+        name: String = "Effect",
+        completion: @escaping (Bool, Error?) -> Void
+    ) {
+        guard engine != nil else {
+            completion(false, PluginLoadError.channelUnavailable)
             return
         }
-        
-        guard effects.count < maxEffects else {
-            completion(false, NSError(domain: "ChannelStrip", code: 3, userInfo: [NSLocalizedDescriptionKey: "Maximum effects reached"]))
+
+        guard effectSlots.count < maxEffects else {
+            completion(false, PluginLoadError.maximumEffects)
             return
         }
-        
-        isLoading = true
-        
-        AVAudioUnit.instantiate(with: description, options: []) { [weak self] audioUnit, error in
-            guard let self = self else { return }
-            
-            DispatchQueue.main.async {
-                self.isLoading = false
-                
-                if let error = error {
-                    print("ChannelStrip \(self.index): Failed to load effect: \(error)")
-                    completion(false, error)
-                    return
-                }
-                
-                guard let audioUnit = audioUnit else {
-                    completion(false, NSError(domain: "ChannelStrip", code: 2, userInfo: [NSLocalizedDescriptionKey: "AudioUnit is nil"]))
-                    return
-                }
-                
-                self.effects.append(audioUnit)
-                self.effectBypasses.append(false)  // New effects start un-bypassed
-                engine.attach(audioUnit)
 
-                // Apply musical context for tempo sync
-                self.applyMusicalContext(to: audioUnit.auAudioUnit)
+        let slot = PluginSlot(id: id, name: name, componentDescription: description)
+        effectSlots.append(slot)
 
-                // Small delay to let the audio unit initialize before rebuilding chain
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    self.rebuildAudioChain()
-                    AudioEngine.shared.ensureChannelConnections()
-                    
-                    // Verify mixer is still connected
-                    let mixerOutputConnections = engine.outputConnectionPoints(for: self.mixer, outputBus: 0)
-                    if mixerOutputConnections.isEmpty {
-                        print("⚠️ ChannelStrip \(self.index): Mixer STILL disconnected after ensureChannelConnections!")
-                    } else {
-                        print("✅ ChannelStrip \(self.index): Mixer connected to \(mixerOutputConnections.count) output(s)")
-                    }
-                    
-                    print("ChannelStrip \(self.index): Added effect (\(self.effects.count) total)")
-                    completion(true, nil)
+        Task {
+            guard await load(slotID: slot.id) else {
+                // Nothing is saved for this effect yet, so an empty slot would shift later ones.
+                let reason = self.slot(slot.id).map(\.status)
+                effectSlots.removeAll { $0.id == slot.id }
+                if case .failed(let message) = reason {
+                    completion(false, NSError(domain: "ChannelStrip", code: 2, userInfo: [NSLocalizedDescriptionKey: message]))
+                } else {
+                    completion(false, PluginLoadError.channelUnavailable)
                 }
+                return
             }
+
+            // Small delay to let the audio unit initialize before rebuilding chain
+            try? await Task.sleep(for: .milliseconds(50))
+            guard self.slot(slot.id) != nil else {
+                completion(false, PluginLoadError.channelUnavailable)
+                return
+            }
+
+            rebuildAudioChain()
+            onChainRebuilt?()
+            print("ChannelStrip \(index): Added effect (\(effectSlots.count) total)")
+            completion(true, nil)
         }
     }
-    
+
+    /// Where an effect is in the chain. The saved configuration can be missing an effect that
+    /// is still loading, so an index into one list must not be used on the other.
+    func effectIndex(id: UUID) -> Int? {
+        effectSlots.firstIndex { $0.id == id }
+    }
+
+    /// Put saved effects in chain order. Effects can finish loading in another order than
+    /// they were added. Anything without a slot goes last.
+    func sortEffects(in config: inout ChannelConfiguration) {
+        let ordered = effectSlots.compactMap { slot in config.effects.first { $0.id == slot.id } }
+        config.effects = ordered + config.effects.filter { effectIndex(id: $0.id) == nil }
+    }
+
     /// Remove an effect at index
     func removeEffect(at index: Int) {
-        guard index < effects.count, let engine = engine else {
-            print("⚠️ ChannelStrip \(self.index): removeEffect - invalid index \(index) (effects: \(effects.count))")
+        guard effectSlots.indices.contains(index) else {
+            print("⚠️ ChannelStrip \(self.index): removeEffect - invalid index \(index) (effects: \(effectSlots.count))")
             return
         }
 
         print("🗑️ ChannelStrip \(self.index): Removing effect at index \(index)")
 
-        let effect = effects.remove(at: index)
+        let slot = effectSlots.remove(at: index)
         effectParameterCache.removeAll()
         // effectInfos might be out of sync (e.g., during session restore), so check bounds
         if index < effectInfos.count {
             effectInfos.remove(at: index)
         }
-        if index < effectBypasses.count {
-            effectBypasses.remove(at: index)
-        }
-
-        // Clear blocks before detaching to avoid dangling references
-        effect.auAudioUnit.musicalContextBlock = nil
-        effect.auAudioUnit.transportStateBlock = nil
-
-        engine.detach(effect)
+        unload(slot)
 
         rebuildAudioChain()
 
         // CRITICAL: Reconnect mixer to master - rebuildAudioChain can disconnect it
-        AudioEngine.shared.ensureChannelConnections()
-
-        // Verify mixer is still connected to master
-        let mixerOutputConnections = engine.outputConnectionPoints(for: mixer, outputBus: 0)
-        if mixerOutputConnections.isEmpty {
-            print("⚠️ ChannelStrip \(self.index): Mixer STILL disconnected after ensureChannelConnections!")
-        } else {
-            print("✅ ChannelStrip \(self.index): Effect removed, \(effects.count) remaining, mixer connected")
-        }
+        onChainRebuilt?()
     }
 
-    /// Toggle bypass on an effect
+    /// Toggle bypass on an effect. A plugin that has not loaded picks this up when it does.
     func setEffectBypassed(_ bypassed: Bool, at index: Int) {
-        guard index < effects.count else {
-            print("⚠️ ChannelStrip \(self.index): setEffectBypassed - invalid index \(index) (effects: \(effects.count))")
+        guard effectSlots.indices.contains(index) else {
+            print("⚠️ ChannelStrip \(self.index): setEffectBypassed - invalid index \(index) (effects: \(effectSlots.count))")
             return
         }
-        
-        let effect = effects[index]
-        let auUnit = effect.auAudioUnit
-        
-        // Set bypass on the AUAudioUnit
+
+        effectSlots[index].isBypassed = bypassed
+        guard let auUnit = effectSlots[index].audioUnit?.auAudioUnit else { return }
         auUnit.shouldBypassEffect = bypassed
-        
-        // Verify it was set
-        let actualBypass = auUnit.shouldBypassEffect
-        
-        // Update observable state so SwiftUI can react
-        if index < effectBypasses.count {
-            effectBypasses[index] = bypassed
-        }
-        
-        print("🔇 ChannelStrip \(self.index): Effect[\(index)] bypass requested=\(bypassed), actual=\(actualBypass)")
-        
+
         // If bypass didn't work, some AUv3s don't support it - log a warning
-        if actualBypass != bypassed {
+        if auUnit.shouldBypassEffect != bypassed {
             print("⚠️ ChannelStrip \(self.index): Effect[\(index)] bypass not supported by this plugin")
         }
     }
-    
+
     /// Apply bypass states from preset
     func applyEffectBypasses(_ bypasses: [Bool]) {
-        for (index, bypassed) in bypasses.enumerated() {
-            if index < effects.count {
-                effects[index].auAudioUnit.shouldBypassEffect = bypassed
-                // Update observable state
-                if index < effectBypasses.count {
-                    effectBypasses[index] = bypassed
-                }
-            }
+        for (index, bypassed) in bypasses.enumerated() where effectSlots.indices.contains(index) {
+            setEffectBypassed(bypassed, at: index)
         }
     }
-    
+
     // MARK: - Audio Chain Management
 
     /// Verify the full strip chain reaches the channel mixer.
@@ -432,11 +668,8 @@ final class ChannelStrip: Identifiable {
         let mixerConnectedToMaster = !engine.outputConnectionPoints(for: mixer, outputBus: 0).isEmpty
         guard mixerConnectedToMaster else { return false }
 
-        if instrument == nil && effects.isEmpty {
-            return kind == .instrument
-        }
-
-        guard let sourceNode = sourceNode else { return false }
+        // Without a source there is nothing to connect
+        guard let sourceNode = sourceNode else { return true }
         var previousNode: AVAudioNode? = sourceNode
 
         for effect in effects {
@@ -465,10 +698,8 @@ final class ChannelStrip: Identifiable {
         print("🔧 ChannelStrip \(index): Rebuilding audio chain (kind: \(kind.rawValue), instrument: \(instrument != nil), effects: \(effects.count))")
 
         // Disconnect existing connections from nodes we'll reconnect
-        // Hardware input is a shared I/O node. AVAudioEngine can retain stale
-        // source mixer connections unless the input node output is cleared.
-        if kind == .audioInput, let audioInputNode {
-            engine.disconnectNodeOutput(audioInputNode)
+        if let inputMixer {
+            engine.disconnectNodeOutput(inputMixer)
         }
         engine.disconnectNodeInput(mixer)
         if let instrument = instrument {
@@ -486,13 +717,9 @@ final class ChannelStrip: Identifiable {
 
         for (i, effect) in effects.enumerated() {
             if let prev = previousNode {
-                if connect(prev, to: effect, engine: engine) {
-                    print("   Connected \(type(of: prev)) → effect[\(i)]")
-                    previousNode = effect
-                } else {
-                    print("   ⚠️ Skipped effect[\(i)] connection: source format is not ready")
-                    previousNode = nil
-                }
+                engine.connect(prev, to: effect, format: connectionFormat(from: prev))
+                print("   Connected \(type(of: prev)) → effect[\(i)]")
+                previousNode = effect
             } else {
                 // No source yet - effect can't receive input
                 // This is okay during async loading; chain will rebuild when the source loads
@@ -503,11 +730,8 @@ final class ChannelStrip: Identifiable {
 
         // Connect final node to mixer
         if let finalNode = previousNode {
-            if connect(finalNode, to: mixer, engine: engine) {
-                print("   Connected \(type(of: finalNode)) → mixer")
-            } else {
-                print("   ⚠️ Skipped mixer connection: source format is not ready")
-            }
+            engine.connect(finalNode, to: mixer, format: connectionFormat(from: finalNode))
+            print("   Connected \(type(of: finalNode)) → mixer")
         } else if !effects.isEmpty {
             print("   ⚠️ No source - effects waiting for input")
         } else {
@@ -521,31 +745,17 @@ final class ChannelStrip: Identifiable {
     }
 
     private var sourceNode: AVAudioNode? {
-        kind == .audioInput ? audioInputNode : instrument
+        kind == .audioInput ? inputMixer : instrument
     }
 
+    /// The input mixer hands stereo to the effects whatever the hardware provides, because
+    /// many effects refuse mono or multichannel input. Other nodes negotiate their format.
     private func connectionFormat(from node: AVAudioNode) -> AVAudioFormat? {
-        if node === audioInputNode {
-            let format = node.outputFormat(forBus: 0)
-            guard format.sampleRate > 0, format.channelCount > 0 else {
-                print("   ⚠️ Audio input format not ready: \(format.sampleRate)Hz / \(format.channelCount)ch")
-                return nil
-            }
-            return format
-        }
-        return nil
+        guard node === inputMixer, let engine else { return nil }
+        let sampleRate = engine.hardwareOutputFormat.sampleRate
+        return AVAudioFormat(standardFormatWithSampleRate: sampleRate > 0 ? sampleRate : 48000, channels: 2)
     }
 
-    private func connect(_ source: AVAudioNode, to destination: AVAudioNode, engine: AVAudioEngine) -> Bool {
-        let format = connectionFormat(from: source)
-        if source === audioInputNode, format == nil {
-            return false
-        }
-
-        engine.connect(source, to: destination, format: format)
-        return true
-    }
-    
     /// Debug helper to verify the audio chain is fully connected
     private func debugVerifyChain(engine: AVAudioEngine) {
         print("   📊 Chain verification for channel \(index):")
@@ -587,85 +797,12 @@ final class ChannelStrip: Identifiable {
 
     // MARK: - Host Musical Context (Tempo Sync)
 
-    /// Update the musical context (tempo, transport) for all hosted plugins
-    /// Note: We only update the values here - the blocks read from these values
-    /// and were set once when the AU was loaded. Don't re-apply blocks while
-    /// audio is rendering as it causes race conditions.
-    func updateMusicalContext(tempo: Double, isPlaying: Bool) {
-        hostTempo = tempo
-        hostIsPlaying = isPlaying
-        print("ChannelStrip \(index): Musical context updated - tempo: \(tempo) BPM, playing: \(isPlaying)")
-        // Blocks already reference hostTempo and hostIsPlaying via weak self
-        // No need to re-apply them - that causes race conditions on the audio thread
-    }
-
-    /// Apply musical context blocks to a newly loaded AU (called once at load time)
-    /// This should only be called when first loading an instrument/effect,
-    /// NOT when tempo changes (use updateMusicalContext for that)
-    func applyMusicalContextToAllAUs() {
-        if let instrument = instrument {
-            applyMusicalContext(to: instrument.auAudioUnit)
-        }
-        for effect in effects {
-            applyMusicalContext(to: effect.auAudioUnit)
-        }
-    }
-
-    /// Apply musical context block to a single AU
+    /// Give a newly loaded AU the shared host clock (called once at load time).
+    /// Tempo changes reach it through the clock, so the blocks are never replaced while rendering.
     private func applyMusicalContext(to au: AUAudioUnit) {
-        // Create the musical context block that plugins will query
-        au.musicalContextBlock = { [weak self] (
-            currentTempo: UnsafeMutablePointer<Double>?,
-            timeSignatureNumerator: UnsafeMutablePointer<Double>?,
-            timeSignatureDenominator: UnsafeMutablePointer<Int>?,
-            currentBeatPosition: UnsafeMutablePointer<Double>?,
-            sampleOffsetToNextBeat: UnsafeMutablePointer<Int>?,
-            currentMeasureDownbeatPosition: UnsafeMutablePointer<Double>?
-        ) -> Bool in
-            guard let self = self else { return false }
-
-            // Provide tempo
-            currentTempo?.pointee = self.hostTempo
-
-            // 4/4 time signature
-            timeSignatureNumerator?.pointee = 4.0
-            timeSignatureDenominator?.pointee = 4
-
-            // Beat position (simplified - real implementation would track this precisely)
-            currentBeatPosition?.pointee = 0.0
-            sampleOffsetToNextBeat?.pointee = 0
-            currentMeasureDownbeatPosition?.pointee = 0.0
-
-            return true
-        }
-
-        // Also set the transport state block
-        au.transportStateBlock = { [weak self] (
-            transportStateFlags: UnsafeMutablePointer<AUHostTransportStateFlags>?,
-            currentSamplePosition: UnsafeMutablePointer<Double>?,
-            cycleStartBeatPosition: UnsafeMutablePointer<Double>?,
-            cycleEndBeatPosition: UnsafeMutablePointer<Double>?
-        ) -> Bool in
-            guard let self = self else { return false }
-
-            // AUHostTransportStateFlags raw values:
-            // Changed = 1, Moving = 2, Recording = 4, Cycling = 8
-            var rawFlags: UInt = 1  // Changed
-            if self.hostIsPlaying {
-                rawFlags |= 2  // Moving (playing)
-            }
-
-            transportStateFlags?.pointee = AUHostTransportStateFlags(rawValue: rawFlags)
-            currentSamplePosition?.pointee = 0
-            cycleStartBeatPosition?.pointee = 0
-            cycleEndBeatPosition?.pointee = 0
-
-            return true
-        }
-
-        print("ChannelStrip \(index): Applied musical context (tempo: \(hostTempo) BPM)")
+        au.musicalContextBlock = clock.makeMusicalContextBlock()
+        au.transportStateBlock = clock.makeTransportStateBlock()
     }
-
 
     // MARK: - MIDI Handling
     
@@ -694,12 +831,7 @@ final class ChannelStrip: Identifiable {
     func sendMIDI(controlChange cc: UInt8, value: UInt8, channel: UInt8 = 0) {
         guard let instrument = instrument else { return }
 
-        // Check for CC-to-parameter mapping — set the parameter directly
-        if let cached = ccParamCache[cc] {
-            let normalized = Float(value) / 127.0
-            let paramValue = cached.minValue + normalized * cached.range
-            cached.param.setValue(paramValue, originator: nil)
-        }
+        setMappedParameter(cc, value: value)
 
         // Also send as raw MIDI CC (some synths do handle certain CCs natively)
         if let midiBlock = instrument.auAudioUnit.scheduleMIDIEventBlock {
@@ -710,6 +842,13 @@ final class ChannelStrip: Identifiable {
         }
     }
     
+    /// Set the plugin parameter this CC is mapped to, if any
+    private func setMappedParameter(_ cc: UInt8, value: UInt8) {
+        guard let cached = ccParamCache[cc] else { return }
+        let normalized = Float(value) / 127.0
+        cached.param.setValue(cached.minValue + normalized * cached.range, originator: nil)
+    }
+
     func sendMIDI(pitchBend lsb: UInt8, msb: UInt8, channel: UInt8 = 0) {
         guard let instrument = instrument else { return }
         if let midiBlock = instrument.auAudioUnit.scheduleMIDIEventBlock {
@@ -721,6 +860,38 @@ final class ChannelStrip: Identifiable {
         }
     }
     
+    // MARK: - Pedals
+
+    /// Last value of each pedal from each control. An empty entry means the instrument was
+    /// told the pedal is up. This lives on the strip so that it goes away with the strip or
+    /// its instrument: a stale value would hold sustain down for good.
+    @ObservationIgnored private var pedals: [UInt8: [PedalControl: UInt8]] = [:]
+
+    func isPedalHeld(_ cc: UInt8, by control: PedalControl) -> Bool {
+        pedals[cc]?[control] != nil
+    }
+
+    var heldPedals: [(cc: UInt8, control: PedalControl)] {
+        pedals.flatMap { cc, holders in holders.keys.map { (cc, $0) } }
+    }
+
+    /// Record a pedal movement. Returns what the instrument should now be sent, which is the
+    /// furthest any control holds the pedal down, or nil when that has not changed.
+    func movePedal(_ cc: UInt8, to value: UInt8, from control: PedalControl) -> UInt8? {
+        let previous = pedals[cc].map { $0.values.max() ?? 0 }
+        pedals[cc, default: [:]][control] = value > 0 ? value : nil
+        let current = pedals[cc]?.values.max() ?? 0
+        guard current == previous else { return current }
+
+        // The parameter can have been changed in the plugin since, so it always follows
+        setMappedParameter(cc, value: current)
+        return nil
+    }
+
+    func forgetPedals() {
+        pedals.removeAll()
+    }
+
     // MARK: - CC Parameter Mapping
 
     /// Rebuild the CC-to-parameter cache from saved mappings.
@@ -749,8 +920,7 @@ final class ChannelStrip: Identifiable {
 
     /// Get writable parameters exposed by an effect insert.
     func getEffectParameters(at index: Int) -> [AUParameterInfo] {
-        guard effects.indices.contains(index),
-              let parameterTree = effects[index].auAudioUnit.parameterTree else { return [] }
+        guard let parameterTree = effectSlots[safe: index]?.audioUnit?.auAudioUnit.parameterTree else { return [] }
         return collectParameters(from: parameterTree).filter(\.isWritable)
     }
 
@@ -765,10 +935,10 @@ final class ChannelStrip: Identifiable {
         outputMinimum: Float,
         outputMaximum: Float
     ) -> Bool {
-        guard effects.indices.contains(index),
-              let parameterTree = effects[index].auAudioUnit.parameterTree else { return false }
+        guard let slot = effectSlots[safe: index],
+              let parameterTree = slot.audioUnit?.auAudioUnit.parameterTree else { return false }
 
-        let cacheKey = "\(index):\(keyPath ?? fallbackAddress.map(String.init) ?? "unknown")"
+        let cacheKey = "\(slot.id):\(keyPath ?? fallbackAddress.map(String.init) ?? "unknown")"
         guard let parameter = effectParameterCache[cacheKey]
                 ?? resolveParameter(in: parameterTree, keyPath: keyPath, fallbackAddress: fallbackAddress),
               parameter.flags.contains(.flag_IsWritable) else { return false }
@@ -910,12 +1080,12 @@ final class ChannelStrip: Identifiable {
     
     /// Get the view controller for an effect's UI
     func getEffectViewController(at index: Int, completion: @escaping (UIViewController?) -> Void) {
-        guard index < effects.count else {
+        guard let effect = effectSlots[safe: index]?.audioUnit else {
             completion(nil)
             return
         }
         
-        effects[index].auAudioUnit.requestViewController { viewController in
+        effect.auAudioUnit.requestViewController { viewController in
             DispatchQueue.main.async {
                 completion(viewController)
             }
@@ -928,7 +1098,8 @@ final class ChannelStrip: Identifiable {
     func getState() -> ChannelStripState {
         var effectStates: [PluginState] = []
         
-        for (index, effect) in effects.enumerated() {
+        for (index, slot) in effectSlots.enumerated() {
+            guard let effect = slot.audioUnit else { continue }
             let info = index < effectInfos.count ? effectInfos[index] : nil
             let state = PluginState(
                 audioComponentDescription: effect.audioComponentDescription,
@@ -991,26 +1162,45 @@ final class ChannelStrip: Identifiable {
         }
     }
     
-    /// Restore the instrument's full state (preset) from saved data
-    func restoreInstrumentState(_ presetData: Data?) {
-        guard let instrument = instrument,
-              let state = deserializeAUState(presetData) else { return }
-        
-        instrument.auAudioUnit.fullState = state
-        print("ChannelStrip \(index): Restored instrument preset state")
+    var loadedSlotIDs: [UUID] {
+        ([instrumentSlot].compactMap { $0 } + effectSlots).filter { $0.audioUnit != nil }.map(\.id)
     }
-    
-    /// Restore an effect's full state (preset) from saved data
-    func restoreEffectState(_ presetData: Data?, at effectIndex: Int) {
-        guard effectIndex < effects.count,
-              let state = deserializeAUState(presetData) else { return }
-        
-        effects[effectIndex].auAudioUnit.fullState = state
-        print("ChannelStrip \(index): Restored effect[\(effectIndex)] preset state")
+
+    /// Copy live plugin state into the matching entries of a saved channel. Plugins that are
+    /// not loaded keep whatever was saved for them.
+    func captureState(into config: inout ChannelConfiguration) {
+        for id in loadedSlotIDs {
+            captureState(ofSlot: id, into: &config)
+        }
     }
-    
+
+    /// Copy the live state of one plugin. This can be slow, because the plugin decides how
+    /// much work it is.
+    func captureState(ofSlot id: UUID, into config: inout ChannelConfiguration) {
+        guard let slot = slot(id), let audioUnit = slot.audioUnit else { return }
+        let data = slot.keepsSavedState ? nil : serializeAUState(audioUnit.auAudioUnit.fullState)
+
+        if config.instrument?.id == id {
+            if let data { config.instrument?.presetData = data }
+        } else if let index = config.effects.firstIndex(where: { $0.id == id }) {
+            if let data { config.effects[index].presetData = data }
+            config.effects[index].isBypassed = slot.isBypassed
+        }
+    }
+
+    /// The current sound of a plugin, or nil if the plugin does not provide one that can be saved.
+    func liveState(ofSlot id: UUID) -> Data? {
+        serializeAUState(slot(id)?.audioUnit?.auAudioUnit.fullState)
+    }
+
+    /// The unreadable preset is safe elsewhere, so the current sound may be saved again.
+    func stopKeepingSavedState(ofSlot id: UUID) {
+        updateSlot(id) { $0.keepsSavedState = false }
+    }
+
     // MARK: - Cleanup
     
+    /// Take this channel out of the graph for good. Loads still in flight are dropped.
     func cleanup() {
         guard let engine = engine else { return }
 
@@ -1019,38 +1209,30 @@ final class ChannelStrip: Identifiable {
             meterTap = false
         }
 
-        engine.disconnectNodeInput(mixer)
-        engine.disconnectNodeOutput(mixer)
-
-        if kind == .audioInput, let audioInputNode {
-            engine.disconnectNodeOutput(audioInputNode)
+        for slot in [instrumentSlot].compactMap({ $0 }) + effectSlots {
+            unload(slot)
         }
-
-        // Clear musical context blocks before detaching to avoid dangling references
-        if let instrument = instrument {
-            instrument.auAudioUnit.musicalContextBlock = nil
-            instrument.auAudioUnit.transportStateBlock = nil
-            engine.disconnectNodeOutput(instrument)
-            engine.detach(instrument)
+        if let inputMixer {
+            engine.detach(inputMixer)
         }
-
-        for effect in effects {
-            effect.auAudioUnit.musicalContextBlock = nil
-            effect.auAudioUnit.transportStateBlock = nil
-            engine.disconnectNodeInput(effect)
-            engine.disconnectNodeOutput(effect)
-            engine.detach(effect)
-        }
-
         engine.detach(mixer)
 
-        // Clear references
-        self.instrument = nil
-        self.instrumentInfo = nil
-        self.audioInputNode = nil
-        self.effects.removeAll()
-        self.effectInfos.removeAll()
-        self.effectBypasses.removeAll()
+        discard()
+    }
+
+    /// Forget the graph without touching it, for when the system has already torn it down.
+    func discard() {
+        engine = nil
+        onMixerStateChanged = nil
+        onChainRebuilt = nil
+        pendingInstrumentID = nil
+        instrumentSlot = nil
+        instrumentInfo = nil
+        inputMixer = nil
+        effectSlots.removeAll()
+        effectInfos.removeAll()
+        effectParameterCache.removeAll()
+        ccParamCache.removeAll()
     }
 }
 
@@ -1121,6 +1303,14 @@ extension AudioComponentDescription: Equatable {
         lhs.componentManufacturer == rhs.componentManufacturer &&
         lhs.componentFlags == rhs.componentFlags &&
         lhs.componentFlagsMask == rhs.componentFlagsMask
+    }
+}
+
+extension AVAudioEngine {
+    /// The format the output device is using now. `inputFormat` on the output node would
+    /// return whatever we last connected with.
+    var hardwareOutputFormat: AVAudioFormat {
+        isInManualRenderingMode ? manualRenderingFormat : outputNode.outputFormat(forBus: 0)
     }
 }
 

@@ -18,6 +18,7 @@ struct ChannelDetailView: View {
     @State private var showingEffectPicker = false
     @State private var showingPluginUI = false
     @State private var pluginViewController: UIViewController?
+    @State private var openPluginID: UUID?
     @State private var isLearningFaderCC = false
     @State private var isLearningFaderNote = false
     @State private var showingDeleteConfirmation = false
@@ -85,6 +86,9 @@ struct ChannelDetailView: View {
             }
         }
         .sheet(isPresented: $showingPluginUI, onDismiss: {
+            if let openPluginID {
+                SessionStore.shared.useCurrentSound(ofSlot: openPluginID, in: channel)
+            }
             // Sync plugin preset state back to session when UI is dismissed
             SessionStore.shared.syncPluginStateFromAudioEngine()
             SessionStore.shared.saveCurrentSession()
@@ -110,7 +114,7 @@ struct ChannelDetailView: View {
                 channelId: config.id,
                 pluginId: target.plugin.id,
                 pluginName: target.plugin.name,
-                parameters: channel.getEffectParameters(at: target.effectIndex)
+                parameters: channel.effectIndex(id: target.id).map(channel.getEffectParameters) ?? []
             )
         }
         .confirmationDialog("Delete Channel", isPresented: $showingDeleteConfirmation) {
@@ -338,6 +342,10 @@ struct ChannelDetailView: View {
                 }
             }
             
+            if let instrument = config.instrument {
+                pluginFailure(instrument)
+            }
+
             if channel.isLoading {
                 HStack {
                     ProgressView()
@@ -347,6 +355,38 @@ struct ChannelDetailView: View {
                         .foregroundStyle(TEColors.midGray)
                 }
             }
+        }
+    }
+
+    /// Why a plugin is missing, with a way to load it again. Its saved settings are kept.
+    @ViewBuilder
+    private func pluginFailure(_ plugin: PluginConfiguration) -> some View {
+        if let slot = channel.failedSlots.first(where: { $0.id == plugin.id }), case .failed(let reason) = slot.status {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12, weight: .bold))
+                Text("NOT LOADED: \(reason.uppercased())")
+                    .font(TEFonts.mono(9, weight: .bold))
+                    .lineLimit(2)
+                Spacer()
+                TEButton(label: "RETRY", style: .secondary) {
+                    Task { await channel.retryPlugin(id: plugin.id) }
+                }
+            }
+            .foregroundStyle(TEColors.red)
+        } else if channel.unreadableSlots.contains(where: { $0.id == plugin.id }) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12, weight: .bold))
+                Text("SAVED SOUND COULD NOT BE READ. PLAYING THE DEFAULT")
+                    .font(TEFonts.mono(9, weight: .bold))
+                    .lineLimit(3)
+                Spacer()
+                TEButton(label: "USE CURRENT SOUND", style: .secondary) {
+                    SessionStore.shared.useCurrentSound(ofSlot: plugin.id, in: channel)
+                }
+            }
+            .foregroundStyle(TEColors.red)
         }
     }
 
@@ -369,18 +409,6 @@ struct ChannelDetailView: View {
         }
 
         return options
-    }
-
-    private var audioOutputOptions: [(key: Int, value: String)] {
-        let options = audioEngine.availableOutputPairs.map { pair in
-            (key: pair.id, value: pair.name)
-        }
-
-        if options.contains(where: { $0.key == config.audioOutputPairIndex }) {
-            return options
-        }
-
-        return options + [(key: config.audioOutputPairIndex, value: "OUT \(config.audioOutputPairIndex + 1) (OFFLINE)")]
     }
 
     private var audioInputSection: some View {
@@ -433,20 +461,8 @@ struct ChannelDetailView: View {
                     .fill(TEColors.lightGray)
                     .frame(height: 1)
 
-                TEPicker(
-                    label: "OUTPUT",
-                    selection: Binding(
-                        get: { config.audioOutputPairIndex },
-                        set: { newValue in
-                            config.audioOutputPairIndex = newValue
-                            channel.audioOutputPairIndex = newValue
-                        }
-                    ),
-                    orderedOptions: audioOutputOptions
-                )
-
                 HStack {
-                    Text("ROUTE")
+                    Text("OUTPUT")
                         .font(TEFonts.mono(10, weight: .medium))
                         .foregroundStyle(TEColors.midGray)
 
@@ -455,13 +471,6 @@ struct ChannelDetailView: View {
                     Text(audioEngine.currentOutputName.uppercased())
                         .font(TEFonts.mono(12, weight: .bold))
                         .foregroundStyle(TEColors.black)
-                }
-
-                if audioEngine.availableOutputPairs.count <= 1 {
-                    Text("ADDITIONAL OUTPUT PAIRS APPEAR WHEN THE CONNECTED INTERFACE EXPOSES THEM.")
-                        .font(TEFonts.mono(9, weight: .medium))
-                        .foregroundStyle(TEColors.midGray)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .padding(16)
@@ -493,6 +502,7 @@ struct ChannelDetailView: View {
             VStack(spacing: 8) {
                 ForEach(Array(config.effects.enumerated()), id: \.element.id) { index, effect in
                     effectSlot(effect: effect, index: index)
+                    pluginFailure(effect)
                 }
                 
                 if config.effects.count < channel.maxEffects {
@@ -519,8 +529,8 @@ struct ChannelDetailView: View {
     }
     
     private func effectSlot(effect: PluginConfiguration, index: Int) -> some View {
-        // Use observable effectBypasses array for SwiftUI reactivity
-        let isBypassed = channel.effectBypasses[safe: index] ?? false
+        // Read from the observable slots for SwiftUI reactivity
+        let isBypassed = channel.effectSlots.first { $0.id == effect.id }?.isBypassed ?? false
         
         return HStack(spacing: 12) {
             // Index
@@ -546,7 +556,7 @@ struct ChannelDetailView: View {
             
             // UI button
             Button {
-                openEffectUI(at: index)
+                openEffectUI(effect.id)
             } label: {
                 Text("UI")
                     .font(TEFonts.mono(10, weight: .bold))
@@ -560,7 +570,7 @@ struct ChannelDetailView: View {
             }
 
             Button {
-                effectControlTarget = EffectControlTarget(effectIndex: index, plugin: effect)
+                effectControlTarget = EffectControlTarget(plugin: effect)
             } label: {
                 Text("CTRL")
                     .font(TEFonts.mono(9, weight: .bold))
@@ -572,9 +582,11 @@ struct ChannelDetailView: View {
             
             // Bypass toggle
             Button {
-                // Toggle using observable state
-                let currentBypass = channel.effectBypasses[safe: index] ?? false
-                channel.setEffectBypassed(!currentBypass, at: index)
+                guard let slotIndex = channel.effectIndex(id: effect.id) else { return }
+                channel.setEffectBypassed(!isBypassed, at: slotIndex)
+                if let savedIndex = config.effects.firstIndex(where: { $0.id == effect.id }) {
+                    config.effects[savedIndex].isBypassed = !isBypassed
+                }
             } label: {
                 Rectangle()
                     .fill(isBypassed ? TEColors.lightGray : TEColors.green)
@@ -589,10 +601,10 @@ struct ChannelDetailView: View {
             // Remove
             Button {
                 SessionStore.shared.removeControlBindings(channelId: config.id, pluginId: effect.id)
-                channel.removeEffect(at: index)
-                if index < config.effects.count {
-                    config.effects.remove(at: index)
+                if let slotIndex = channel.effectIndex(id: effect.id) {
+                    channel.removeEffect(at: slotIndex)
                 }
+                config.effects.removeAll { $0.id == effect.id }
                 SessionStore.shared.saveCurrentSession()
                 // Ensure channel connections to master are maintained
                 AudioEngine.shared.ensureChannelConnections()
@@ -1009,35 +1021,33 @@ struct ChannelDetailView: View {
     
     // MARK: - Plugin Loading
     
+    private func configuration(for component: AVAudioUnitComponent) -> PluginConfiguration {
+        PluginConfiguration(
+            name: component.name,
+            manufacturerName: component.manufacturerName,
+            componentType: component.audioComponentDescription.componentType,
+            componentSubType: component.audioComponentDescription.componentSubType,
+            componentManufacturer: component.audioComponentDescription.componentManufacturer
+        )
+    }
+
     private func loadInstrument(_ component: AVAudioUnitComponent) {
-        channel.loadInstrument(component.audioComponentDescription) { success, error in
+        let plugin = configuration(for: component)
+        channel.loadInstrument(component.audioComponentDescription, id: plugin.id, name: plugin.name) { success, error in
             if success {
                 config.kind = .instrument
                 channel.instrumentInfo = pluginManager.getInfo(for: component)
-                config.instrument = PluginConfiguration(
-                    name: component.name,
-                    manufacturerName: component.manufacturerName,
-                    componentType: component.audioComponentDescription.componentType,
-                    componentSubType: component.audioComponentDescription.componentSubType,
-                    componentManufacturer: component.audioComponentDescription.componentManufacturer
-                )
+                config.instrument = plugin
             }
         }
     }
     
     private func loadEffect(_ component: AVAudioUnitComponent) {
-        channel.addEffect(component.audioComponentDescription) { success, error in
+        let plugin = configuration(for: component)
+        channel.addEffect(component.audioComponentDescription, id: plugin.id, name: plugin.name) { success, error in
             if success {
                 channel.effectInfos.append(pluginManager.getInfo(for: component))
-                config.effects.append(PluginConfiguration(
-                    name: component.name,
-                    manufacturerName: component.manufacturerName,
-                    componentType: component.audioComponentDescription.componentType,
-                    componentSubType: component.audioComponentDescription.componentSubType,
-                    componentManufacturer: component.audioComponentDescription.componentManufacturer
-                ))
-                // Ensure channel connections to master are maintained after chain rebuild
-                AudioEngine.shared.ensureChannelConnections()
+                SessionStore.shared.addEffect(plugin, to: channel)
             }
         }
     }
@@ -1045,15 +1055,18 @@ struct ChannelDetailView: View {
     private func openInstrumentUI() {
         channel.getInstrumentViewController { vc in
             if let vc = vc {
+                openPluginID = config.instrument?.id
                 pluginViewController = vc
                 showingPluginUI = true
             }
         }
     }
     
-    private func openEffectUI(at index: Int) {
+    private func openEffectUI(_ id: UUID) {
+        guard let index = channel.effectIndex(id: id) else { return }
         channel.getEffectViewController(at: index) { vc in
             if let vc = vc {
+                openPluginID = id
                 pluginViewController = vc
                 showingPluginUI = true
             }
@@ -1062,7 +1075,6 @@ struct ChannelDetailView: View {
 }
 
 private struct EffectControlTarget: Identifiable {
-    let effectIndex: Int
     let plugin: PluginConfiguration
     var id: UUID { plugin.id }
 }

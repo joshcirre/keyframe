@@ -12,6 +12,7 @@ struct KeyframeMacApp: App {
     @StateObject private var pluginManager = MacPluginManager.shared
     @StateObject private var appearanceManager = AppearanceManager.shared
     @StateObject private var discovery = KeyframeDiscovery.shared
+    @StateObject private var pluginWindows = PluginWindowManager.shared
 
     // App delegate for handling app termination
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
@@ -24,9 +25,13 @@ struct KeyframeMacApp: App {
     @State private var showingSetlistWindow = false
 
     init() {
-        // Connect MIDI engine to audio engine and session store for MIDI routing
-        MacMIDIEngine.shared.setAudioEngine(MacAudioEngine.shared)
-        MacMIDIEngine.shared.setSessionStore(MacSessionStore.shared)
+        // Creating the show controller connects the session, audio and MIDI engines
+        MacShowController.shared.onShowRestored = {
+            KeyframeDiscovery.shared.broadcastState()
+        }
+        MacShowController.shared.onMixerChanged = {
+            KeyframeDiscovery.shared.broadcastChannelState()
+        }
 
         // Set up preset change broadcast to iOS (legacy)
         MacSessionStore.shared.onPresetChanged = { presetIndex in
@@ -47,73 +52,8 @@ struct KeyframeMacApp: App {
                 KeyframeDiscovery.shared.broadcastMasterVolume(volume)
                 // Also save to session
                 MacSessionStore.shared.currentSession.masterVolume = volume
+                MacSessionStore.shared.markDirty()
             }
-        }
-
-        MacAudioEngine.shared.onChannelStateChanged = {
-            let engine = MacAudioEngine.shared
-            let store = MacSessionStore.shared
-
-            for (index, strip) in engine.channelStrips.enumerated()
-                where store.currentSession.channels.indices.contains(index) {
-                store.currentSession.channels[index].volume = strip.volume
-                store.currentSession.channels[index].pan = strip.pan
-                store.currentSession.channels[index].isMuted = strip.isMuted
-            }
-            if !store.suppressBroadcast {
-                store.saveCurrentSession()
-                KeyframeDiscovery.shared.broadcastChannelState()
-            }
-        }
-
-        // Set up AU state sync callback - captures channel state and instrument/effect presets before saving
-        MacSessionStore.shared.onSyncAUState = {
-            let audioEngine = MacAudioEngine.shared
-            let sessionStore = MacSessionStore.shared
-
-            for (index, channel) in audioEngine.channelStrips.enumerated() {
-                guard index < sessionStore.currentSession.channels.count else { continue }
-
-                // Sync channel state (volume, pan, mute, etc.)
-                sessionStore.currentSession.channels[index].volume = channel.volume
-                sessionStore.currentSession.channels[index].pan = channel.pan
-                sessionStore.currentSession.channels[index].isMuted = channel.isMuted
-                sessionStore.currentSession.channels[index].midiChannel = channel.midiChannel
-                sessionStore.currentSession.channels[index].midiSourceName = channel.midiSourceName
-                sessionStore.currentSession.channels[index].scaleFilterEnabled = channel.scaleFilterEnabled
-                sessionStore.currentSession.channels[index].isChordPadTarget = channel.isChordPadTarget
-
-                // Sync instrument info and state
-                if let info = channel.instrumentInfo, let instrument = channel.instrument {
-                    let desc = instrument.audioComponentDescription
-                    // Update or create instrument config
-                    if sessionStore.currentSession.channels[index].instrument == nil {
-                        sessionStore.currentSession.channels[index].instrument = MacPluginConfiguration(
-                            name: info.name,
-                            manufacturerName: info.manufacturerName,
-                            audioComponentDescription: desc
-                        )
-                    }
-                    // Capture preset state
-                    if let instrumentState = channel.saveInstrumentState() {
-                        sessionStore.currentSession.channels[index].instrument?.presetData = instrumentState
-                    }
-                } else {
-                    // No instrument loaded - clear from session
-                    sessionStore.currentSession.channels[index].instrument = nil
-                }
-
-                // Capture effect states
-                for effectIndex in 0..<channel.effects.count {
-                    if effectIndex < sessionStore.currentSession.channels[index].effects.count,
-                       let effectState = channel.saveEffectState(at: effectIndex) {
-                        sessionStore.currentSession.channels[index].effects[effectIndex].presetData = effectState
-                    }
-                }
-            }
-
-            // Also persist to UserDefaults for recovery after force-quit/crash
-            sessionStore.saveCurrentSession()
         }
 
         // Set up external MIDI controller preset trigger handler
@@ -142,23 +82,8 @@ struct KeyframeMacApp: App {
                         midiEngine.currentScaleType = scale
                     }
 
-                    // Apply channel states (match by UUID first, fall back to index)
-                    for (index, channelState) in preset.channelStates.enumerated() {
-                        let channel: MacChannelStrip?
-                        if let match = audioEngine.channelStrips.first(where: { $0.id == channelState.channelId }) {
-                            channel = match
-                        } else if index < audioEngine.channelStrips.count {
-                            channel = audioEngine.channelStrips[index]
-                        } else {
-                            channel = nil
-                        }
-                        if let channel = channel {
-                            channel.volume = channelState.volume
-                            channel.pan = channelState.pan
-                            channel.isMuted = channelState.isMuted
-                            channel.isSoloed = channelState.isSoloed
-                        }
-                    }
+                    // Apply channel states
+                    audioEngine.applyChannelStates(preset.channelStates)
 
                     // Send external MIDI messages (to Helix, etc.)
                     midiEngine.sendExternalMIDIMessages(preset.externalMIDIMessages)
@@ -199,23 +124,8 @@ struct KeyframeMacApp: App {
                         midiEngine.currentScaleType = scale
                     }
 
-                    // Apply channel states (match by UUID first, fall back to index)
-                    for (index, channelState) in preset.channelStates.enumerated() {
-                        let channel: MacChannelStrip?
-                        if let match = audioEngine.channelStrips.first(where: { $0.id == channelState.channelId }) {
-                            channel = match
-                        } else if index < audioEngine.channelStrips.count {
-                            channel = audioEngine.channelStrips[index]
-                        } else {
-                            channel = nil
-                        }
-                        if let channel = channel {
-                            channel.volume = channelState.volume
-                            channel.pan = channelState.pan
-                            channel.isMuted = channelState.isMuted
-                            channel.isSoloed = channelState.isSoloed
-                        }
-                    }
+                    // Apply channel states
+                    audioEngine.applyChannelStates(preset.channelStates)
 
                     // Send external MIDI messages
                     midiEngine.sendExternalMIDIMessages(preset.externalMIDIMessages)
@@ -267,27 +177,10 @@ struct KeyframeMacApp: App {
                 }
 
                 // Apply section-level settings (channel states, external MIDI)
-                // Match by UUID first, fall back to index for rebuild compatibility
-                let spilloverEnabled = sessionStore.currentSession.spilloverEnabled
-                for (index, channelState) in section.channelStates.enumerated() {
-                    let channel: MacChannelStrip?
-                    if let match = audioEngine.channelStrips.first(where: { $0.id == channelState.channelId }) {
-                        channel = match
-                    } else if index < audioEngine.channelStrips.count {
-                        channel = audioEngine.channelStrips[index]
-                    } else {
-                        channel = nil
-                    }
-                    if let channel = channel {
-                        channel.applyStateWithSpillover(
-                            volume: channelState.volume,
-                            pan: channelState.pan,
-                            mute: channelState.isMuted,
-                            spilloverEnabled: spilloverEnabled
-                        )
-                        channel.isSoloed = channelState.isSoloed
-                    }
-                }
+                audioEngine.applyChannelStates(
+                    section.channelStates,
+                    spilloverEnabled: sessionStore.currentSession.spilloverEnabled
+                )
 
                 // Send section's external MIDI messages
                 midiEngine.sendExternalMIDIMessages(section.externalMIDIMessages)
@@ -348,7 +241,10 @@ struct KeyframeMacApp: App {
                 .environmentObject(pluginManager)
                 .frame(minWidth: 800, minHeight: 500)
                 .onAppear {
-                    restoreSession()
+                    // After the window is up, in case there is something to report
+                    DispatchQueue.main.async {
+                        MacShowController.shared.restoreAtLaunch()
+                    }
                 }
         }
         .windowStyle(.automatic)
@@ -357,14 +253,14 @@ struct KeyframeMacApp: App {
             // File menu - replace default new item
             CommandGroup(replacing: .newItem) {
                 Button("New Session") {
-                    newSession()
+                    MacShowController.shared.newShow()
                 }
                 .keyboardShortcut("n", modifiers: .command)
 
                 Divider()
 
                 Button("Open...") {
-                    openSession()
+                    MacShowController.shared.openShow()
                 }
                 .keyboardShortcut("o", modifiers: .command)
 
@@ -372,8 +268,7 @@ struct KeyframeMacApp: App {
                 Menu("Open Recent") {
                     ForEach(sessionStore.recentDocuments, id: \.path) { url in
                         Button(url.lastPathComponent) {
-                            _ = sessionStore.loadFromFile(url)
-                            restoreSession()
+                            MacShowController.shared.openRecentShow(url)
                         }
                     }
 
@@ -389,13 +284,13 @@ struct KeyframeMacApp: App {
 
             CommandGroup(replacing: .saveItem) {
                 Button("Save") {
-                    saveSession()
+                    MacShowController.shared.save()
                 }
                 .keyboardShortcut("s", modifiers: .command)
-                .disabled(!sessionStore.isDocumentDirty && sessionStore.currentFileURL != nil)
+                .disabled(!sessionStore.isDocumentDirty && !pluginWindows.mayHaveUnsavedEdits && sessionStore.currentFileURL != nil)
 
                 Button("Save As...") {
-                    saveSessionAs()
+                    MacShowController.shared.saveAs()
                 }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
             }
@@ -537,27 +432,10 @@ struct KeyframeMacApp: App {
         }
 
         // Apply channel states with spillover support
-        // Match by UUID first, fall back to index for rebuild compatibility
-        let spilloverEnabled = sessionStore.currentSession.spilloverEnabled
-        for (index, channelState) in preset.channelStates.enumerated() {
-            let channel: MacChannelStrip?
-            if let match = audioEngine.channelStrips.first(where: { $0.id == channelState.channelId }) {
-                channel = match
-            } else if index < audioEngine.channelStrips.count {
-                channel = audioEngine.channelStrips[index]
-            } else {
-                channel = nil
-            }
-            if let channel = channel {
-                channel.applyStateWithSpillover(
-                    volume: channelState.volume,
-                    pan: channelState.pan,
-                    mute: channelState.isMuted,
-                    spilloverEnabled: spilloverEnabled
-                )
-                channel.isSoloed = channelState.isSoloed
-            }
-        }
+        audioEngine.applyChannelStates(
+            preset.channelStates,
+            spilloverEnabled: sessionStore.currentSession.spilloverEnabled
+        )
 
         // Send external MIDI messages
         midiEngine.sendExternalMIDIMessages(preset.externalMIDIMessages)
@@ -566,291 +444,10 @@ struct KeyframeMacApp: App {
         if let backingTrack = preset.backingTrack, backingTrack.autoStart {
             audioEngine.loadAndPlayBackingTrack(backingTrack)
         } else {
-            audioEngine.stopBackingTrack()
+            audioEngine.unloadBackingTrack()
         }
 
         print("KeyframeMacApp: Activated preset '\(preset.name)'")
-    }
-
-    // MARK: - Session Restoration
-
-    private func restoreSession() {
-        let session = sessionStore.currentSession
-        let wasSuppressingBroadcasts = sessionStore.suppressBroadcast
-        sessionStore.suppressBroadcast = true
-        defer {
-            sessionStore.suppressBroadcast = wasSuppressingBroadcasts
-            sessionStore.saveCurrentSession()
-            KeyframeDiscovery.shared.broadcastState()
-        }
-
-        // Count total plugins for progress tracking
-        var totalPlugins = 0
-        for config in session.channels {
-            if config.kind == .instrument, config.instrument != nil { totalPlugins += 1 }
-            totalPlugins += config.effects.count
-        }
-
-        // Set loading state
-        if totalPlugins > 0 {
-            audioEngine.setRestorationState(true, progress: "Loading plugins...")
-        }
-
-        var loadedCount = 0
-        let pluginLoadQueue = DispatchQueue(label: "com.keyframe.pluginLoad")
-
-        let markPluginLoaded: (String) -> Void = { [weak audioEngine] name in
-            pluginLoadQueue.sync { loadedCount += 1 }
-            let current = pluginLoadQueue.sync { loadedCount }
-
-            DispatchQueue.main.async {
-                if current < totalPlugins {
-                    audioEngine?.setRestorationState(true, progress: "Loaded \(current)/\(totalPlugins): \(name)")
-                } else {
-                    audioEngine?.setRestorationState(false, progress: "")
-                    // All plugins loaded - NOW start the engine
-                    if let engine = audioEngine, !engine.isRunning {
-                        // Longer delay to let audio graph and plugins fully initialize
-                        // Heavy plugins like Analog Lab V need time to settle
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-                            engine.start()
-                            print("MacAudioEngine: Started after all plugins loaded")
-                        }
-                    }
-                }
-            }
-        }
-
-        // Ensure channel kinds are correct before restoring signal sources.
-        while audioEngine.channelStrips.count < session.channels.count {
-            let kind = session.channels[audioEngine.channelStrips.count].kind
-            _ = audioEngine.addChannel(kind: kind)
-        }
-
-        // Configure channel strips from session
-        for (index, config) in session.channels.enumerated() {
-            guard index < audioEngine.channelStrips.count else { continue }
-            let channel = audioEngine.channelStrips[index]
-
-            if config.kind == .audioInput {
-                channel.useAudioInput(audioEngine.inputNode)
-            } else if channel.kind != .instrument {
-                channel.useInstrumentSource()
-            }
-
-            // Apply channel configuration
-            channel.midiChannel = config.midiChannel
-            channel.midiSourceName = config.midiSourceName
-            channel.scaleFilterEnabled = config.scaleFilterEnabled
-            channel.isChordPadTarget = config.isChordPadTarget
-            channel.volume = config.volume
-            channel.pan = config.pan
-            channel.isMuted = config.isMuted
-
-            // Load instrument if configured
-            if config.kind == .instrument, let instrument = config.instrument {
-                audioEngine.setRestorationState(true, progress: "Loading \(instrument.name)...")
-
-                channel.loadInstrument(instrument.audioComponentDescription) { success, error in
-                    if success {
-                        channel.instrumentInfo = MacAUInfo(
-                            name: instrument.name,
-                            manufacturerName: instrument.manufacturerName,
-                            componentType: instrument.audioComponentDescription.componentType,
-                            componentSubType: instrument.audioComponentDescription.componentSubType,
-                            componentManufacturer: instrument.audioComponentDescription.componentManufacturer
-                        )
-
-                        // Restore preset data if available
-                        if let presetData = instrument.presetData {
-                            channel.restoreInstrumentState(presetData)
-                        }
-                    }
-                    markPluginLoaded(instrument.name)
-                }
-            }
-
-            // Load effects
-            for effect in config.effects {
-                channel.addEffect(effect.audioComponentDescription) { success, error in
-                    if success {
-                        channel.effectInfos.append(MacAUInfo(
-                            name: effect.name,
-                            manufacturerName: effect.manufacturerName,
-                            componentType: effect.audioComponentDescription.componentType,
-                            componentSubType: effect.audioComponentDescription.componentSubType,
-                            componentManufacturer: effect.audioComponentDescription.componentManufacturer
-                        ))
-
-                        if let presetData = effect.presetData {
-                            let effectIndex = channel.effectInfos.count - 1
-                            channel.restoreEffectState(presetData, at: effectIndex)
-                        }
-                    }
-                    markPluginLoaded(effect.name)
-                }
-            }
-        }
-
-        // Apply master volume
-        audioEngine.masterVolume = session.masterVolume
-
-        // Load MIDI mappings
-        midiEngine.loadMappings(from: session)
-
-        // Start audio engine ONLY if no plugins to load
-        // If there are plugins, the engine will be started after they finish loading (in markPluginLoaded)
-        if totalPlugins == 0 {
-            audioEngine.start()
-            audioEngine.setRestorationState(false, progress: "")
-        }
-        // Note: If totalPlugins > 0, engine start is handled in markPluginLoaded callback
-
-        print("KeyframeMacApp: Session '\(session.name)' restored with \(session.channels.count) channels, \(session.midiMappings.count) mappings")
-    }
-
-    // MARK: - File Operations
-
-    private func newSession() {
-        // Check for unsaved changes first
-        if sessionStore.isDocumentDirty {
-            guard promptToSaveChanges(action: "create a new session") else { return }
-        }
-
-        sessionStore.newSession()
-        // Clear existing channels
-        while !audioEngine.channelStrips.isEmpty {
-            audioEngine.removeChannel(at: 0)
-        }
-        print("KeyframeMacApp: Created new session")
-    }
-
-    private func openSession() {
-        // Check for unsaved changes first
-        if sessionStore.isDocumentDirty {
-            guard promptToSaveChanges(action: "open another session") else { return }
-        }
-
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.keyframeSession, .json]
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.message = "Select a Keyframe session to open"
-
-        panel.begin { response in
-            if response == .OK, let url = panel.url {
-                if self.sessionStore.loadFromFile(url) {
-                    // Clear existing channels
-                    while !self.audioEngine.channelStrips.isEmpty {
-                        self.audioEngine.removeChannel(at: 0)
-                    }
-                    self.restoreSession()
-                }
-            }
-        }
-    }
-
-    /// Prompts user to save unsaved changes. Returns true if the action should continue, false to cancel.
-    private func promptToSaveChanges(action: String) -> Bool {
-        let alert = NSAlert()
-        alert.messageText = "Do you want to save changes to your session?"
-        alert.informativeText = "Your changes will be lost if you \(action) without saving."
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Don't Save")
-        alert.addButton(withTitle: "Cancel")
-
-        let response = alert.runModal()
-
-        switch response {
-        case .alertFirstButtonReturn:
-            // Save first
-            if let url = sessionStore.currentFileURL {
-                sessionStore.saveToFile(url)
-                return true
-            } else {
-                // Show Save As panel
-                let panel = NSSavePanel()
-                panel.allowedContentTypes = [.keyframeSession]
-                panel.nameFieldStringValue = sessionStore.currentSession.name.isEmpty
-                    ? "Untitled Session"
-                    : sessionStore.currentSession.name
-
-                if panel.runModal() == .OK, let url = panel.url {
-                    if sessionStore.currentSession.name == "Untitled Session" {
-                        sessionStore.currentSession.name = url.deletingPathExtension().lastPathComponent
-                    }
-                    sessionStore.saveToFile(url)
-                    return true
-                } else {
-                    return false  // Cancelled save, cancel action
-                }
-            }
-
-        case .alertSecondButtonReturn:
-            // Don't save, continue with action
-            return true
-
-        default:
-            // Cancel
-            return false
-        }
-    }
-
-    private func saveSession() {
-        // Sync AU state to session before saving
-        syncAUStateToSession()
-
-        if let url = sessionStore.currentFileURL {
-            // Save to existing file
-            sessionStore.saveToFile(url)
-        } else {
-            // No file yet, show Save As
-            saveSessionAs()
-        }
-    }
-
-    private func saveSessionAs() {
-        // Sync AU state to session before saving
-        syncAUStateToSession()
-
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.keyframeSession]
-        panel.nameFieldStringValue = sessionStore.currentSession.name.isEmpty
-            ? "Untitled Session"
-            : sessionStore.currentSession.name
-        panel.message = "Save your Keyframe session"
-
-        panel.begin { response in
-            if response == .OK, let url = panel.url {
-                // Update session name from filename if default
-                if sessionStore.currentSession.name == "Untitled Session" {
-                    sessionStore.currentSession.name = url.deletingPathExtension().lastPathComponent
-                }
-                sessionStore.saveToFile(url)
-            }
-        }
-    }
-
-    /// Captures current AudioUnit state (presets, parameters) from all channels
-    /// and stores it in the session configuration for persistence
-    private func syncAUStateToSession() {
-        for (index, channel) in audioEngine.channelStrips.enumerated() {
-            guard index < sessionStore.currentSession.channels.count else { continue }
-
-            // Capture instrument state
-            if let instrumentState = channel.saveInstrumentState() {
-                sessionStore.currentSession.channels[index].instrument?.presetData = instrumentState
-            }
-
-            // Capture effect states
-            for effectIndex in 0..<channel.effects.count {
-                if effectIndex < sessionStore.currentSession.channels[index].effects.count,
-                   let effectState = channel.saveEffectState(at: effectIndex) {
-                    sessionStore.currentSession.channels[index].effects[effectIndex].presetData = effectState
-                }
-            }
-        }
     }
 }
 
@@ -859,67 +456,6 @@ struct KeyframeMacApp: App {
 class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        let sessionStore = MacSessionStore.shared
-
-        // Check if there are unsaved changes
-        guard sessionStore.isDocumentDirty else {
-            return .terminateNow
-        }
-
-        // Show save prompt
-        let alert = NSAlert()
-        alert.messageText = "Do you want to save changes to your session?"
-        alert.informativeText = "Your changes will be lost if you don't save them."
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Don't Save")
-        alert.addButton(withTitle: "Cancel")
-
-        let response = alert.runModal()
-
-        switch response {
-        case .alertFirstButtonReturn:
-            // Sync AU state before saving
-            syncAUStateToSession()
-
-            // Save
-            if let url = sessionStore.currentFileURL {
-                sessionStore.saveToFile(url)
-                return .terminateNow
-            } else {
-                // No file yet, show Save As panel
-                let panel = NSSavePanel()
-                panel.allowedContentTypes = [.keyframeSession]
-                panel.nameFieldStringValue = sessionStore.currentSession.name.isEmpty
-                    ? "Untitled Session"
-                    : sessionStore.currentSession.name
-                panel.message = "Save your Keyframe session before quitting"
-
-                if panel.runModal() == .OK, let url = panel.url {
-                    if sessionStore.currentSession.name == "Untitled Session" {
-                        sessionStore.currentSession.name = url.deletingPathExtension().lastPathComponent
-                    }
-                    sessionStore.saveToFile(url)
-                    return .terminateNow
-                } else {
-                    // User cancelled save panel
-                    return .terminateCancel
-                }
-            }
-
-        case .alertSecondButtonReturn:
-            // Don't Save
-            return .terminateNow
-
-        default:
-            // Cancel
-            return .terminateCancel
-        }
-    }
-
-    /// Syncs all channel state (mute, volume, instruments, effects) to the session
-    private func syncAUStateToSession() {
-        // Use the shared sync callback which handles all channel state
-        MacSessionStore.shared.onSyncAUState?()
+        MacShowController.shared.resolveUnsavedChanges(before: "quit") ? .terminateNow : .terminateCancel
     }
 }

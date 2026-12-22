@@ -212,6 +212,16 @@ struct ExternalMIDIMessage: Codable, Identifiable, Equatable {
         self.data2 = min(max(data2, 0), 127)
     }
 
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID(),
+            type: try container.decode(MIDIMessageType.self, forKey: .type),
+            data1: try container.decodeIfPresent(Int.self, forKey: .data1) ?? 0,
+            data2: try container.decodeIfPresent(Int.self, forKey: .data2) ?? 127
+        )
+    }
+
     var displayDescription: String {
         switch type {
         case .programChange:
@@ -396,7 +406,7 @@ enum ScaleEngine {
         
         // Find nearest scale note above
         var noteAbove: Int? = nil
-        for i in (noteInt + 1)...127 {
+        for i in stride(from: noteInt + 1, through: 127, by: 1) {
             if isInScale(note: UInt8(i), root: root, scale: scale) {
                 noteAbove = i
                 break
@@ -453,6 +463,11 @@ enum ScaleEngine {
 // MARK: - Chord Engine (static methods)
 
 enum ChordEngine {
+    /// Pentatonic and blues scales have fewer than seven degrees
+    static func isDegree(_ degree: Int, in scaleType: ScaleType) -> Bool {
+        degree >= 1 && degree <= min(7, scaleType.intervals.count)
+    }
+
     static func processChordTrigger(
         inputNote: UInt8,
         mapping: ChordMapping,
@@ -465,7 +480,7 @@ enum ChordEngine {
     }
 
     static func generateChord(degree: Int, rootNote: Int, scaleType: ScaleType, baseOctave: Int) -> [UInt8] {
-        guard degree >= 1 && degree <= 7 else { return [] }
+        guard isDegree(degree, in: scaleType) else { return [] }
 
         let intervals = scaleType.intervals
         let chordQualities = scaleType.chordQualities
@@ -483,7 +498,7 @@ enum ChordEngine {
     }
 
     static func chordName(degree: Int, rootNote: Int, scaleType: ScaleType) -> String {
-        guard degree >= 1 && degree <= 7 else { return "?" }
+        guard isDegree(degree, in: scaleType) else { return "?" }
 
         let intervals = scaleType.intervals
         let chordQualities = scaleType.chordQualities
@@ -503,7 +518,7 @@ enum ChordEngine {
     }
 
     static func romanNumeral(degree: Int, scaleType: ScaleType) -> String {
-        guard degree >= 1 && degree <= 7 else { return "?" }
+        guard isDegree(degree, in: scaleType) else { return "?" }
 
         let numerals = ["I", "II", "III", "IV", "V", "VI", "VII"]
         let chordQualities = scaleType.chordQualities

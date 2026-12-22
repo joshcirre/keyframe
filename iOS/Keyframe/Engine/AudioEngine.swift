@@ -1,6 +1,7 @@
 import AVFoundation
 import AudioToolbox
 import QuartzCore
+import Synchronization
 
 struct AudioRoutePort: Identifiable, Equatable {
     let id: String
@@ -12,6 +13,38 @@ struct AudioOutputPair: Identifiable, Equatable {
     let id: Int
     let name: String
     let isAvailable: Bool
+}
+
+/// Where sound is coming out, reduced to what recovery needs to know.
+struct AudioOutputRoute: Equatable {
+    let id: String
+    let name: String
+    let isBuiltIn: Bool
+
+    /// True when sound was going to an external device that is no longer there. Audio must
+    /// then stay stopped rather than jump to the built-in speaker.
+    static func wasLost(active: AudioOutputRoute?, current: AudioOutputRoute?, deviceRemoved: Bool) -> Bool {
+        guard let active, !active.isBuiltIn else { return false }
+        guard let current else { return true }
+        guard current.id != active.id else { return false }
+        return current.isBuiltIn || deviceRemoved
+    }
+
+    /// True when the built-in microphone would hear itself through the built-in speaker.
+    static func wouldFeedBack(inputs: [AVAudioSession.Port], outputs: [AVAudioSession.Port]) -> Bool {
+        inputs.contains(.builtInMic) && outputs.contains(.builtInSpeaker)
+    }
+}
+
+enum EngineStatus: Equatable {
+    case stopped
+    case running
+    /// Stopped for a moment while the graph or route changes.
+    case restarting
+    case interrupted
+    /// The named output was unplugged.
+    case outputLost(String)
+    case failed(String)
 }
 
 /// Core audio engine that manages the entire audio graph
@@ -26,7 +59,13 @@ final class AudioEngine {
 
     // MARK: - Observable Properties
 
-    private(set) var isRunning = false
+    /// What the engine is actually doing. `shouldBePlaying` is what the performer asked for.
+    private(set) var status: EngineStatus = .stopped
+    var isRunning: Bool { status == .running }
+
+    /// True from `start()` until `stop()`. Recovery only ever restarts audio while this is true.
+    private(set) var shouldBePlaying = false
+
     private(set) var cpuUsage: Float = 0.0      // DSP load (0-100%)
     private(set) var peakLevel: Float = -60.0
     private(set) var isRestoringPlugins = false
@@ -40,14 +79,25 @@ final class AudioEngine {
         AudioOutputPair(id: 0, name: "MAIN 1/2", isAvailable: true)
     ]
 
-    // Track pending plugin loads
-    private var pendingPluginLoads = 0
-    private let pluginLoadQueue = DispatchQueue(label: "com.keyframe.pluginLoad")
+    private var isFeedbackRoute = false
+    /// True while audio channels are kept silent because they would feed back.
+    var isInputSilenced: Bool { isFeedbackRoute && channelStrips.contains { $0.kind == .audioInput } }
+
+    /// Goes up with every restore, so results from an older one can be ignored.
+    @ObservationIgnored private var restoreGeneration = 0
+    @ObservationIgnored private var restoreCompletion: (() -> Void)?
+
+    /// Called when a strip's volume, pan or mute changes outside `performMixerBatch`.
+    @ObservationIgnored var onChannelMixerChanged: ((ChannelStrip) -> Void)?
+    /// The system destroyed every audio object. The owner must restore the session.
+    @ObservationIgnored var onMediaServicesReset: (() -> Void)?
+    @ObservationIgnored private var isBatchingMixerChanges = false
+
     @ObservationIgnored var onMasterVolumeChanged: ((Float) -> Void)?
     var masterVolume: Float = 1.0 {
         didSet {
             masterMixer.outputVolume = masterVolume
-            if oldValue != masterVolume {
+            if oldValue != masterVolume && !isBatchingMixerChanges {
                 onMasterVolumeChanged?(masterVolume)
             }
         }
@@ -61,19 +111,26 @@ final class AudioEngine {
     /// Whether transport is "playing" (for plugin sync)
     private(set) var isTransportPlaying: Bool = true
 
-    /// Current beat position (advances with audio callback)
-    private var currentBeatPosition: Double = 0.0
-    private var lastRenderTime: Double = 0
+    @ObservationIgnored private let clock = HostTransportClock()
 
     // MARK: - Audio Engine
 
-    private let engine = AVAudioEngine()
-    private let masterMixer = AVAudioMixerNode()
-    private var audioInputEnabled = false
+    @ObservationIgnored private var engine: AVAudioEngine
+    @ObservationIgnored private var masterMixer = AVAudioMixerNode()
+    @ObservationIgnored private var audioInputEnabled = false
+    @ObservationIgnored private let usesAudioSession: Bool
+    @ObservationIgnored private let pluginLoader: PluginLoader
+    @ObservationIgnored private let pluginLoadTimeout: TimeInterval
 
-    var inputNode: AVAudioInputNode {
-        engine.inputNode
-    }
+    // Formats the graph was last connected with
+    @ObservationIgnored private var connectedOutputFormat: AVAudioFormat?
+    @ObservationIgnored private var connectedInputFormat: AVAudioFormat?
+
+    // Recovery
+    @ObservationIgnored private var activeOutput: AudioOutputRoute?
+    @ObservationIgnored private var lostOutput: AudioOutputRoute?
+    @ObservationIgnored private var isInterrupted = false
+    @ObservationIgnored private var pendingReconcile: DispatchWorkItem?
 
     // MARK: - Channel Strips
 
@@ -83,14 +140,29 @@ final class AudioEngine {
 
     private var meteringTimer: Timer?
     private var cpuTimer: Timer?
-    nonisolated(unsafe) private var pendingPeakLevel: Float = -60.0  // Updated from audio thread, read by timer
+    @ObservationIgnored private let pendingPeakLevel = Atomic<UInt32>((-60 as Float).bitPattern)  // Written by audio thread
     
     // MARK: - Initialization
     
-    private init() {
+    /// Tests pass a manually rendered engine and a fake loader. The app uses `shared`.
+    init(
+        engine: AVAudioEngine = AVAudioEngine(),
+        usesAudioSession: Bool = true,
+        pluginLoadTimeout: TimeInterval = 10,
+        pluginLoader: @escaping PluginLoader = { description, completion in
+            AVAudioUnit.instantiate(with: description, options: [], completionHandler: completion)
+        }
+    ) {
+        self.engine = engine
+        self.usesAudioSession = usesAudioSession
+        self.pluginLoadTimeout = pluginLoadTimeout
+        self.pluginLoader = pluginLoader
+
         setupAudioSession(allowsInput: false)
         setupAudioGraph()
-        setupNotifications()
+        if usesAudioSession {
+            setupNotifications()
+        }
     }
     
     deinit {
@@ -101,10 +173,13 @@ final class AudioEngine {
     // MARK: - Audio Session Setup
     
     private func setupAudioSession(allowsInput: Bool) {
+        guard usesAudioSession else {
+            audioInputEnabled = allowsInput
+            return
+        }
         let session = AVAudioSession.sharedInstance()
 
         do {
-            audioInputEnabled = allowsInput
 
             if allowsInput {
                 // iOS requires the playAndRecord category for live hardware input.
@@ -125,6 +200,7 @@ final class AudioEngine {
             // (e.g., Zoom AMS-22 supports 44.1/48/88.2/96 kHz via USB Audio Class 2.0)
 
             try session.setActive(true, options: .notifyOthersOnDeactivation)
+            audioInputEnabled = allowsInput
 
             print("AudioEngine: Audio session configured for \(allowsInput ? "audio input + playback" : "background audio")")
             print("  Sample Rate: \(session.sampleRate)")
@@ -140,25 +216,21 @@ final class AudioEngine {
     func setAudioInputEnabled(_ enabled: Bool) {
         guard enabled != audioInputEnabled else { return }
 
-        let wasRunning = isRunning
-        if wasRunning {
-            stop()
+        withEngineStopped {
+            setupAudioSession(allowsInput: enabled)
         }
 
-        setupAudioSession(allowsInput: enabled)
-
-        if wasRunning {
-            start()
-        }
-
+        // The new route can take a moment to report its real format
         if enabled {
-            rebuildAudioInputChannelsAfterRouteSettles()
+            scheduleReconcile(after: 0.2)
         }
     }
 
     func refreshAudioRouteInfo() {
+        guard usesAudioSession else { return }
         let session = AVAudioSession.sharedInstance()
         let route = session.currentRoute
+        silenceInputIfNeeded(inputs: route.inputs.map(\.portType), outputs: route.outputs.map(\.portType))
 
         let input = route.inputs.first
         let output = route.outputs.first
@@ -185,32 +257,35 @@ final class AudioEngine {
         }
     }
 
+    /// Instruments keep playing. Only live input goes silent, until the route is safe.
+    func silenceInputIfNeeded(inputs: [AVAudioSession.Port], outputs: [AVAudioSession.Port]) {
+        isFeedbackRoute = AudioOutputRoute.wouldFeedBack(inputs: inputs, outputs: outputs)
+        channelStrips.forEach { $0.isInputSilenced = isFeedbackRoute }
+    }
+
     func setPreferredAudioInput(portUID: String?) {
+        guard usesAudioSession else { return }
         let session = AVAudioSession.sharedInstance()
-        let wasRunning = isRunning
 
-        if audioInputEnabled && wasRunning {
-            stop()
-        }
-
-        do {
-            if let portUID,
-               let input = session.availableInputs?.first(where: { $0.uid == portUID }) {
-                try session.setPreferredInput(input)
-            } else {
-                try session.setPreferredInput(nil)
+        let selectInput = {
+            do {
+                if let portUID,
+                   let input = session.availableInputs?.first(where: { $0.uid == portUID }) {
+                    try session.setPreferredInput(input)
+                } else {
+                    try session.setPreferredInput(nil)
+                }
+                self.refreshAudioRouteInfo()
+            } catch {
+                print("AudioEngine: Failed to set preferred input: \(error)")
             }
-            refreshAudioRouteInfo()
-        } catch {
-            print("AudioEngine: Failed to set preferred input: \(error)")
-        }
-
-        if audioInputEnabled && wasRunning {
-            start()
         }
 
         if audioInputEnabled {
-            rebuildAudioInputChannelsAfterRouteSettles()
+            withEngineStopped(selectInput)
+            scheduleReconcile(after: 0.2)
+        } else {
+            selectInput()
         }
     }
     
@@ -224,56 +299,71 @@ final class AudioEngine {
         // Attach master mixer to engine
         engine.attach(masterMixer)
 
-        // Connect master mixer to output
-        let outputFormat = engine.outputNode.inputFormat(forBus: 0)
-        engine.connect(masterMixer, to: engine.outputNode, format: outputFormat)
-        
-        // Create keep-alive noise source to prevent audio thread idle throttling.
-        // Outputs imperceptible noise (~-120dB) to keep the render pipeline active.
-        setupKeepAliveSource()
+        connectMasterToOutput()
 
         // No default channels - they are created dynamically when added or restored from session
-
-        // Enable metering on master mixer (smaller buffer for lower latency)
-        masterMixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, time in
-            self?.processMeterData(buffer: buffer)
-        }
 
         print("AudioEngine: Audio graph configured (no default channels)")
     }
     
-    private func setupKeepAliveSource() {
-        // Use engine's output format to match the audio session sample rate
-        let outputFormat = engine.outputNode.outputFormat(forBus: 0)
-        let sampleRate = outputFormat.sampleRate > 0 ? outputFormat.sampleRate : 48000
-        
+    /// Connect the master mixer and keep-alive source using the device's current format.
+    /// A launch-time format goes stale when an interface with another sample rate appears,
+    /// and AVAudioEngine then runs silent or refuses to start.
+    @discardableResult
+    private func connectMasterToOutput() -> Bool {
+        let outputFormat = engine.hardwareOutputFormat
+        guard outputFormat.sampleRate > 0, outputFormat.channelCount > 0 else {
+            print("AudioEngine: Output format not ready")
+            connectedOutputFormat = nil
+            return false
+        }
+        guard outputFormat != connectedOutputFormat else { return true }
+
+        // A tap keeps the format it was installed with, so it has to follow the connection
+        masterMixer.removeTap(onBus: 0)
+        engine.connect(masterMixer, to: engine.outputNode, format: outputFormat)
+        // Enable metering on master mixer (smaller buffer for lower latency)
+        masterMixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+            self?.processMeterData(buffer: buffer)
+        }
+        connectKeepAliveSource(sampleRate: outputFormat.sampleRate)
+        clock.setSampleRate(outputFormat.sampleRate)
+        connectedOutputFormat = outputFormat
+        return true
+    }
+
+    private func connectKeepAliveSource(sampleRate: Double) {
+        if let keepAliveSource {
+            engine.detach(keepAliveSource)
+        }
+
         guard let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2) else {
             print("AudioEngine: Failed to create keep-alive format")
             return
         }
-        
-        // Create a source node that outputs imperceptible noise
-        keepAliveSource = AVAudioSourceNode(format: format) { _, _, frameCount, audioBufferList -> OSStatus in
-            let ablPointer = UnsafeMutableAudioBufferListPointer(audioBufferList)
-            
-            // Generate imperceptible noise (~-120dB, essentially just keeping the thread alive)
+
+        let source = AVAudioSourceNode(format: format, renderBlock: Self.makeKeepAliveBlock(clock: clock))
+        engine.attach(source)
+        // Bus 0 renders before the channels, so plugins see this cycle's clock position
+        engine.connect(source, to: masterMixer, fromBus: 0, toBus: 0, format: format)
+        keepAliveSource = source
+        print("AudioEngine: Keep-alive source attached at \(sampleRate)Hz")
+    }
+
+    /// Outputs imperceptible noise (~-120dB) and advances the host clock once per cycle.
+    nonisolated private static func makeKeepAliveBlock(clock: HostTransportClock) -> AVAudioSourceNodeRenderBlock {
+        { _, _, frameCount, audioBufferList -> OSStatus in
+            clock.beginCycle(frameCount: frameCount)
+
             let noiseLevel: Float = 0.000001  // -120dB - completely inaudible
-            
-            for buffer in ablPointer {
+            for buffer in UnsafeMutableAudioBufferListPointer(audioBufferList) {
                 guard let data = buffer.mData?.assumingMemoryBound(to: Float.self) else { continue }
                 for frame in 0..<Int(frameCount) {
                     // Simple triangle wave dither - more CPU-friendly than random
-                    let dither = noiseLevel * Float((frame % 2) * 2 - 1)
-                    data[frame] = dither
+                    data[frame] = noiseLevel * Float((frame % 2) * 2 - 1)
                 }
             }
             return noErr
-        }
-        
-        if let source = keepAliveSource {
-            engine.attach(source)
-            engine.connect(source, to: masterMixer, format: format)
-            print("AudioEngine: Keep-alive source attached at \(sampleRate)Hz")
         }
     }
     
@@ -318,69 +408,98 @@ final class AudioEngine {
         }
     }
 
-    private func rebuildAudioInputChannelsAfterRouteSettles() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
-            guard let self else { return }
-
-            let wasRunning = self.isRunning
-            if wasRunning {
-                self.stop()
+    /// Connect the hardware input to every audio channel at once.
+    ///
+    /// The input node has one output bus, and each new connection replaces the last, so
+    /// channels that connected themselves cut each other off. Only call this while stopped:
+    /// rewiring the input node during rendering can crash AVAudioEngine.
+    private func rebuildInputFanOut() {
+        let mixers = channelStrips.compactMap(\.inputMixer)
+        guard !mixers.isEmpty else {
+            if connectedInputFormat != nil {
+                engine.disconnectNodeOutput(engine.inputNode)
+                connectedInputFormat = nil
             }
+            return
+        }
 
-            self.refreshAudioRouteInfo()
-            for channel in self.channelStrips where channel.kind == .audioInput {
-                channel.useAudioInput(self.engine.inputNode)
-            }
-            self.ensureChannelConnections()
+        let format = engine.inputNode.inputFormat(forBus: 0)
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            print("AudioEngine: Input format not ready")
+            connectedInputFormat = nil
+            return
+        }
 
-            if wasRunning {
-                self.start()
+        engine.connect(
+            engine.inputNode,
+            to: mixers.map { AVAudioConnectionPoint(node: $0, bus: 0) },
+            fromBus: 0,
+            format: format
+        )
+        connectedInputFormat = format
+    }
+
+    /// Switch a channel between live input and an instrument.
+    func setKind(_ kind: ChannelKind, for strip: ChannelStrip) {
+        guard strip.kind != kind || (kind == .audioInput) != (strip.inputMixer != nil) else { return }
+        withEngineStopped {
+            if kind == .audioInput {
+                strip.useAudioInput()
+            } else {
+                strip.useInstrumentSource()
             }
+            rebuildInputFanOut()
         }
     }
     
     // MARK: - Notifications
-    
+
+    /// These arrive on Core Audio threads. Read what is needed there, then hop to the main
+    /// queue. Never touch the engine from the posting thread, which can deadlock it.
     private func setupNotifications() {
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleRouteChange),
-            name: AVAudioSession.routeChangeNotification,
-            object: nil
-        )
-        
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleInterruption),
-            name: AVAudioSession.interruptionNotification,
-            object: nil
-        )
+        let center = NotificationCenter.default
+        func observe(_ name: Notification.Name, _ handler: @escaping @MainActor (AudioEngine, Notification) -> Void) {
+            center.addObserver(forName: name, object: nil, queue: nil) { [weak self] notification in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    handler(self, notification)
+                }
+            }
+        }
+
+        observe(AVAudioSession.routeChangeNotification) { $0.handleRouteChange($1) }
+        observe(AVAudioSession.interruptionNotification) { $0.handleInterruption($1) }
+        observe(.AVAudioEngineConfigurationChange) { $0.handleConfigurationChange($1) }
+        observe(AVAudioSession.mediaServicesWereResetNotification) { engine, _ in engine.handleMediaServicesReset() }
     }
-    
-    @objc private func handleRouteChange(_ notification: Notification) {
-        guard let userInfo = notification.userInfo,
-              let reasonValue = userInfo[AVAudioSessionRouteChangeReasonKey] as? UInt,
+
+    private func handleRouteChange(_ notification: Notification) {
+        guard let reasonValue = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
               let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else {
             return
         }
-        
-        print("AudioEngine: Route change - \(reason)")
+
+        print("AudioEngine: Route change - \(reason.rawValue)")
         refreshAudioRouteInfo()
-        if audioInputEnabled {
-            rebuildAudioInputChannelsAfterRouteSettles()
-        }
-        
-        if reason == .oldDeviceUnavailable {
-            // Headphones disconnected, etc.
-            DispatchQueue.main.async { [weak self] in
-                self?.stop()
-            }
-        }
+        stopIfOutputWasLost(deviceRemoved: reason == .oldDeviceUnavailable)
+        scheduleReconcile(after: 0.2)
     }
-    
-    @objc private func handleInterruption(_ notification: Notification) {
-        guard let userInfo = notification.userInfo,
-              let typeValue = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+
+    /// The hardware format changed and the system stopped the engine underneath us.
+    private func handleConfigurationChange(_ notification: Notification) {
+        guard notification.object as? AVAudioEngine === engine else { return }
+
+        print("AudioEngine: Configuration change")
+        refreshAudioRouteInfo()
+        stopIfOutputWasLost(deviceRemoved: false)
+        if isRunning && !engine.isRunning {
+            pauseEngine()
+        }
+        scheduleReconcile(after: 0.2)
+    }
+
+    private func handleInterruption(_ notification: Notification) {
+        guard let typeValue = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
               let type = AVAudioSession.InterruptionType(rawValue: typeValue) else {
             return
         }
@@ -388,166 +507,270 @@ final class AudioEngine {
         switch type {
         case .began:
             print("AudioEngine: Interruption began")
-            stop()
+            isInterrupted = true
+            if isRunning || status == .restarting {
+                pauseEngine(.interrupted)
+            }
         case .ended:
             print("AudioEngine: Interruption ended")
-            // Always try to restart after interruption ends, with retry logic
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-                self?.restartAfterInterruption(retryCount: 0)
-            }
+            isInterrupted = false
+            scheduleReconcile(after: 0.5)
         @unknown default:
             break
         }
     }
 
-    private func restartAfterInterruption(retryCount: Int) {
-        guard !isRunning else { return }
-
-        do {
-            try AVAudioSession.sharedInstance().setActive(true, options: .notifyOthersOnDeactivation)
-            try engine.start()
-            isRunning = true
-            startMetering()
-            print("AudioEngine: Restarted after interruption (attempt \(retryCount + 1))")
-        } catch {
-            print("AudioEngine: Failed to restart (attempt \(retryCount + 1)): \(error)")
-            // Retry up to 3 times with increasing delay
-            if retryCount < 3 {
-                let delay = Double(retryCount + 1) * 0.5
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                    self?.restartAfterInterruption(retryCount: retryCount + 1)
-                }
-            }
-        }
-    }
-    
-    // MARK: - Engine Control
-    
-    func start() {
-        guard !isRunning else { return }
-
-        do {
-            // Ensure audio session is active for background audio
-            try AVAudioSession.sharedInstance().setActive(true, options: .notifyOthersOnDeactivation)
-            reconnectAllChannelsToMaster()
-            ensureChannelConnections()
-            engine.prepare()
-            try engine.start()
-            isRunning = true
-            startMetering()
-            print("AudioEngine: Started")
-        } catch {
-            print("AudioEngine: Failed to start: \(error)")
-
-            do {
-                print("AudioEngine: Retrying start after graph reset")
-                engine.reset()
-                reconnectAllChannelsToMaster()
-                ensureChannelConnections()
-                engine.prepare()
-                try engine.start()
-                isRunning = true
-                startMetering()
-                print("AudioEngine: Started after retry")
-            } catch {
-                print("AudioEngine: Retry failed: \(error)")
-            }
-        }
-    }
-    
-    func stop() {
-        guard isRunning else { return }
-        
-        engine.stop()
-        isRunning = false
+    /// Every audio object is dead after this. Start again with a new engine and let the
+    /// session owner restore the channels.
+    private func handleMediaServicesReset() {
+        print("AudioEngine: Media services were reset")
         stopMetering()
+        channelStrips.forEach { $0.discard() }
+        channelStrips.removeAll()
+        if status == .running {
+            status = .restarting
+        }
+
+        engine = AVAudioEngine()
+        masterMixer = AVAudioMixerNode()
+        masterMixer.outputVolume = masterVolume
+        keepAliveSource = nil
+        connectedOutputFormat = nil
+        connectedInputFormat = nil
+        isInterrupted = false
+
+        setupAudioSession(allowsInput: audioInputEnabled)
+        setupAudioGraph()
+        onMediaServicesReset?()
+    }
+
+    // MARK: - Recovery
+
+    private var currentOutput: AudioOutputRoute? {
+        guard usesAudioSession, let port = AVAudioSession.sharedInstance().currentRoute.outputs.first else { return nil }
+        return AudioOutputRoute(
+            id: port.uid,
+            name: port.portName,
+            isBuiltIn: port.portType == .builtInSpeaker || port.portType == .builtInReceiver
+        )
+    }
+
+    /// Stop at once if the interface in use has gone, before anything reaches the speaker.
+    @discardableResult
+    private func stopIfOutputWasLost(deviceRemoved: Bool) -> Bool {
+        guard usesAudioSession, let active = activeOutput,
+              AudioOutputRoute.wasLost(active: active, current: currentOutput, deviceRemoved: deviceRemoved) else {
+            return false
+        }
+
+        print("AudioEngine: Output '\(active.name)' was lost")
+        lostOutput = active
+        activeOutput = nil
+        pauseEngine(.outputLost(active.name))
+        return true
+    }
+
+    /// Route and configuration changes arrive in bursts, so wait for them to settle.
+    private func scheduleReconcile(after delay: TimeInterval, attempt: Int = 0) {
+        guard usesAudioSession else { return }
+        pendingReconcile?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.reconcile(attempt: attempt)
+        }
+        pendingReconcile = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Bring the engine back in line with what the performer asked for.
+    private func reconcile(attempt: Int) {
+        refreshAudioRouteInfo()
+        guard !isRestoringPlugins, shouldBePlaying, !isInterrupted else { return }
+        guard !stopIfOutputWasLost(deviceRemoved: false) else { return }
+
+        if let lost = lostOutput {
+            // A replugged interface can come back with a new id
+            guard let output = currentOutput, output.id == lost.id || output.name == lost.name else { return }
+            print("AudioEngine: Output '\(lost.name)' returned")
+            lostOutput = nil
+        }
+
+        let inputFormatChanged = channelStrips.contains { $0.kind == .audioInput }
+            && engine.inputNode.inputFormat(forBus: 0) != connectedInputFormat
+        guard !engine.isRunning || !isRunning || inputFormatChanged
+                || engine.hardwareOutputFormat != connectedOutputFormat else { return }
+
+        pauseEngine()
+        if !startEngine(), attempt < 3 {
+            scheduleReconcile(after: Double(attempt + 1) * 0.5, attempt: attempt + 1)
+        }
+    }
+
+    /// The app is in front again. An interruption is not guaranteed to report its end.
+    func recoverIfNeeded() {
+        guard shouldBePlaying, !isRunning else { return }
+        isInterrupted = false
+        scheduleReconcile(after: 0)
+    }
+
+    // MARK: - Engine Control
+
+    /// The performer wants sound. Also accepts the current output after one was unplugged.
+    func start() {
+        shouldBePlaying = true
+        lostOutput = nil
+        isInterrupted = false
+        startEngine()
+    }
+
+    /// The performer wants silence. Nothing restarts audio until `start()`.
+    func stop() {
+        shouldBePlaying = false
+        lostOutput = nil
+        activeOutput = nil
+        pauseEngine(.stopped)
         print("AudioEngine: Stopped")
     }
-    
-    func restart() {
-        stop()
-        
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            self?.start()
+
+    /// Waits while plugins are restoring, because the restore starts the engine when it ends.
+    @discardableResult
+    private func startEngine() -> Bool {
+        guard !isRestoringPlugins else { return false }
+        guard !isRunning || !engine.isRunning else { return true }
+
+        do {
+            try startGraph()
+        } catch {
+            print("AudioEngine: Failed to start: \(error)")
+            print("AudioEngine: Retrying start after graph reset")
+            engine.reset()
+            connectedOutputFormat = nil
+            do {
+                try startGraph()
+            } catch {
+                print("AudioEngine: Retry failed: \(error)")
+                status = .failed(error.localizedDescription)
+                return false
+            }
+        }
+
+        activeOutput = currentOutput
+        status = .running
+        startMetering()
+        print("AudioEngine: Started")
+        return true
+    }
+
+    private func startGraph() throws {
+        // Ensure audio session is active for background audio
+        if usesAudioSession {
+            try AVAudioSession.sharedInstance().setActive(true, options: .notifyOthersOnDeactivation)
+            // Activating can change the route, and the input must be silent before it is heard
+            refreshAudioRouteInfo()
+        }
+        guard connectMasterToOutput() else {
+            throw NSError(domain: "AudioEngine", code: 1, userInfo: [NSLocalizedDescriptionKey: "No audio output available"])
+        }
+        reconnectAllChannelsToMaster()
+        rebuildInputFanOut()
+        ensureChannelConnections()
+        engine.prepare()
+        try engine.start()
+    }
+
+    /// Stop rendering without changing what the performer asked for.
+    private func pauseEngine(_ newStatus: EngineStatus = .restarting) {
+        engine.stop()
+        status = newStatus
+        stopMetering()
+    }
+
+    /// Change the graph with rendering stopped, then carry on if it was running.
+    private func withEngineStopped(_ change: () -> Void) {
+        let wasRunning = isRunning
+        if wasRunning { pauseEngine() }
+        change()
+        if wasRunning && !stopIfOutputWasLost(deviceRemoved: false) {
+            startEngine()
         }
     }
     
     // MARK: - Channel Management
     
     func addChannel(kind: ChannelKind = .instrument) -> ChannelStrip? {
-        // Debug: Log existing channel states before adding
-        print("🎛️ addChannel: Before - \(channelStrips.count) strips exist")
-        for (i, strip) in channelStrips.enumerated() {
-            print("  [\(i)] midiSource='\(strip.midiSourceName ?? "nil")' midiCh=\(strip.midiChannel)")
+        guard kind == .audioInput else {
+            return makeChannel(id: UUID(), kind: kind)
         }
 
-        let wasRunning = isRunning
-        if kind == .audioInput && wasRunning {
-            stop()
-        }
-
-        if kind == .audioInput {
-            setupAudioSession(allowsInput: true)
-        }
-
-        // Create new channel and connect to master.
         // Audio input channels are configured while stopped because rewiring the
         // hardware input node while rendering can crash AVAudioEngine.
-        let channel = ChannelStrip(engine: engine, index: channelStrips.count)
-        channel.kind = kind
+        var channel: ChannelStrip?
+        withEngineStopped {
+            setupAudioSession(allowsInput: true)
+            channel = makeChannel(id: UUID(), kind: kind)
+            rebuildInputFanOut()
+        }
+        scheduleReconcile(after: 0.2)
+        return channel
+    }
+
+    private func makeChannel(id: UUID, kind: ChannelKind) -> ChannelStrip {
+        let channel = ChannelStrip(
+            engine: engine,
+            index: channelStrips.count,
+            id: id,
+            clock: clock,
+            pluginLoadTimeout: pluginLoadTimeout,
+            pluginLoader: pluginLoader
+        )
+        channel.onChainRebuilt = { [weak self] in
+            self?.ensureChannelConnections()
+        }
+        channel.onMixerStateChanged = { [weak self, weak channel] in
+            guard let self, let channel, !self.isBatchingMixerChanges else { return }
+            self.onChannelMixerChanged?(channel)
+        }
+        channel.isInputSilenced = isFeedbackRoute
         channelStrips.append(channel)
         connectChannelToMaster(channel)
         if kind == .audioInput {
-            channel.useAudioInput(engine.inputNode)
+            channel.useAudioInput()
         }
-
-        if kind == .audioInput && wasRunning {
-            start()
-        }
-
-        if kind == .audioInput {
-            rebuildAudioInputChannelsAfterRouteSettles()
-        }
-
-        // Debug: Log channel states after adding
-        print("🎛️ addChannel: After - \(channelStrips.count) strips exist")
-        for (i, strip) in channelStrips.enumerated() {
-            print("  [\(i)] midiSource='\(strip.midiSourceName ?? "nil")' midiCh=\(strip.midiChannel)")
-        }
-
+        print("🎛️ AudioEngine: \(channelStrips.count) strips exist")
         return channel
     }
     
     func removeChannel(at index: Int) {
         guard index < channelStrips.count else { return }
 
-        let wasRunning = isRunning
-        if wasRunning { stop() }
+        withEngineStopped {
+            let channel = channelStrips.remove(at: index)
+            channel.cleanup()
 
-        let channel = channelStrips.remove(at: index)
-        channel.cleanup()
-
-        // Re-index remaining channels
-        for (i, ch) in channelStrips.enumerated() {
-            ch.index = i
+            // Re-index remaining channels
+            for (i, ch) in channelStrips.enumerated() {
+                ch.index = i
+            }
         }
-
-        if wasRunning { start() }
         print("AudioEngine: Removed channel at index \(index), \(channelStrips.count) remaining")
     }
 
     /// Remove all channels (for session reset)
     func removeAllChannels() {
-        let wasRunning = isRunning
-        if wasRunning { stop() }
-
-        for channel in channelStrips {
-            channel.cleanup()
+        withEngineStopped {
+            for channel in channelStrips {
+                channel.cleanup()
+            }
+            channelStrips.removeAll()
         }
-        channelStrips.removeAll()
-
-        if wasRunning { start() }
         print("AudioEngine: Removed all channels")
+    }
+
+    /// Run several mixer changes without reporting each one. The caller saves once afterwards.
+    func performMixerBatch(_ changes: () -> Void) {
+        let wasBatching = isBatchingMixerChanges
+        isBatchingMixerChanges = true
+        changes()
+        isBatchingMixerChanges = wasBatching
     }
 
     func channel(at index: Int) -> ChannelStrip? {
@@ -555,136 +778,89 @@ final class AudioEngine {
         return channelStrips[index]
     }
 
-    /// Restore instruments and effects from saved channel configurations
+    func channel(id: UUID) -> ChannelStrip? {
+        channelStrips.first { $0.id == id }
+    }
+
+    /// Replace every channel with the saved ones and load their plugins.
+    ///
+    /// The engine stays stopped until each channel has its gain, mute and routing and the
+    /// completion has run, so a muted microphone is never live. Completion runs exactly
+    /// once, even when a newer restore takes over.
     func restorePlugins(from configs: [ChannelConfiguration], completion: (() -> Void)? = nil) {
-        print("AudioEngine: Restoring plugins from \(configs.count) channel configs, \(channelStrips.count) strips exist")
+        print("AudioEngine: Restoring plugins from \(configs.count) channel configs")
+
+        restoreGeneration += 1
+        let generation = restoreGeneration
+        let supersededCompletion = restoreCompletion
+        restoreCompletion = completion
+        isRestoringPlugins = true
+        restorationProgress = "Loading plugins..."
+
+        if isRunning || engine.isRunning {
+            pauseEngine()
+        }
+        removeAllChannels()
+        supersededCompletion?()
 
         setAudioInputEnabled(configs.contains { $0.kind == .audioInput })
-
-        // Ensure we have enough channel strips for all configs
-        while channelStrips.count < configs.count {
-            print("AudioEngine: Adding channel strip to match config count")
-            _ = addChannel(kind: configs[channelStrips.count].kind)
+        performMixerBatch {
+            for config in configs {
+                let strip = makeChannel(id: config.id, kind: config.kind)
+                strip.prepareSlots(from: config)
+                strip.apply(config)
+                if config.kind == .audioInput {
+                    setPreferredAudioInput(portUID: config.audioInputPortUID)
+                }
+            }
         }
 
-        // Count total plugins to load (only for channels that exist)
-        var totalPlugins = 0
-        for (index, config) in configs.enumerated() {
-            guard index < channelStrips.count else { continue }
-            if config.instrument != nil { totalPlugins += 1 }
-            totalPlugins += config.effects.count
-        }
-
-        // If no plugins to restore, we're done
-        if totalPlugins == 0 {
-            print("AudioEngine: No plugins to restore")
-            completion?()
+        let strips = channelStrips.filter { $0.instrumentSlot != nil || !$0.effectSlots.isEmpty }
+        let totalPlugins = strips.reduce(0) { $0 + ($1.instrumentSlot == nil ? 0 : 1) + $1.effectSlots.count }
+        guard totalPlugins > 0 else {
+            finishRestore()
             return
         }
 
-        // Set loading state
-        DispatchQueue.main.async {
-            self.isRestoringPlugins = true
-            self.restorationProgress = "Loading plugins..."
-        }
-
-        pluginLoadQueue.sync {
-            pendingPluginLoads = totalPlugins
-        }
-
-        var loadedCount = 0
-
-        let markPluginLoaded: (String, Bool) -> Void = { [weak self] name, success in
-            guard let self = self else { return }
-
-            self.pluginLoadQueue.sync {
-                self.pendingPluginLoads -= 1
-                loadedCount += 1
-            }
-
-            let remaining = self.pluginLoadQueue.sync { self.pendingPluginLoads }
-
-            DispatchQueue.main.async {
-                self.restorationProgress = "Loaded \(loadedCount)/\(totalPlugins): \(name)"
-            }
-
-            if remaining == 0 {
-                DispatchQueue.main.async {
-                    // Final verification: ensure all channels are connected to master
-                    self.ensureChannelConnections()
-                    self.isRestoringPlugins = false
-                    self.restorationProgress = ""
-                    print("AudioEngine: All plugins restored, connections verified")
-                    completion?()
+        var startedCount = 0
+        var remainingStrips = strips.count
+        for strip in strips {
+            Task {
+                await strip.loadWaitingPlugins { slot in
+                    guard generation == self.restoreGeneration else { return }
+                    startedCount += 1
+                    self.restorationProgress = "Loading \(startedCount)/\(totalPlugins): \(slot.name)"
+                }
+                guard generation == self.restoreGeneration else { return }
+                remainingStrips -= 1
+                if remainingStrips == 0 {
+                    self.finishRestore()
                 }
             }
         }
+    }
 
-        for (index, config) in configs.enumerated() {
-            guard index < channelStrips.count else { continue }
-            let strip = channelStrips[index]
-            strip.kind = config.kind
-            if config.kind == .audioInput {
-                setPreferredAudioInput(portUID: config.audioInputPortUID)
-                strip.useAudioInput(engine.inputNode)
-            }
-            let effectConfigs = config.effects
+    /// Stop waiting for plugins and carry on with the ones that loaded.
+    func skipRemainingPlugins() {
+        guard isRestoringPlugins else { return }
+        restoreGeneration += 1
+        channelStrips.forEach { $0.abandonPendingLoads() }
+        finishRestore()
+    }
 
-            // Load instrument FIRST, then effects (effects need instrument to connect to)
-            if let instrumentConfig = config.instrument {
-                DispatchQueue.main.async {
-                    self.restorationProgress = "Loading \(instrumentConfig.name)..."
-                }
-                print("AudioEngine: Restoring instrument '\(instrumentConfig.name)' on channel \(index)")
-                strip.loadInstrument(instrumentConfig.audioComponentDescription) { success, error in
-                    if success {
-                        print("AudioEngine: Successfully loaded '\(instrumentConfig.name)' on channel \(index)")
-                        // Restore instrument preset state
-                        strip.restoreInstrumentState(instrumentConfig.presetData)
-                    } else {
-                        print("AudioEngine: Failed to load '\(instrumentConfig.name)': \(error?.localizedDescription ?? "unknown")")
-                    }
-                    markPluginLoaded(instrumentConfig.name, success)
+    private func finishRestore() {
+        isRestoringPlugins = false
+        restorationProgress = ""
+        let completion = restoreCompletion
+        restoreCompletion = nil
+        completion?()
 
-                    // Now load effects AFTER instrument is ready
-                    for (effectIndex, effectConfig) in effectConfigs.enumerated() {
-                        print("AudioEngine: Restoring effect '\(effectConfig.name)' on channel \(index)")
-                        strip.addEffect(effectConfig.audioComponentDescription) { success, error in
-                            if success {
-                                print("AudioEngine: Successfully loaded effect '\(effectConfig.name)' on channel \(index)")
-                                // Restore effect preset state
-                                strip.restoreEffectState(effectConfig.presetData, at: effectIndex)
-                                // Restore bypass state
-                                if effectConfig.isBypassed {
-                                    strip.setEffectBypassed(true, at: effectIndex)
-                                }
-                            } else {
-                                print("AudioEngine: Failed to load effect '\(effectConfig.name)': \(error?.localizedDescription ?? "unknown")")
-                            }
-                            markPluginLoaded(effectConfig.name, success)
-                        }
-                    }
-                }
-            } else {
-                // No instrument - load effects anyway (they just won't have input)
-                for (effectIndex, effectConfig) in effectConfigs.enumerated() {
-                    print("AudioEngine: Restoring effect '\(effectConfig.name)' on channel \(index) (no instrument)")
-                    strip.addEffect(effectConfig.audioComponentDescription) { success, error in
-                        if success {
-                            print("AudioEngine: Successfully loaded effect '\(effectConfig.name)' on channel \(index)")
-                            // Restore effect preset state
-                            strip.restoreEffectState(effectConfig.presetData, at: effectIndex)
-                            // Restore bypass state
-                            if effectConfig.isBypassed {
-                                strip.setEffectBypassed(true, at: effectIndex)
-                            }
-                        } else {
-                            print("AudioEngine: Failed to load effect '\(effectConfig.name)': \(error?.localizedDescription ?? "unknown")")
-                        }
-                        markPluginLoaded(effectConfig.name, success)
-                    }
-                }
-            }
+        let failed = channelStrips.flatMap(\.failedSlots).map(\.name)
+        print("AudioEngine: Restore finished, failed plugins: \(failed)")
+
+        // An unplugged output still needs the performer, so leave it to `start()`
+        if shouldBePlaying, lostOutput == nil, !isInterrupted, !stopIfOutputWasLost(deviceRemoved: false) {
+            startEngine()
         }
     }
 
@@ -693,52 +869,20 @@ final class AudioEngine {
     /// Set the host tempo (BPM) for all hosted plugins
     func setTempo(_ bpm: Double) {
         currentTempo = bpm
+        clock.setTempo(bpm)
         print("AudioEngine: Tempo set to \(bpm) BPM")
-
-        // Update musical context on all channel strips
-        for strip in channelStrips {
-            strip.updateMusicalContext(tempo: bpm, isPlaying: isTransportPlaying)
-        }
     }
 
     /// Set transport state (playing/stopped)
     func setTransportPlaying(_ playing: Bool) {
         isTransportPlaying = playing
-        if playing {
-            currentBeatPosition = 0
-        }
-
-        for strip in channelStrips {
-            strip.updateMusicalContext(tempo: currentTempo, isPlaying: playing)
-        }
-    }
-
-    /// Create a musical context block for hosted AUs
-    func createMusicalContextBlock() -> AUHostMusicalContextBlock {
-        return { [weak self] (
-            currentTempo: UnsafeMutablePointer<Double>?,
-            timeSignatureNumerator: UnsafeMutablePointer<Double>?,
-            timeSignatureDenominator: UnsafeMutablePointer<Int>?,
-            currentBeatPosition: UnsafeMutablePointer<Double>?,
-            sampleOffsetToNextBeat: UnsafeMutablePointer<Int>?,
-            currentMeasureDownbeatPosition: UnsafeMutablePointer<Double>?
-        ) -> Bool in
-            guard let self = self else { return false }
-
-            currentTempo?.pointee = self.currentTempo
-            timeSignatureNumerator?.pointee = 4.0
-            timeSignatureDenominator?.pointee = 4
-            currentBeatPosition?.pointee = self.currentBeatPosition
-            sampleOffsetToNextBeat?.pointee = 0
-            currentMeasureDownbeatPosition?.pointee = floor(self.currentBeatPosition / 4.0) * 4.0
-
-            return true
-        }
+        clock.setPlaying(playing)
     }
 
     // MARK: - Metering
 
     private func startMetering() {
+        stopMetering()
         // Consolidated timer for all metering (master + channels)
         // 50ms interval for smooth channel meter animation
         meteringTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
@@ -746,7 +890,7 @@ final class AudioEngine {
                 guard let self = self else { return }
 
                 // Update master level (with slower decay for 50ms interval)
-                let pending = self.pendingPeakLevel
+                let pending = Float(bitPattern: self.pendingPeakLevel.load(ordering: .relaxed))
                 self.peakLevel = max(pending, self.peakLevel - 1.0)
 
                 // Update all channel strip meters
@@ -795,7 +939,7 @@ final class AudioEngine {
 
         // Convert to dB and store for timer to read (no main thread dispatch!)
         let db = maxSample > 0 ? 20 * log10(maxSample) : -60
-        pendingPeakLevel = db
+        pendingPeakLevel.store(db.bitPattern, ordering: .relaxed)
     }
 
     private func updateDSPLoad() {
@@ -809,7 +953,7 @@ final class AudioEngine {
     }
 
     /// Get CPU usage for the current process
-    private func getProcessCPUUsage() -> Float {
+    func getProcessCPUUsage() -> Float {
         var threadsList: thread_act_array_t?
         var threadsCount = mach_msg_type_number_t()
 
@@ -837,7 +981,10 @@ final class AudioEngine {
             }
         }
 
-        // Deallocate the thread list
+        // task_threads hands us a reference to every thread's port, and to the list itself
+        for i in 0..<Int(threadsCount) {
+            mach_port_deallocate(task, threads[i])
+        }
         let size = vm_size_t(Int(threadsCount) * MemoryLayout<thread_t>.stride)
         vm_deallocate(task, vm_address_t(bitPattern: threads), size)
 
@@ -849,21 +996,8 @@ final class AudioEngine {
     /// Apply a song's channel states directly (no MIDI CC needed!)
     func applyChannelStates(_ states: [ChannelPresetState]) {
         for state in states {
-            if let channel = channelStrips.first(where: { $0.id == state.channelId }) {
+            if let channel = channel(id: state.channelId) {
                 applyStateToChannel(state, channel: channel)
-            }
-        }
-    }
-    
-    /// Apply channel states by matching config IDs (for when ChannelStrip IDs don't match)
-    func applyChannelStates(_ states: [ChannelPresetState], configs: [ChannelConfiguration]) {
-        for state in states {
-            // Find the config index that matches this state's channelId
-            if let configIndex = configs.firstIndex(where: { $0.id == state.channelId }),
-               configIndex < channelStrips.count {
-                let channel = channelStrips[configIndex]
-                applyStateToChannel(state, channel: channel)
-                print("Applied preset to channel \(configIndex): vol=\(state.volume ?? -1), mute=\(state.muted ?? false)")
             }
         }
     }

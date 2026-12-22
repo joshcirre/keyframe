@@ -1,5 +1,6 @@
 import Foundation
 import AudioToolbox
+import UIKit
 
 // MARK: - Unified MIDI Control Bindings
 
@@ -239,7 +240,7 @@ extension ChannelConfiguration: Codable {
         pan = try container.decodeIfPresent(Float.self, forKey: .pan) ?? 0.0
         isMuted = try container.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
         midiChannel = try container.decodeIfPresent(Int.self, forKey: .midiChannel) ?? 0
-        midiSourceName = try container.decodeIfPresent(String.self, forKey: .midiSourceName) ?? "__none__"
+        midiSourceName = try container.decodeIfPresent(String.self, forKey: .midiSourceName)  // Missing means ALL: NONE is stored as "__none__"
         scaleFilterEnabled = try container.decodeIfPresent(Bool.self, forKey: .scaleFilterEnabled) ?? true
         isChordPadTarget = try container.decodeIfPresent(Bool.self, forKey: .isChordPadTarget) ?? false
         // New fields - default to false/0 if missing
@@ -523,32 +524,102 @@ final class SessionStore {
     var currentSession: Session
     var savedSessions: [Session] = []
 
-    @ObservationIgnored private let userDefaults = UserDefaults.standard
-    @ObservationIgnored private let currentSessionKey = "currentSession"
-    @ObservationIgnored private let savedSessionsKey = "savedSessions"
+    /// Set when stored sessions could not be read or written. The UI shows it and may clear it.
+    var recoveryMessage: String?
 
-    private init() {
-        // Load current session or create default
-        if let data = userDefaults.data(forKey: currentSessionKey),
-           let session = try? JSONDecoder().decode(Session.self, from: data) {
-            currentSession = session
-        } else {
-            currentSession = Session.defaultSession()
+    @ObservationIgnored private let fileStore: SessionFileStore
+    @ObservationIgnored private let saveDelay: TimeInterval
+    @ObservationIgnored private var pendingSave: DispatchWorkItem?
+    /// Last version of each saved session sent to disk, so saving one does not rewrite the others.
+    @ObservationIgnored private var storedSessions: [UUID: Session]
+    @ObservationIgnored private var failedSaves: Set<SessionFileStore.Slot> = []
+
+    private convenience init() {
+        self.init(directory: SessionFileStore.defaultDirectory, legacyDefaults: .standard)
+    }
+
+    init(directory: URL, legacyDefaults: UserDefaults? = nil, saveDelay: TimeInterval = 0.5) {
+        let fileStore = SessionFileStore(directory: directory)
+        let contents = fileStore.load(migratingFrom: legacyDefaults)
+
+        self.fileStore = fileStore
+        self.saveDelay = saveDelay
+        currentSession = contents.current ?? Session.defaultSession()
+        savedSessions = contents.saved
+        storedSessions = Dictionary(contents.saved.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        recoveryMessage = contents.problems.isEmpty ? nil : contents.problems.joined(separator: "\n")
+
+        let center = NotificationCenter.default
+        center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.writePendingSaveInBackground() }
         }
-        
-        // Load saved sessions
-        if let data = userDefaults.data(forKey: savedSessionsKey),
-           let sessions = try? JSONDecoder().decode([Session].self, from: data) {
-            savedSessions = sessions
+        center.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.flushPendingSave() }
         }
     }
-    
+
+    /// Music can still be playing, so this must not wait for the disk on the main queue.
+    private func writePendingSaveInBackground() {
+        let endTask = UIApplication.beginSaveTask { [weak self] in self?.flushPendingSave() }
+        writePendingSave()
+        afterPendingWrites { endTask() }
+    }
+
+    /// Schedules a save. Calls made while one is already scheduled share it, so a fader
+    /// sweep writes at most once per `saveDelay` and never waits longer than that.
     func saveCurrentSession() {
         currentSession.touch()
-        
-        if let data = try? JSONEncoder().encode(currentSession) {
-            userDefaults.set(data, forKey: currentSessionKey)
+
+        guard pendingSave == nil else { return }
+        let save = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.writeCurrentSession() }
         }
+        pendingSave = save
+        DispatchQueue.main.asyncAfter(deadline: .now() + saveDelay, execute: save)
+    }
+
+    /// Writes any scheduled save and waits until everything is on disk.
+    func flushPendingSave() {
+        writePendingSave()
+        fileStore.waitForPendingWrites()
+    }
+
+    /// Starts any scheduled save now, without waiting for it.
+    func writePendingSave() {
+        if pendingSave != nil {
+            writeCurrentSession()
+        }
+    }
+
+    /// Calls back on the main queue once every write requested so far has finished.
+    func afterPendingWrites(_ completion: @escaping @MainActor () -> Void) {
+        fileStore.afterPendingWrites {
+            DispatchQueue.main.async { completion() }
+        }
+    }
+
+    private func writeCurrentSession() {
+        pendingSave?.cancel()
+        pendingSave = nil
+        write(currentSession, to: .current)
+    }
+
+    private func write(_ session: Session, to slot: SessionFileStore.Slot) {
+        fileStore.save(session, to: slot) { [weak self] error in
+            DispatchQueue.main.async {
+                self?.finishedSaving(session, to: slot, error: error)
+            }
+        }
+    }
+
+    private func finishedSaving(_ session: Session, to slot: SessionFileStore.Slot, error: Error?) {
+        guard let error else {
+            failedSaves.remove(slot)
+            return
+        }
+        // Report once, not on every retry, so that the message can be dismissed.
+        guard failedSaves.insert(slot).inserted else { return }
+        recoveryMessage = "\"\(session.name)\" could not be saved: \(error.localizedDescription)"
     }
 
     var controlBindings: [ControlBinding] {
@@ -584,41 +655,81 @@ final class SessionStore {
     /// Call this before saving to ensure instrument/effect presets are persisted.
     func syncPluginStateFromAudioEngine() {
         let strips = AudioEngine.shared.channelStrips
-        
-        for (index, strip) in strips.enumerated() {
-            guard index < currentSession.channels.count else { continue }
-            
-            // Update instrument preset data
-            if var instrument = currentSession.channels[index].instrument,
-               let liveInstrument = strip.instrument {
-                // Serialize the live plugin state
-                if let state = liveInstrument.auAudioUnit.fullState,
-                   let data = try? PropertyListSerialization.data(fromPropertyList: state, format: .binary, options: 0) {
-                    instrument.presetData = data
-                    currentSession.channels[index].instrument = instrument
-                }
-            }
-            
-            // Update effect preset data
-            for (effectIndex, effect) in strip.effects.enumerated() {
-                guard effectIndex < currentSession.channels[index].effects.count else { continue }
-                
-                if let state = effect.auAudioUnit.fullState,
-                   let data = try? PropertyListSerialization.data(fromPropertyList: state, format: .binary, options: 0) {
-                    currentSession.channels[index].effects[effectIndex].presetData = data
-                }
-                
-                // Also sync bypass state
-                currentSession.channels[index].effects[effectIndex].isBypassed = effect.auAudioUnit.shouldBypassEffect
-            }
+
+        for strip in strips {
+            guard let index = currentSession.channels.firstIndex(where: { $0.id == strip.id }) else { continue }
+            strip.captureState(into: &currentSession.channels[index])
         }
-        
+
         print("SessionStore: Synced plugin state from \(strips.count) channel strips")
     }
-    
+
+    /// Copy the state of one live plugin into the session.
+    func capturePluginState(ofSlot id: UUID, from strip: ChannelStrip) {
+        guard let index = currentSession.channels.firstIndex(where: { $0.id == strip.id }) else { return }
+        strip.captureState(ofSlot: id, into: &currentSession.channels[index])
+    }
+
+    /// Save an effect that finished loading, in the place it has in the chain.
+    func addEffect(_ plugin: PluginConfiguration, to strip: ChannelStrip) {
+        guard let index = currentSession.channels.firstIndex(where: { $0.id == strip.id }) else { return }
+        currentSession.channels[index].effects.append(plugin)
+        strip.sortEffects(in: &currentSession.channels[index])
+        saveCurrentSession()
+    }
+
+    // MARK: - Unreadable Presets
+
+    /// Tell the performer which plugins are not playing their saved sound.
+    func reportUnreadablePresets(in strips: [ChannelStrip]) {
+        let names = strips.flatMap(\.unreadableSlots).map { "\"\($0.name)\"" }
+        guard !names.isEmpty else { return }
+        let message = "The saved sound of \(names.formatted()) could not be read, so the default sound is playing. "
+            + "The unreadable data was kept. To replace it, edit the plugin or choose Use Current Sound in the channel's settings."
+        recoveryMessage = [recoveryMessage, message].compactMap { $0 }.joined(separator: "\n")
+    }
+
+    /// The performer accepts what an unreadable plugin sounds like now. The old preset moves to
+    /// the recovery folder first, and stays protected if that fails.
+    /// This finishes before returning, so that a Save As right after it has the new sound.
+    func useCurrentSound(ofSlot id: UUID, in strip: ChannelStrip) {
+        guard strip.unreadableSlots.contains(where: { $0.id == id }),
+              let channel = currentSession.channels.firstIndex(where: { $0.id == strip.id }) else { return }
+        let config = currentSession.channels[channel]
+        let effect = config.effects.firstIndex { $0.id == id }
+        guard let plugin = effect.map({ config.effects[$0] }) ?? config.instrument, plugin.id == id else { return }
+
+        guard let sound = strip.liveState(ofSlot: id) else {
+            recoveryMessage = "The current sound of \"\(plugin.name)\" was not saved, because the plugin did not provide it. Its old data was kept."
+            return
+        }
+        do {
+            try fileStore.keepForRecovery(plugin.presetData ?? Data(), named: "Preset-\(id.uuidString)")
+        } catch {
+            recoveryMessage = "The current sound of \"\(plugin.name)\" was not saved, because its old data could not be set aside: \(error.localizedDescription)"
+            return
+        }
+
+        if let effect {
+            currentSession.channels[channel].effects[effect].presetData = sound
+        } else {
+            currentSession.channels[channel].instrument?.presetData = sound
+        }
+        strip.stopKeepingSavedState(ofSlot: id)
+        saveCurrentSession()
+    }
+
     func saveSessions() {
-        if let data = try? JSONEncoder().encode(savedSessions) {
-            userDefaults.set(data, forKey: savedSessionsKey)
+        for session in savedSessions where storedSessions[session.id] != session || failedSaves.contains(.saved(session.id)) {
+            storedSessions[session.id] = session
+            write(session, to: .saved(session.id))
+        }
+
+        let remainingIDs = Set(savedSessions.map(\.id))
+        for id in storedSessions.keys where !remainingIDs.contains(id) {
+            storedSessions[id] = nil
+            failedSaves.remove(.saved(id))
+            fileStore.deleteSavedSession(id: id)
         }
     }
     
@@ -731,5 +842,25 @@ final class SessionStore {
             currentSession.channels[index] = channel
             saveCurrentSession()
         }
+    }
+}
+
+// MARK: - Background Time
+
+extension UIApplication {
+    /// Ask for time to finish saving after the app leaves the screen. Call the result when
+    /// done. The task ends once, however often that is called and even if time runs out first.
+    static func beginSaveTask(onExpiration: @escaping () -> Void) -> () -> Void {
+        var identifier = UIBackgroundTaskIdentifier.invalid
+        let end = {
+            guard identifier != .invalid else { return }
+            shared.endBackgroundTask(identifier)
+            identifier = .invalid
+        }
+        identifier = shared.beginBackgroundTask(withName: "Save session") {
+            onExpiration()
+            end()
+        }
+        return end
     }
 }

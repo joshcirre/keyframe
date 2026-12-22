@@ -1,5 +1,7 @@
+import AudioToolbox
 import CoreMIDI
 import Foundation
+import UIKit
 
 /// Configuration for a single expression axis mapping
 struct ExpressionAxisMapping: Codable, Identifiable, Equatable {
@@ -71,7 +73,7 @@ enum ChordPadNoteCount: Int, Codable, CaseIterable, Hashable {
 }
 
 private struct ChordArpState {
-    var targetNotes: [UUID: [UInt8]]
+    var notes: [UInt8]
     var stepIndex: Int = 0
     var direction: Int = 1
 }
@@ -82,7 +84,7 @@ private struct ChordArpState {
 @MainActor
 final class MIDIEngine {
 
-    private struct MIDIChannelVoiceMessage: Sendable {
+    struct MIDIChannelVoiceMessage: Sendable, Equatable {
         let status: UInt8
         let data1: UInt8
         let data2: UInt8
@@ -110,38 +112,46 @@ final class MIDIEngine {
 
     // MARK: - ChordPad Settings (persisted)
 
+    private enum SettingsGroup {
+        case chordPad
+        case output
+    }
+
     /// Flag to prevent saving during load
     @ObservationIgnored private var isLoadingSettings = false
+    @ObservationIgnored private var unsavedSettings: Set<SettingsGroup> = []
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let sessionStore: SessionStore
 
     var chordPadSourceName: String? = nil {  // nil = disabled
-        didSet { 
-            if !isLoadingSettings { saveChordPadSettings() }
+        didSet {
+            scheduleSettingsSave(.chordPad)
         }
     }
 
     /// MIDI channel for chord triggers (1-16, 0 = any)
     var chordZoneChannel: Int = 10 {
-        didSet { 
-            if !isLoadingSettings { saveChordPadSettings() }
+        didSet {
+            scheduleSettingsSave(.chordPad)
         }
     }
 
     /// MIDI channel for single note triggers (1-16, 0 = any)
     var singleNoteZoneChannel: Int = 10 {
-        didSet { 
-            if !isLoadingSettings { saveChordPadSettings() }
+        didSet {
+            scheduleSettingsSave(.chordPad)
         }
     }
 
     var chordMapping: ChordMapping = .defaultMapping {
-        didSet { 
-            if !isLoadingSettings { saveChordPadSettings() }
+        didSet {
+            scheduleSettingsSave(.chordPad)
         }
     }
 
     var chordPadPerformanceMode: ChordPadPerformanceMode = .hit {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
 
@@ -152,25 +162,25 @@ final class MIDIEngine {
                 chordPadStrumIntervalMs = clampedValue
                 return
             }
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
 
     var chordPadArpPattern: ChordPadArpPattern = .up {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
 
     var chordPadArpRate: ChordPadArpRate = .eighth {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
 
     var chordPadNoteCount: ChordPadNoteCount = .three {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
@@ -179,14 +189,14 @@ final class MIDIEngine {
     /// Global source for expression controllers (shared by all axes unless overridden)
     var expressionSourceName: String? = nil {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     /// Dynamic array of expression axis mappings
     var expressionAxes: [ExpressionAxisMapping] = [] {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
@@ -196,14 +206,14 @@ final class MIDIEngine {
     /// Force all pitch bend from LUMI to channel 1 (for non-MPE synths)
     var forcePitchBendToChannel1: Bool = false {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
 
     /// Whether legacy expression axes (1-4) also affect ChordPad target channels
     var legacyExpressionAffectChordTargets: Bool = false {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
@@ -231,35 +241,37 @@ final class MIDIEngine {
     /// Source for global expression controller (e.g., joystick)
     var globalExpressionSourceName: String? = nil {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     /// CC number to listen for from the expression source (default: CC1 = modulation)
     var globalExpressionInputCC: Int = 1 {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     /// MIDI channel to listen for (0 = any, 1-16 = specific channel)
     var globalExpressionInputChannel: Int = 0 {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     /// CC number to output to all instruments (default: CC1 = modulation)
     var globalExpressionOutputCC: Int = 1 {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            axis1Control = nil
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     /// Whether global expression is enabled
     var globalExpressionEnabled: Bool = false {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            axis1Control = nil
+            scheduleSettingsSave(.chordPad)
         }
     }
     
@@ -268,35 +280,37 @@ final class MIDIEngine {
     /// CC number to listen for second axis (default: CC74 = filter)
     var globalExpression2InputCC: Int = 74 {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     /// MIDI channel to listen for axis 2 (0 = any, 1-16 = specific)
     var globalExpression2InputChannel: Int = 0 {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     /// CC number to output for second axis (default: CC74 = filter)
     var globalExpression2OutputCC: Int = 74 {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            axis2Control = nil
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     /// Whether second axis is enabled
     var globalExpression2Enabled: Bool = false {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            axis2Control = nil
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     /// Invert axis 2 output (127 - value) for filter-style controls
     var globalExpression2Invert: Bool = false {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
@@ -304,46 +318,46 @@ final class MIDIEngine {
     
     var globalExpression3InputCC: Int = 2 {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     var globalExpression3InputChannel: Int = 0 {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     var globalExpression3OutputCC: Int = 2 {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     var globalExpression3Enabled: Bool = false {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     /// Output as pitch bend instead of CC (for vibrato)
     var globalExpression3OutputPitchBend: Bool = false {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     /// Pitch bend direction: false = up from center, true = down from center
     var globalExpression3PitchBendDown: Bool = false {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     /// Scale for axis 3 output (0.1 to 1.0, default 1.0 = full range)
     var globalExpression3Scale: Double = 1.0 {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
@@ -351,46 +365,46 @@ final class MIDIEngine {
     
     var globalExpression4InputCC: Int = 11 {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     var globalExpression4InputChannel: Int = 0 {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     var globalExpression4OutputCC: Int = 11 {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     var globalExpression4Enabled: Bool = false {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     /// Output as pitch bend instead of CC (for vibrato)
     var globalExpression4OutputPitchBend: Bool = false {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     /// Pitch bend direction: false = up from center, true = down from center
     var globalExpression4PitchBendDown: Bool = false {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     /// Scale for axis 4 output (0.05 to 1.0, default 1.0 = full range)
     var globalExpression4Scale: Double = 1.0 {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
@@ -399,14 +413,16 @@ final class MIDIEngine {
     /// Ramp time for axis 1 in seconds (0 = instant, up to 2 seconds)
     var globalExpressionRampTime: Double = 0.0 {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            axis1Control = nil
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     /// Ramp time for axis 2 in seconds
     var globalExpression2RampTime: Double = 0.0 {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            axis2Control = nil
+            scheduleSettingsSave(.chordPad)
         }
     }
     
@@ -415,6 +431,19 @@ final class MIDIEngine {
     @ObservationIgnored var axis1TargetValue: Double = 0.0
     @ObservationIgnored var axis2CurrentValue: Double = 64.0  // Start at center for filter
     @ObservationIgnored var axis2TargetValue: Double = 64.0
+    /// What each ramp holds a pedal down as, when its output is mapped to one. The ramp has a
+    /// single value however many channels feed it, so it is a control of its own.
+    @ObservationIgnored private var axis1Control: PedalControl? {
+        didSet { releasePedals(heldBy: oldValue, replacedBy: axis1Control) }
+    }
+    @ObservationIgnored private var axis2Control: PedalControl? {
+        didSet { releasePedals(heldBy: oldValue, replacedBy: axis2Control) }
+    }
+
+    private static func rampControl(axis: UInt8, sourceName: String?) -> PedalControl {
+        PedalControl(sourceName: sourceName, channel: .max, inputCC: axis)
+    }
+
     @ObservationIgnored private var rampTimer: Timer?
 
     /// Legacy property for backwards compatibility
@@ -484,7 +513,10 @@ final class MIDIEngine {
 
     // MARK: - Control Callbacks
 
-    @ObservationIgnored var onSongTrigger: ((Int, Int, String?) -> Void)?       // (note, channel, sourceName) - for triggering songs
+    /// Returns true when a song matched, so the note can be consumed instead of sounding.
+    @ObservationIgnored var onSongTrigger: ((Int, Int, String?) -> Bool)?       // (note, channel, sourceName) - for triggering songs
+    /// Returns true when the program change was used.
+    @ObservationIgnored var onProgramChange: ((Int, Int, String?) -> Bool)?     // (program, channel, sourceName)
     @ObservationIgnored var onVolumeNoteControl: ((Int, Int, Int, String?) -> Void)? // (note, velocity, channel, sourceName) - for fader control
     @ObservationIgnored var onFaderControl: ((Int, Int, Int, String?) -> Void)? // (cc, value, channel, sourceName) - for fader control
 
@@ -517,21 +549,21 @@ final class MIDIEngine {
     private(set) var availableDestinations: [MIDIDestinationInfo] = []
     var selectedDestinationEndpoint: MIDIEndpointRef? = nil {
         didSet {
-            // Only save if not currently restoring (to avoid erasing saved name when device not yet discovered)
-            if !isRestoringDestination {
-                saveOutputSettings()
-            }
+            // While restoring, a missing device must not erase the saved name
+            guard !isRestoringDestination else { return }
+            savedDestinationName = availableDestinations.first { $0.endpoint == selectedDestinationEndpoint }?.name
+            scheduleSettingsSave(.output)
         }
     }
     @ObservationIgnored private var isRestoringDestination = false
     @ObservationIgnored private var savedDestinationName: String?  // Keep saved name even if device not available yet
     var externalMIDIChannel: Int = 1 {  // 1-16
-        didSet { saveOutputSettings() }
+        didSet { scheduleSettingsSave(.output) }
     }
     var isNetworkSessionEnabled: Bool = false {
         didSet {
             configureNetworkSession()
-            saveOutputSettings()
+            scheduleSettingsSave(.output)
         }
     }
 
@@ -543,10 +575,10 @@ final class MIDIEngine {
     // MARK: - External Tempo Sync
 
     var isExternalTempoSyncEnabled: Bool = false {
-        didSet { saveOutputSettings() }
+        didSet { scheduleSettingsSave(.output) }
     }
     var tapTempoCC: Int = 64 {  // Helix default tap tempo CC
-        didSet { saveOutputSettings() }
+        didSet { scheduleSettingsSave(.output) }
     }
 
     /// Current session BPM for display purposes (default 90, updated when presets with BPM are selected)
@@ -557,21 +589,21 @@ final class MIDIEngine {
     /// CC number that triggers panic (all notes off). nil = disabled
     var panicCC: Int? = nil {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     /// MIDI channel for panic CC (0 = any, 1-16 = specific)
     var panicCCChannel: Int = 0 {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
     /// Source name for panic CC (nil = any source)
     var panicCCSourceName: String? = nil {
         didSet {
-            if !isLoadingSettings { saveChordPadSettings() }
+            scheduleSettingsSave(.chordPad)
         }
     }
     
@@ -609,77 +641,173 @@ final class MIDIEngine {
         "\(channelId.uuidString)-\(note)-\(midiChannel)"
     }
 
+    /// Keys for the same source and note on any MIDI channel
     private func matchingSourceKeys(sourceName: String?, note: UInt8) -> [String] {
-        return activeNotes.keys.filter { key in
-            let parts = key.split(separator: "|", omittingEmptySubsequences: false)
-            guard parts.count == 3 else { return false }
-
-            let noteMatches = String(parts[2]) == String(note)
-            guard noteMatches else { return false }
-
-            if let sourceName {
-                return String(parts[0]) == sourceName
-            }
-
-            return String(parts[0]) == "_"
-        }
-    }
-
-    private func matchingKeysIgnoringSource(note: UInt8) -> [String] {
         activeNotes.keys.filter { key in
-            let parts = key.split(separator: "|", omittingEmptySubsequences: false)
-            guard parts.count == 3 else { return false }
-            return String(parts[2]) == String(note)
+            key.hasPrefix("\(sourceName ?? "_")|") && key.hasSuffix("|\(note)")
         }
     }
 
-    private func releaseTrackedNotes(for sourceKey: String, audioEngine: AudioEngine, reason: String) {
-        guard let perChannel = activeNotes[sourceKey] else { return }
+    /// Drop one hold on an output note, and send Note-Off when nothing else holds it
+    private func releaseOutputNote(_ pair: (note: UInt8, channel: UInt8), channelId: UUID) {
+        let key = outputNoteKey(channelId: channelId, note: pair.note, midiChannel: pair.channel)
+        if let currentCount = outputNoteRefCount[key], currentCount > 1 {
+            outputNoteRefCount[key] = currentCount - 1
+            return
+        }
 
-        print("⚠️ Releasing stale tracked notes for \(sourceKey) [\(reason)]")
+        outputNoteRefCount.removeValue(forKey: key)
+        if let strip = channelStrips.first(where: { $0.id == channelId }) {
+            sendNoteOff(pair.note, channel: pair.channel, to: strip)
+        }
+    }
 
+    /// Release everything one input note is holding, including chord notes still to come
+    private func releaseTrackedNotes(for sourceKey: String) {
+        cancelPendingChordPlayback(for: sourceKey)
+
+        guard let perChannel = activeNotes.removeValue(forKey: sourceKey) else { return }
         for (channelId, stacks) in perChannel {
-            guard let targetChannel = audioEngine.channelStrips.first(where: { $0.id == channelId }) else { continue }
-
-            for noteChannelPairs in stacks {
-                for pair in noteChannelPairs {
-                    let key = outputNoteKey(channelId: channelId, note: pair.note, midiChannel: pair.channel)
-                    if let currentCount = outputNoteRefCount[key], currentCount > 1 {
-                        outputNoteRefCount[key] = currentCount - 1
-                    } else {
-                        outputNoteRefCount.removeValue(forKey: key)
-                    }
-
-                    targetChannel.sendMIDI(noteOff: pair.note, channel: pair.channel)
-                }
+            for pair in stacks.joined() {
+                releaseOutputNote(pair, channelId: channelId)
             }
         }
+    }
 
-        activeNotes.removeValue(forKey: sourceKey)
+    /// Song-trigger notes that are still held. They never sounded, so their Note-Off is dropped.
+    @ObservationIgnored private var consumedNotes: Set<String> = []
+
+    private func movePedal(_ cc: UInt8, to value: UInt8, from control: PedalControl, on strip: ChannelStrip) {
+        movedPedals.insert(MovedPedal(channelId: strip.id, cc: cc, control: control))
+        if let output = strip.movePedal(cc, to: value, from: control) {
+            sendCC(cc, value: output, to: strip)
+        }
     }
-    
-    // Legacy for non-MPE contexts
-    private func outputNoteKeyLegacy(channelId: UUID, note: UInt8) -> String {
-        return "\(channelId.uuidString):\(note)"
+
+    private struct MovedPedal: Hashable {
+        let channelId: UUID
+        let cc: UInt8
+        let control: PedalControl
     }
-    
+
+    /// Pedals moved by the CC being processed
+    @ObservationIgnored private var movedPedals: Set<MovedPedal> = []
+
+    /// Expression can be mapped to a pedal, which must then be tracked like any other pedal
+    private func sendExpression(_ cc: UInt8, value: UInt8, from control: PedalControl?, to strip: ChannelStrip) {
+        guard Self.pedalCCs.contains(cc) else { return sendCC(cc, value: value, to: strip) }
+        // A ramp has no control after its settings change, until it is next moved
+        if let control {
+            movePedal(cc, to: value, from: control, on: strip)
+        }
+    }
+
+    private func releasePedals(heldBy control: PedalControl?, replacedBy newControl: PedalControl?) {
+        guard let control, control != newControl else { return }
+        for strip in channelStrips {
+            for (cc, holder) in strip.heldPedals where holder == control {
+                movePedal(cc, to: 0, from: control, on: strip)
+            }
+        }
+    }
+
+    /// Stop ramps that would press a pedal again after it was released for good
+    private func stopPedalRamps(from sourceName: String? = nil) {
+        func isStopped(_ control: PedalControl?, _ outputCC: Int) -> Bool {
+            Self.pedalCCs.contains { Int($0) == outputCC } && (sourceName == nil || control?.sourceName == sourceName)
+        }
+        if isStopped(axis1Control, globalExpressionOutputCC) {
+            axis1CurrentValue = 0
+            axis1TargetValue = 0
+        }
+        if isStopped(axis2Control, globalExpression2OutputCC) {
+            let up: Double = globalExpression2Invert ? 127 : 0
+            axis2CurrentValue = up
+            axis2TargetValue = up
+        }
+    }
+
+    /// Release the notes and pedals of a source that can no longer release them itself
+    private func releaseEverythingHeld(by sourceName: String) {
+        for sourceKey in activeNotes.keys where sourceKey.hasPrefix("\(sourceName)|") {
+            releaseTrackedNotes(for: sourceKey)
+        }
+        consumedNotes = consumedNotes.filter { !$0.hasPrefix("\(sourceName)|") }
+
+        stopPedalRamps(from: sourceName)
+        for strip in channelStrips {
+            for (cc, control) in strip.heldPedals where control.sourceName == sourceName {
+                movePedal(cc, to: 0, from: control, on: strip)
+            }
+        }
+    }
+
     // Source endpoint to name mapping
     private var sourceNameMap: [MIDIEndpointRef: String] = [:]
-    
-    // Current source being processed (set in callback via connection ref)
-    private var currentSourceName: String? = nil
     
     // MARK: - Audio Engine Reference
     
     private weak var audioEngine: AudioEngine?
-    
+
+    /// Lets tests supply strips and record what they would receive, without hosting an instrument.
+    struct TestOutput {
+        let strips: [ChannelStrip]
+        let send: (ChannelStrip, [UInt8]) -> Void
+    }
+
+    @ObservationIgnored var testOutput: TestOutput?
+
+    private var channelStrips: [ChannelStrip] {
+        testOutput?.strips ?? audioEngine?.channelStrips ?? []
+    }
+
+    private func isPlayable(_ strip: ChannelStrip) -> Bool {
+        testOutput != nil || strip.isInstrumentLoaded
+    }
+
+    // MARK: - Instrument Output
+
+    private func sendNoteOn(_ note: UInt8, velocity: UInt8, channel: UInt8, to strip: ChannelStrip) {
+        if let testOutput { return testOutput.send(strip, [0x90 | channel, note, velocity]) }
+        strip.sendMIDI(noteOn: note, velocity: velocity, channel: channel)
+    }
+
+    private func sendNoteOff(_ note: UInt8, channel: UInt8, to strip: ChannelStrip) {
+        if let testOutput { return testOutput.send(strip, [0x80 | channel, note, 0]) }
+        strip.sendMIDI(noteOff: note, channel: channel)
+    }
+
+    /// Always sent on channel 1. Synths in existing rigs listen there whatever channel the CC arrived on.
+    private func sendCC(_ cc: UInt8, value: UInt8, to strip: ChannelStrip) {
+        if let testOutput { return testOutput.send(strip, [0xB0, cc, value]) }
+        strip.sendMIDI(controlChange: cc, value: value)
+    }
+
+    private func sendRaw(_ bytes: [UInt8], to strip: ChannelStrip) {
+        if let testOutput { return testOutput.send(strip, bytes) }
+        strip.sendMIDI(bytes: bytes)
+    }
+
     // MARK: - Initialization
 
-    private init() {
-        loadChordPadSettings()
-        loadOutputSettings()
+    private convenience init() {
+        self.init(defaults: .standard, sessionStore: .shared)
         setupMIDI()
         startRampTimer()
+    }
+
+    /// Loads settings without connecting to CoreMIDI.
+    init(defaults: UserDefaults, sessionStore: SessionStore) {
+        self.defaults = defaults
+        self.sessionStore = sessionStore
+        loadChordPadSettings()
+        loadOutputSettings()
+
+        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willTerminateNotification] {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.flushPendingSettings() }
+            }
+        }
     }
     
     /// Start the expression ramp timer (runs at 60Hz for smooth updates)
@@ -690,9 +818,7 @@ final class MIDIEngine {
     }
     
     /// Update ramped expression values and send CC if changed
-    private func updateRampedValues() {
-        guard let audioEngine = audioEngine else { return }
-
+    func updateRampedValues() {
         let dt = 1.0 / 60.0  // Timer interval
         let skipChordTargets = !legacyExpressionAffectChordTargets
 
@@ -704,8 +830,8 @@ final class MIDIEngine {
                 axis1CurrentValue += diff * min(1.0, rampRate * 10)
                 let outputValue = UInt8(max(0, min(127, Int(axis1CurrentValue))))
                 let outputCC = UInt8(globalExpressionOutputCC)
-                for strip in audioEngine.channelStrips where strip.isInstrumentLoaded && (!strip.isChordPadTarget || !skipChordTargets) {
-                    strip.sendMIDI(controlChange: outputCC, value: outputValue)
+                for strip in channelStrips where isPlayable(strip) && (!strip.isChordPadTarget || !skipChordTargets) {
+                    sendExpression(outputCC, value: outputValue, from: axis1Control, to: strip)
                 }
             }
         }
@@ -721,8 +847,8 @@ final class MIDIEngine {
                     outputValue = 127 - outputValue
                 }
                 let outputCC = UInt8(globalExpression2OutputCC)
-                for strip in audioEngine.channelStrips where strip.isInstrumentLoaded && (!strip.isChordPadTarget || !skipChordTargets) {
-                    strip.sendMIDI(controlChange: outputCC, value: UInt8(max(0, min(127, outputValue))))
+                for strip in channelStrips where isPlayable(strip) && (!strip.isChordPadTarget || !skipChordTargets) {
+                    sendExpression(outputCC, value: UInt8(max(0, min(127, outputValue))), from: axis2Control, to: strip)
                 }
             }
         }
@@ -734,8 +860,6 @@ final class MIDIEngine {
         isLoadingSettings = true
         defer { isLoadingSettings = false }
         
-        let defaults = UserDefaults.standard
-
         // Load chord zone channel (with migration from legacy key)
         if defaults.object(forKey: chordZoneChannelKey) != nil {
             chordZoneChannel = defaults.integer(forKey: chordZoneChannelKey)
@@ -860,11 +984,28 @@ final class MIDIEngine {
         panicCCSourceName = defaults.string(forKey: panicCCSourceNameKey)
     }
 
-    private func saveChordPadSettings() {
+    private func scheduleSettingsSave(_ group: SettingsGroup) {
         guard !isLoadingSettings else { return }
-        
-        let defaults = UserDefaults.standard
 
+        let isAlreadyScheduled = !unsavedSettings.isEmpty
+        unsavedSettings.insert(group)
+        guard !isAlreadyScheduled else { return }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.flushPendingSettings()
+        }
+    }
+
+    /// Writes any scheduled settings save now.
+    func flushPendingSettings() {
+        let groups = unsavedSettings
+        unsavedSettings.removeAll()
+
+        if groups.contains(.chordPad) { saveChordPadSettings() }
+        if groups.contains(.output) { saveOutputSettings() }
+    }
+
+    private func saveChordPadSettings() {
         defaults.set(chordZoneChannel, forKey: chordZoneChannelKey)
         defaults.set(singleNoteZoneChannel, forKey: singleNoteZoneChannelKey)
         defaults.set(chordPadSourceName, forKey: chordPadSourceNameKey)
@@ -929,71 +1070,51 @@ final class MIDIEngine {
         defaults.set(panicCC ?? -1, forKey: panicCCKey)
         defaults.set(panicCCChannel, forKey: panicCCChannelKey)
         defaults.set(panicCCSourceName, forKey: panicCCSourceNameKey)
-        
-        // Force synchronize to ensure data is written immediately
-        defaults.synchronize()
     }
 
     // MARK: - Output Settings Persistence
 
     private func loadOutputSettings() {
-        let defaults = UserDefaults.standard
+        isLoadingSettings = true
+        defer { isLoadingSettings = false }
 
-        // Load network session state (but don't trigger didSet yet)
-        let networkEnabled = defaults.bool(forKey: networkSessionEnabledKey)
+        savedDestinationName = defaults.string(forKey: selectedDestinationKey)
 
-        // Load channel
         if defaults.object(forKey: externalMIDIChannelKey) != nil {
             externalMIDIChannel = defaults.integer(forKey: externalMIDIChannelKey)
         }
 
-        // Load tempo sync settings
         isExternalTempoSyncEnabled = defaults.bool(forKey: externalTempoSyncEnabledKey)
         if defaults.object(forKey: tapTempoCCKey) != nil {
             tapTempoCC = defaults.integer(forKey: tapTempoCCKey)
         }
 
-        // Configure network session before refreshing destinations
-        if networkEnabled {
-            isNetworkSessionEnabled = networkEnabled
+        // Assigning this also configures the network session
+        if defaults.bool(forKey: networkSessionEnabledKey) {
+            isNetworkSessionEnabled = true
         }
     }
 
     private func saveOutputSettings() {
-        let defaults = UserDefaults.standard
-
         defaults.set(externalMIDIChannel, forKey: externalMIDIChannelKey)
         defaults.set(isNetworkSessionEnabled, forKey: networkSessionEnabledKey)
         defaults.set(isExternalTempoSyncEnabled, forKey: externalTempoSyncEnabledKey)
         defaults.set(tapTempoCC, forKey: tapTempoCCKey)
 
         // Save selected destination by name (endpoints can change between launches)
-        if let endpoint = selectedDestinationEndpoint,
-           let dest = availableDestinations.first(where: { $0.endpoint == endpoint }) {
-            savedDestinationName = dest.name
-            defaults.set(dest.name, forKey: selectedDestinationKey)
-        } else if savedDestinationName == nil {
-            // Only clear if we don't have a saved name (device might just be offline)
-            defaults.removeObject(forKey: selectedDestinationKey)
-        }
-        // If savedDestinationName is set but endpoint is nil, keep the saved name for later
+        defaults.set(savedDestinationName, forKey: selectedDestinationKey)
     }
 
+    /// Matches the saved name against the devices present now. The name is kept while its device
+    /// is offline (especially Bluetooth), so the destination comes back when the device does.
     private func restoreSelectedDestination() {
-        let defaults = UserDefaults.standard
+        let matches = availableDestinations.filter { $0.name == savedDestinationName }
+        let isAlreadySelected = matches.contains { $0.endpoint == selectedDestinationEndpoint }
+        let restored = isAlreadySelected ? selectedDestinationEndpoint : matches.first?.endpoint
+        guard restored != selectedDestinationEndpoint else { return }
 
-        // Load saved name if we haven't already
-        if savedDestinationName == nil {
-            savedDestinationName = defaults.string(forKey: selectedDestinationKey)
-        }
-
-        guard let savedName = savedDestinationName else { return }
-
-        // Try to find the device - it might not be discovered yet (especially Bluetooth)
         isRestoringDestination = true
-        if let dest = availableDestinations.first(where: { $0.name == savedName }) {
-            selectedDestinationEndpoint = dest.endpoint
-        }
+        selectedDestinationEndpoint = restored
         isRestoringDestination = false
     }
 
@@ -1028,21 +1149,16 @@ final class MIDIEngine {
             ._1_0,
             &inputPort
         ) { [weak self] eventList, srcConnRefCon in
-            guard let self = self else { return }
-
-            // srcConnRefCon is the endpoint ref we passed when connecting
-            var sourceName: String? = nil
-            if let refCon = srcConnRefCon {
-                // Convert pointer back to MIDIEndpointRef (UInt32)
-                let endpoint = MIDIEndpointRef(truncatingIfNeeded: UInt(bitPattern: refCon))
-                sourceName = self.sourceNameMap[endpoint]
-            }
-
-            let messages = self.extractChannelVoiceMessages(from: eventList)
+            let messages = Self.extractChannelVoiceMessages(from: eventList)
             guard !messages.isEmpty else { return }
 
-            Task { @MainActor [weak self] in
-                self?.handleChannelVoiceMessages(messages, sourceName: sourceName)
+            // srcConnRefCon is the endpoint ref we passed when connecting. Its name is looked up
+            // on the main actor, because this block runs on a CoreMIDI thread.
+            let endpoint = srcConnRefCon.map { MIDIEndpointRef(truncatingIfNeeded: UInt(bitPattern: $0)) }
+
+            // The main queue keeps packets in order, which separate Tasks do not promise.
+            DispatchQueue.main.async {
+                self?.receive(messages, from: endpoint)
             }
         }
         
@@ -1088,6 +1204,7 @@ final class MIDIEngine {
         if messageID == .msgSetupChanged {
             DispatchQueue.main.async { [weak self] in
                 self?.connectToAllSources()
+                self?.refreshDestinations()
             }
         }
     }
@@ -1098,9 +1215,7 @@ final class MIDIEngine {
     func connectToAllSources() {
         guard isInitialized else { return }
         
-        // Clear existing mappings
-        sourceNameMap.removeAll()
-        
+        var names: [MIDIEndpointRef: String] = [:]
         var sources: [MIDISourceInfo] = []
         let sourceCount = MIDIGetNumberOfSources()
         
@@ -1108,8 +1223,7 @@ final class MIDIEngine {
             let source = MIDIGetSource(i)
             let name = getEndpointName(source) ?? "Unknown"
             
-            // Store source name mapping
-            sourceNameMap[source] = name
+            names[source] = name
             
             // Connect to this source, passing the endpoint as the connection reference
             // This lets us identify which source sent each message
@@ -1126,8 +1240,20 @@ final class MIDIEngine {
             }
         }
         
+        updateSourceNames(names)
+
         DispatchQueue.main.async { [weak self] in
             self?.connectedSources = sources
+        }
+    }
+
+    /// Replace the source names, releasing whatever a source that went away was still holding
+    func updateSourceNames(_ names: [MIDIEndpointRef: String]) {
+        let vanished = sourceNameMap.filter { names[$0.key] != $0.value }
+        sourceNameMap = names
+
+        for sourceName in Set(vanished.values) {
+            releaseEverythingHeld(by: sourceName)
         }
     }
     
@@ -1221,7 +1347,7 @@ final class MIDIEngine {
 
         var packetList = MIDIPacketList()
         var packet = MIDIPacketListInit(&packetList)
-        packet = MIDIPacketListAdd(&packetList, 1024, packet, 0, midiBytes.count, midiBytes)
+        packet = MIDIPacketListAdd(&packetList, MemoryLayout<MIDIPacketList>.size, packet, 0, midiBytes.count, midiBytes)
 
         let status = MIDISend(outputPort, destination, &packetList)
         if status != noErr {
@@ -1274,57 +1400,66 @@ final class MIDIEngine {
 
     // MARK: - MIDI Event Processing
 
-    nonisolated private func extractChannelVoiceMessages(from eventList: UnsafePointer<MIDIEventList>) -> [MIDIChannelVoiceMessage] {
-        let numPackets = Int(eventList.pointee.numPackets)
-        guard numPackets > 0 else { return [] }
-
+    nonisolated static func extractChannelVoiceMessages(from eventList: UnsafePointer<MIDIEventList>) -> [MIDIChannelVoiceMessage] {
         var messages: [MIDIChannelVoiceMessage] = []
-        messages.reserveCapacity(numPackets * 2)
+        for packet in eventList.unsafeSequence() {
+            let words = UnsafeRawPointer(packet)
+                .advanced(by: MemoryLayout<MIDIEventPacket>.offset(of: \.words)!)
+                .assumingMemoryBound(to: UInt32.self)
+            messages += channelVoiceMessages(in: UnsafeBufferPointer(start: words, count: Int(packet.pointee.wordCount)))
+        }
+        return messages
+    }
 
-        var packet = UnsafeRawPointer(eventList)
-            .advanced(by: MemoryLayout<MIDIEventList>.offset(of: \.packet)!)
-            .assumingMemoryBound(to: MIDIEventPacket.self)
+    /// Length in words of a Universal MIDI Packet, by message type
+    nonisolated private static let umpWordCounts = [1, 1, 1, 2, 2, 4, 1, 1, 2, 2, 2, 3, 3, 4, 4, 4]
 
-        for _ in 0..<numPackets {
-            let wordCount = Int(packet.pointee.wordCount)
-            let words = withUnsafeBytes(of: packet.pointee.words) { rawBuffer in
-                Array(rawBuffer.bindMemory(to: UInt32.self).prefix(wordCount))
+    /// Decodes the MIDI 1.0 channel voice messages in a UMP stream. Everything else is stepped
+    /// over whole, so SysEx and other payload words are never mistaken for notes.
+    nonisolated static func channelVoiceMessages(in words: some RandomAccessCollection<UInt32>) -> [MIDIChannelVoiceMessage] {
+        var messages: [MIDIChannelVoiceMessage] = []
+        var index = words.startIndex
+
+        while index < words.endIndex {
+            let word = words[index]
+            let messageType = Int(word >> 28)
+
+            if messageType == 0x2 {
+                messages.append(MIDIChannelVoiceMessage(
+                    status: UInt8((word >> 16) & 0xFF),
+                    data1: UInt8((word >> 8) & 0x7F),
+                    data2: UInt8(word & 0x7F)
+                ))
             }
 
-            for word in words {
-                let status = UInt8((word >> 16) & 0xFF)
-                let data1 = UInt8((word >> 8) & 0xFF)
-                let data2 = UInt8(word & 0xFF)
-
-                let messageType = status & 0xF0
-                switch messageType {
-                case 0x80, 0x90, 0xB0, 0xE0:
-                    messages.append(MIDIChannelVoiceMessage(status: status, data1: data1, data2: data2))
-                default:
-                    continue
-                }
-            }
-
-            packet = UnsafePointer(MIDIEventPacketNext(packet))
+            guard let next = words.index(index, offsetBy: umpWordCounts[messageType], limitedBy: words.endIndex) else { break }
+            index = next
         }
 
         return messages
     }
-    
-    private func handleChannelVoiceMessages(_ messages: [MIDIChannelVoiceMessage], sourceName: String?) {
+
+    /// Handle messages from a CoreMIDI source (nil if CoreMIDI did not identify one)
+    func receive(_ messages: [MIDIChannelVoiceMessage], from endpoint: MIDIEndpointRef?) {
+        var sourceName: String?
+        if let endpoint {
+            // A source missing from the map was just disconnected and its notes were released.
+            // Playing its last packets now would leave notes that nothing can release.
+            guard let name = sourceNameMap[endpoint] else { return }
+            sourceName = name
+        }
+
         for message in messages {
             handleChannelVoiceMessage(status: message.status, data1: message.data1, data2: message.data2, sourceName: sourceName)
         }
     }
-    
+
     private func handleChannelVoiceMessage(status: UInt8, data1: UInt8, data2: UInt8, sourceName: String?) {
         let messageType = status & 0xF0
         let channel = status & 0x0F
-        
-        DispatchQueue.main.async { [weak self] in
-            self?.lastActivity = Date()
-        }
-        
+
+        scheduleActivityUpdate()
+
         switch messageType {
         case 0x90: // Note On
             if data2 > 0 {
@@ -1332,16 +1467,25 @@ final class MIDIEngine {
             } else {
                 processNoteOff(note: data1, channel: channel, sourceName: sourceName)
             }
-            
+
         case 0x80: // Note Off
             processNoteOff(note: data1, channel: channel, sourceName: sourceName)
-            
+
+        case 0xA0: // Poly Pressure
+            processPolyPressure(note: data1, pressure: data2, channel: channel, sourceName: sourceName)
+
         case 0xB0: // Control Change
             processCC(cc: data1, value: data2, channel: channel, sourceName: sourceName)
-            
+
+        case 0xC0: // Program Change
+            _ = onProgramChange?(Int(data1), Int(channel) + 1, sourceName)
+
+        case 0xD0: // Channel Pressure
+            processChannelPressure(data1, channel: channel, sourceName: sourceName)
+
         case 0xE0: // Pitch Bend
             processPitchBend(lsb: data1, msb: data2, channel: channel, sourceName: sourceName)
-            
+
         default:
             break
         }
@@ -1401,18 +1545,17 @@ final class MIDIEngine {
             self?.onVolumeNoteControl?(Int(note), Int(velocity), midiChannel, sourceName)
         }
 
-        // Song trigger callback (checked before instrument routing)
-        DispatchQueue.main.async { [weak self] in
-            self?.onSongTrigger?(Int(note), midiChannel, sourceName)
+        // Song trigger (checked before instrument routing, so the trigger note does not sound)
+        if onSongTrigger?(Int(note), midiChannel, sourceName) == true {
+            consumedNotes.insert(noteTrackingKey(sourceName: sourceName, channel: channel, note: note))
+            return
         }
-
-        guard let audioEngine = audioEngine else { return }
 
         // Check if this is from the ChordPad controller
         // Requires a specific source (no "any" source allowed)
         guard let chordPadSource = chordPadSourceName else {
             // No ChordPad configured, route to normal channels
-            routeToInstrumentChannels(note: note, velocity: velocity, channel: channel, sourceName: sourceName, audioEngine: audioEngine)
+            routeToInstrumentChannels(note: note, velocity: velocity, channel: channel, sourceName: sourceName)
             return
         }
 
@@ -1438,15 +1581,15 @@ final class MIDIEngine {
         }
 
         // Not from ChordPad, route to normal instrument channels
-        routeToInstrumentChannels(note: note, velocity: velocity, channel: channel, sourceName: sourceName, audioEngine: audioEngine)
+        routeToInstrumentChannels(note: note, velocity: velocity, channel: channel, sourceName: sourceName)
     }
 
     /// Route a note to instrument channels based on MIDI source/channel filtering
-    private func routeToInstrumentChannels(note: UInt8, velocity: UInt8, channel: UInt8, sourceName: String?, audioEngine: AudioEngine) {
+    private func routeToInstrumentChannels(note: UInt8, velocity: UInt8, channel: UInt8, sourceName: String?) {
         let midiChannel = Int(channel) + 1
 
         // Find target channel(s) that accept this source + channel
-        let targetChannels = audioEngine.channelStrips.filter { strip in
+        let targetChannels = channelStrips.filter { strip in
             channelAcceptsMIDI(strip, sourceName: sourceName, midiChannel: midiChannel)
         }
 
@@ -1454,16 +1597,12 @@ final class MIDIEngine {
         let sourceKey = noteTrackingKey(sourceName: sourceName, channel: channel, note: note)
 
         // Some controllers can emit duplicate Note-On events for a still-held key.
-        // If we already have tracked state for this exact input note, flush it first
-        // so ref-counting cannot drift upward and leave the note hanging forever.
-        if activeNotes[sourceKey] != nil {
-            releaseTrackedNotes(for: sourceKey, audioEngine: audioEngine, reason: "duplicate note-on")
-        }
+        // Flush whatever this exact input note already holds first, so ref-counting
+        // cannot drift upward and leave the note hanging forever.
+        releaseTrackedNotes(for: sourceKey)
 
-        // Initialize mapping for this note if needed
-        if activeNotes[sourceKey] == nil {
-            activeNotes[sourceKey] = [:]
-        }
+        // Track the note even if nothing sounds, so its note-off matches this entry exactly
+        activeNotes[sourceKey] = [:]
 
         for targetChannel in targetChannels {
             let processedNotes: [UInt8]
@@ -1474,30 +1613,11 @@ final class MIDIEngine {
                 processedNotes = [note]
             }
 
-            let songAdjustedNotes = applySongTranspose(to: processedNotes)
-
-            // Apply octave transpose (each octave = 12 semitones)
-            let transposeSemitones = targetChannel.octaveTranspose * 12
-            let transposedNotes = songAdjustedNotes.map { note in
-                UInt8(clamping: Int(note) + transposeSemitones)
-            }
-
-            // Store which notes and channels were actually sent to this specific channel
-            // Push to stack to handle rapid retriggers (NoteOn before NoteOff arrives)
-            let noteChannelPairs = transposedNotes.map { (note: $0, channel: channel) }
-            if activeNotes[sourceKey]?[targetChannel.id] == nil {
-                activeNotes[sourceKey]?[targetChannel.id] = []
-            }
-            activeNotes[sourceKey]?[targetChannel.id]?.append(noteChannelPairs)
-
-            // Send to instrument with reference counting
-            // This allows multiple inputs to map to the same output note (e.g., Bb and B both -> B)
-            // Always send Note-On (for retrigger/arp behavior), increment ref count
-            for transposedNote in transposedNotes {
-                let key = outputNoteKey(channelId: targetChannel.id, note: transposedNote, midiChannel: channel)
-                outputNoteRefCount[key, default: 0] += 1
-                // Pass through the MIDI channel for MPE support
-                targetChannel.sendMIDI(noteOn: transposedNote, velocity: velocity, channel: channel)
+            // Reference counting allows multiple inputs to map to the same output note
+            // (e.g., Bb and B both -> B). Note-On is always sent, for retriggers.
+            // The MIDI channel is passed through for MPE support.
+            for transposedNote in transposed(processedNotes, by: currentTransposeSemitones, for: targetChannel) {
+                sendTrackedNoteOn(sourceKey: sourceKey, targetChannel: targetChannel, note: transposedNote, velocity: velocity, midiChannel: channel)
             }
         }
 
@@ -1518,92 +1638,45 @@ final class MIDIEngine {
             return
         }
 
-        guard let audioEngine = audioEngine else { return }
-
-        // If this note-off is from the ChordPad source, only match exact tracked keys.
-        // ChordPad notes that weren't mapped (dropped in processNoteOn) must NOT
-        // fall through to cross-source matching, which would steal notes from other controllers.
-        let isChordPadSource = chordPadSourceName != nil && chordPadSourceName == sourceName
-
         let exactSourceKey = noteTrackingKey(sourceName: sourceName, channel: channel, note: note)
+        let wasConsumed = consumedNotes.remove(exactSourceKey) != nil
 
-        let sourceKey: String
         if activeNotes[exactSourceKey] != nil {
-            sourceKey = exactSourceKey
-        } else if isChordPadSource {
-            // ChordPad note-off with no matching note-on — this was an unmapped pad note.
-            // Drop it silently instead of letting fallback logic steal notes from other controllers.
+            releaseTrackedNotes(for: exactSourceKey)
             return
-        } else {
-            let fallbackKeys = matchingSourceKeys(sourceName: sourceName, note: note)
-            if fallbackKeys.count == 1, let matchedKey = fallbackKeys.first {
-                sourceKey = matchedKey
-                print("⚠️ NoteOff fallback matched note \(note) from ch \(channel + 1) to tracked key '\(matchedKey)'")
-            } else {
-                let noteOnlyKeys = matchingKeysIgnoringSource(note: note)
-                if noteOnlyKeys.count == 1, let matchedKey = noteOnlyKeys.first {
-                    sourceKey = matchedKey
-                    print("⚠️ NoteOff source fallback matched note \(note) from src=\(sourceName ?? "?") ch \(channel + 1) to tracked key '\(matchedKey)'")
-                } else {
-                    if !fallbackKeys.isEmpty {
-                        print("⚠️ NoteOff ambiguous for note \(note) ch \(channel + 1) src=\(sourceName ?? "?") matches=\(fallbackKeys)")
-                    } else if !noteOnlyKeys.isEmpty {
-                        print("⚠️ NoteOff source ambiguous for note \(note) ch \(channel + 1) src=\(sourceName ?? "?") matches=\(noteOnlyKeys)")
-                    } else {
-                        print("⚠️ NoteOff dropped for note \(note) ch \(channel + 1) src=\(sourceName ?? "?") - no tracked key")
-                    }
-                    return
-                }
-            }
         }
 
-        cancelPendingChordPlayback(for: sourceKey)
+        // A song trigger never sounded. ChordPad notes that weren't mapped were dropped in
+        // processNoteOn, so there is nothing to look for either.
+        let isChordPadSource = chordPadSourceName != nil && chordPadSourceName == sourceName
+        guard !wasConsumed && !isChordPadSource else { return }
 
-        // Look up which notes were actually sent to each channel for this input note
-        // Pop from the stack to handle rapid retriggers properly (LIFO order)
-        guard var perChannel = activeNotes[sourceKey] else { return }
-        
-        for (channelId, var stack) in perChannel {
-            guard !stack.isEmpty else { continue }
-            
-            // Pop the most recent note event for this channel
-            let noteChannelPairs = stack.removeLast()
-            
-            // Update or remove the stack
-            if stack.isEmpty {
-                perChannel.removeValue(forKey: channelId)
-            } else {
-                perChannel[channelId] = stack
-            }
-            
-            // Find the channel strip by ID
-            if let targetChannel = audioEngine.channelStrips.first(where: { $0.id == channelId }) {
-                for pair in noteChannelPairs {
-                    // Decrement reference count - only send Note-Off when no inputs are holding this note
-                    let key = outputNoteKey(channelId: channelId, note: pair.note, midiChannel: pair.channel)
-                    let currentCount = outputNoteRefCount[key, default: 0]
-                    if currentCount <= 1 {
-                        // Last input holding this note - send Note-Off on the same MIDI channel
-                        outputNoteRefCount.removeValue(forKey: key)
-                        targetChannel.sendMIDI(noteOff: pair.note, channel: pair.channel)
-                    } else {
-                        // Other inputs still holding this note - just decrement
-                        outputNoteRefCount[key] = currentCount - 1
-                    }
-                }
-            }
-        }
-        
-        // Update or remove the main entry
-        if perChannel.isEmpty {
-            activeNotes.removeValue(forKey: sourceKey)
-        } else {
-            activeNotes[sourceKey] = perChannel
+        // Some controllers send the note-off on another MIDI channel. Only ever match the same
+        // source: another controller may be holding this note.
+        let fallbackKeys = matchingSourceKeys(sourceName: sourceName, note: note)
+        if fallbackKeys.count == 1, let matchedKey = fallbackKeys.first {
+            releaseTrackedNotes(for: matchedKey)
         }
     }
-    
+
     private func processCC(cc: UInt8, value: UInt8, channel: UInt8, sourceName: String?) {
         let midiChannel = Int(channel) + 1
+        let isPedal = Self.pedalCCs.contains(cc)
+
+        let control = PedalControl(sourceName: sourceName, channel: channel, inputCC: cc)
+
+        // A pedal that was held before its routing or mapping changed must still come up
+        movedPedals.removeAll(keepingCapacity: true)
+        defer {
+            if value == 0 {
+                for strip in channelStrips {
+                    for (cc, holder) in strip.heldPedals
+                    where holder == control && !movedPedals.contains(MovedPedal(channelId: strip.id, cc: cc, control: control)) {
+                        movePedal(cc, to: 0, from: control, on: strip)
+                    }
+                }
+            }
+        }
 
         if isControlBindingLearning {
             let input = ControlMIDIInput(messageType: .controlChange, number: Int(cc), channel: midiChannel, sourceName: sourceName)
@@ -1649,8 +1722,6 @@ final class MIDIEngine {
             self?.onFaderControl?(Int(cc), Int(value), midiChannel, sourceName)
         }
 
-        guard let audioEngine = audioEngine else { return }
-        
         // Helper to check if channel matches (0 = any)
         func channelMatches(_ requiredChannel: Int) -> Bool {
             requiredChannel == 0 || midiChannel == requiredChannel
@@ -1682,7 +1753,7 @@ final class MIDIEngine {
             }
             
             let skipChordTargets = !axis.affectChordTargets
-            for strip in audioEngine.channelStrips where strip.isInstrumentLoaded && (!strip.isChordPadTarget || !skipChordTargets) {
+            for strip in channelStrips where isPlayable(strip) && (!strip.isChordPadTarget || !skipChordTargets) {
                 if axis.outputAsPitchBend {
                     // Convert to pitch bend from center
                     let maxBend = Int(8191.0 * axis.scale)
@@ -1694,9 +1765,9 @@ final class MIDIEngine {
                     }
                     let lsb = UInt8(max(0, min(16383, pitchBendValue)) & 0x7F)
                     let msb = UInt8((max(0, min(16383, pitchBendValue)) >> 7) & 0x7F)
-                    strip.sendMIDI(pitchBend: lsb, msb: msb)
+                    sendRaw([0xE0, lsb, msb], to: strip)
                 } else {
-                    strip.sendMIDI(controlChange: UInt8(axis.outputCC), value: UInt8(max(0, min(127, scaledValue))))
+                    sendExpression(UInt8(axis.outputCC), value: UInt8(max(0, min(127, scaledValue))), from: control, to: strip)
                 }
             }
             
@@ -1718,10 +1789,11 @@ final class MIDIEngine {
             // If ramping is enabled, set target and let timer handle output
             if globalExpressionRampTime > 0 {
                 axis1TargetValue = Double(value)
+                axis1Control = Self.rampControl(axis: 1, sourceName: sourceName)
             } else {
                 // Immediate output
-                for strip in audioEngine.channelStrips where strip.isInstrumentLoaded && (!strip.isChordPadTarget || !legacySkipChords) {
-                    strip.sendMIDI(controlChange: outputCC, value: value)
+                for strip in channelStrips where isPlayable(strip) && (!strip.isChordPadTarget || !legacySkipChords) {
+                    sendExpression(outputCC, value: value, from: control, to: strip)
                 }
             }
             let src = sourceName ?? "?"
@@ -1740,11 +1812,12 @@ final class MIDIEngine {
             // If ramping is enabled, set target and let timer handle output
             if globalExpression2RampTime > 0 {
                 axis2TargetValue = Double(value)
+                axis2Control = Self.rampControl(axis: 2, sourceName: sourceName)
             } else {
                 // Immediate output
                 let outputValue = globalExpression2Invert ? (127 - value) : value
-                for strip in audioEngine.channelStrips where strip.isInstrumentLoaded && (!strip.isChordPadTarget || !legacySkipChords) {
-                    strip.sendMIDI(controlChange: outputCC, value: outputValue)
+                for strip in channelStrips where isPlayable(strip) && (!strip.isChordPadTarget || !legacySkipChords) {
+                    sendExpression(outputCC, value: outputValue, from: control, to: strip)
                 }
             }
             let src = sourceName ?? "?"
@@ -1762,7 +1835,7 @@ final class MIDIEngine {
             // Apply scale to reduce range (for subtle vibrato)
             let scaledValue = Int(Double(value) * globalExpression3Scale)
 
-            for strip in audioEngine.channelStrips where strip.isInstrumentLoaded && (!strip.isChordPadTarget || !legacySkipChords) {
+            for strip in channelStrips where isPlayable(strip) && (!strip.isChordPadTarget || !legacySkipChords) {
                 if globalExpression3OutputPitchBend {
                     // Convert CC value (0-127) to pitch bend from center
                     // Scale reduces the range: 1.0 = full ±8192, 0.1 = subtle ±819
@@ -1777,9 +1850,9 @@ final class MIDIEngine {
                     }
                     let lsb = UInt8(max(0, min(16383, pitchBendValue)) & 0x7F)
                     let msb = UInt8((max(0, min(16383, pitchBendValue)) >> 7) & 0x7F)
-                    strip.sendMIDI(pitchBend: lsb, msb: msb)
+                    sendRaw([0xE0, lsb, msb], to: strip)
                 } else {
-                    strip.sendMIDI(controlChange: UInt8(globalExpression3OutputCC), value: UInt8(scaledValue))
+                    sendExpression(UInt8(globalExpression3OutputCC), value: UInt8(scaledValue), from: control, to: strip)
                 }
             }
             let src = sourceName ?? "?"
@@ -1798,7 +1871,7 @@ final class MIDIEngine {
             // Apply scale to reduce range
             let scaledValue = Int(Double(value) * globalExpression4Scale)
 
-            for strip in audioEngine.channelStrips where strip.isInstrumentLoaded && (!strip.isChordPadTarget || !legacySkipChords) {
+            for strip in channelStrips where isPlayable(strip) && (!strip.isChordPadTarget || !legacySkipChords) {
                 if globalExpression4OutputPitchBend {
                     // Convert CC value (0-127) to pitch bend from center
                     let maxBend = Int(8191.0 * globalExpression4Scale)
@@ -1810,9 +1883,9 @@ final class MIDIEngine {
                     }
                     let lsb = UInt8(max(0, min(16383, pitchBendValue)) & 0x7F)
                     let msb = UInt8((max(0, min(16383, pitchBendValue)) >> 7) & 0x7F)
-                    strip.sendMIDI(pitchBend: lsb, msb: msb)
+                    sendRaw([0xE0, lsb, msb], to: strip)
                 } else {
-                    strip.sendMIDI(controlChange: UInt8(globalExpression4OutputCC), value: UInt8(scaledValue))
+                    sendExpression(UInt8(globalExpression4OutputCC), value: UInt8(scaledValue), from: control, to: strip)
                 }
             }
             let src = sourceName ?? "?"
@@ -1829,12 +1902,17 @@ final class MIDIEngine {
             return
         }
 
-        let targetChannels = audioEngine.channelStrips.filter { strip in
+        let targetChannels = channelStrips.filter { strip in
             channelAcceptsMIDI(strip, sourceName: sourceName, midiChannel: midiChannel)
+                || (isPedal && strip.isPedalHeld(cc, by: control))
         }
 
         for targetChannel in targetChannels {
-            targetChannel.sendMIDI(controlChange: cc, value: value)
+            if isPedal {
+                movePedal(cc, to: value, from: control, on: targetChannel)
+            } else {
+                sendCC(cc, value: value, to: targetChannel)
+            }
         }
 
         let src = sourceName ?? "?"
@@ -1853,7 +1931,7 @@ final class MIDIEngine {
         sourceName: String?,
         isRelease: Bool
     ) -> Bool {
-        let bindings = SessionStore.shared.controlBindings.filter { binding in
+        let bindings = sessionStore.controlBindings.filter { binding in
             binding.isEnabled &&
             binding.input.messageType == messageType &&
             binding.input.number == number &&
@@ -1903,14 +1981,11 @@ final class MIDIEngine {
     }
 
     private func execute(_ actions: [ControlAction], normalizedValue: Float) {
-        guard let audioEngine else { return }
-        let sessionStore = SessionStore.shared
 
         for action in actions {
             guard let channelIndex = sessionStore.currentSession.channels.firstIndex(where: { $0.id == action.channelId }),
-                  audioEngine.channelStrips.indices.contains(channelIndex) else { continue }
+                  let channel = channelStrips.first(where: { $0.id == action.channelId }) else { continue }
 
-            let channel = audioEngine.channelStrips[channelIndex]
             let value = action.isInverted ? 1 - normalizedValue : normalizedValue
 
             switch action.kind {
@@ -1925,7 +2000,7 @@ final class MIDIEngine {
 
             case .pluginParameter:
                 guard let pluginId = action.pluginId,
-                      let effectIndex = sessionStore.currentSession.channels[channelIndex].effects.firstIndex(where: { $0.id == pluginId }) else { continue }
+                      let effectIndex = channel.effectIndex(id: pluginId) else { continue }
                 _ = channel.setEffectParameter(
                     at: effectIndex,
                     keyPath: action.parameterKeyPath,
@@ -1937,10 +2012,11 @@ final class MIDIEngine {
 
             case .pluginEnabled:
                 guard let pluginId = action.pluginId,
-                      let effectIndex = sessionStore.currentSession.channels[channelIndex].effects.firstIndex(where: { $0.id == pluginId }) else { continue }
+                      let effectIndex = channel.effectIndex(id: pluginId),
+                      let savedIndex = sessionStore.currentSession.channels[channelIndex].effects.firstIndex(where: { $0.id == pluginId }) else { continue }
                 let enabled = value >= 0.5
                 channel.setEffectBypassed(!enabled, at: effectIndex)
-                sessionStore.currentSession.channels[channelIndex].effects[effectIndex].isBypassed = !enabled
+                sessionStore.currentSession.channels[channelIndex].effects[savedIndex].isBypassed = !enabled
 
             case .pluginVisibility:
                 guard let pluginId = action.pluginId else { continue }
@@ -1950,29 +2026,21 @@ final class MIDIEngine {
     }
 
     private func processPitchBend(lsb: UInt8, msb: UInt8, channel: UInt8, sourceName: String?) {
-        guard let audioEngine = audioEngine else {
-            print("⚠️ PB: No audioEngine!")
-            return
-        }
-
         // Don't forward pitch bend from ChordPad source to instrument channels
         if let chordPadSource = chordPadSourceName, chordPadSource == sourceName {
             return
         }
 
-        let value = (Int(msb) << 7) | Int(lsb)
-        print("🎹 PB IN: ch=\(channel + 1) val=\(value) src=\(sourceName ?? "?")")
-
         // MPE/Multi-channel sends notes on channels 2-16, with per-note pitch bend on those channels
         // The synth handles the per-channel routing internally, so we just need to forward
         // the message with the original channel intact
-        let targetChannels = audioEngine.channelStrips.filter { strip in
+        let targetChannels = channelStrips.filter { strip in
             // Skip disabled channels
             if strip.midiSourceName == "__none__" {
                 return false
             }
             // Must have an instrument loaded
-            guard strip.isInstrumentLoaded else {
+            guard isPlayable(strip) else {
                 return false
             }
             // Match by source (nil = any source)
@@ -1985,10 +2053,34 @@ final class MIDIEngine {
         let outputChannel: UInt8 = forcePitchBendToChannel1 ? 0 : channel
         
         for targetChannel in targetChannels {
-            targetChannel.sendMIDI(pitchBend: lsb, msb: msb, channel: outputChannel)
+            sendRaw([0xE0 | outputChannel, lsb, msb], to: targetChannel)
         }
     }
     
+    // MARK: - Pressure
+
+    private func processChannelPressure(_ pressure: UInt8, channel: UInt8, sourceName: String?) {
+        // Like pitch bend, pressure from the ChordPad stays away from the instrument channels
+        guard chordPadSourceName == nil || chordPadSourceName != sourceName else { return }
+
+        for strip in channelStrips where channelAcceptsMIDI(strip, sourceName: sourceName, midiChannel: Int(channel) + 1) {
+            sendRaw([0xD0 | channel, pressure], to: strip)
+        }
+    }
+
+    private func processPolyPressure(note: UInt8, pressure: UInt8, channel: UInt8, sourceName: String?) {
+        guard chordPadSourceName == nil || chordPadSourceName != sourceName else { return }
+
+        // Address the notes that are sounding, which snap and transpose may have moved
+        let sourceKey = noteTrackingKey(sourceName: sourceName, channel: channel, note: note)
+        for (channelId, stacks) in activeNotes[sourceKey] ?? [:] {
+            guard let strip = channelStrips.first(where: { $0.id == channelId }) else { continue }
+            for pair in stacks.joined() {
+                sendRaw([0xA0 | pair.channel, pair.note, pressure], to: strip)
+            }
+        }
+    }
+
     // MARK: - Scale Filtering
     
     private func applyScaleFilter(note: UInt8) -> [UInt8] {
@@ -2033,12 +2125,17 @@ final class MIDIEngine {
         activeNotes[sourceKey]?[channelId]?[0].append((note: note, channel: midiChannel))
     }
 
-    private func sendTrackedChordNoteOn(sourceKey: String, targetChannel: ChannelStrip, note: UInt8, velocity: UInt8, midiChannel: UInt8 = 0) {
+    private func sendTrackedNoteOn(sourceKey: String, targetChannel: ChannelStrip, note: UInt8, velocity: UInt8, midiChannel: UInt8 = 0) {
         appendTrackedChordNote(sourceKey: sourceKey, channelId: targetChannel.id, note: note, midiChannel: midiChannel)
 
         let key = outputNoteKey(channelId: targetChannel.id, note: note, midiChannel: midiChannel)
-        outputNoteRefCount[key, default: 0] += 1
-        targetChannel.sendMIDI(noteOn: note, velocity: velocity, channel: midiChannel)
+        let holders = outputNoteRefCount[key, default: 0]
+        outputNoteRefCount[key] = holders + 1
+        if holders > 0 {
+            // Many synths start another voice for each Note-On, and only one Note-Off will follow
+            sendNoteOff(note, channel: midiChannel, to: targetChannel)
+        }
+        sendNoteOn(note, velocity: velocity, channel: midiChannel, to: targetChannel)
     }
 
     private func replaceTrackedChordNotes(sourceKey: String, targetChannel: ChannelStrip, notes: [UInt8], velocity: UInt8, midiChannel: UInt8 = 0) {
@@ -2046,28 +2143,25 @@ final class MIDIEngine {
 
         let previousNotes = activeNotes[sourceKey]?[targetChannel.id]?[0] ?? []
         for pair in previousNotes {
-            let key = outputNoteKey(channelId: targetChannel.id, note: pair.note, midiChannel: pair.channel)
-            let currentCount = outputNoteRefCount[key, default: 0]
-            if currentCount <= 1 {
-                outputNoteRefCount.removeValue(forKey: key)
-                targetChannel.sendMIDI(noteOff: pair.note, channel: pair.channel)
-            } else {
-                outputNoteRefCount[key] = currentCount - 1
-            }
+            releaseOutputNote(pair, channelId: targetChannel.id)
         }
 
         activeNotes[sourceKey]?[targetChannel.id]?[0] = []
 
         for note in notes {
-            sendTrackedChordNoteOn(sourceKey: sourceKey, targetChannel: targetChannel, note: note, velocity: velocity, midiChannel: midiChannel)
+            sendTrackedNoteOn(sourceKey: sourceKey, targetChannel: targetChannel, note: note, velocity: velocity, midiChannel: midiChannel)
         }
     }
 
-    private func transposedChordNotes(_ chordNotes: [UInt8], for targetChannel: ChannelStrip) -> [UInt8] {
-        let transposeSemitones = targetChannel.octaveTranspose * 12
-        return chordNotes.map { note in
-            UInt8(clamping: Int(note) + transposeSemitones)
-        }
+    /// Apply the song transpose and the strip's octave transpose together. A note that ends up
+    /// outside the MIDI range is dropped: clamping or wrapping it would play a wrong note.
+    private func transposed(_ notes: [UInt8], by semitones: Int = 0, for targetChannel: ChannelStrip) -> [UInt8] {
+        let total = semitones + targetChannel.octaveTranspose * 12
+        return notes.compactMap { Self.validNote(Int($0) + total) }
+    }
+
+    private static func validNote(_ note: Int) -> UInt8? {
+        (0...127).contains(note) ? UInt8(note) : nil
     }
 
     private func chordArpIntervalSeconds() -> TimeInterval {
@@ -2075,23 +2169,24 @@ final class MIDIEngine {
         return (60.0 / bpm) * chordPadArpRate.quarterNoteMultiplier
     }
 
-    private func nextArpNotes(from notes: [UInt8], state: inout ChordArpState) -> [UInt8] {
-        guard !notes.isEmpty else { return [] }
+    private func nextArpNote(state: inout ChordArpState) -> UInt8? {
+        let notes = state.notes
+        guard !notes.isEmpty else { return nil }
 
         switch chordPadArpPattern {
         case .up:
             let note = notes[state.stepIndex % notes.count]
             state.stepIndex = (state.stepIndex + 1) % notes.count
-            return [note]
+            return note
         case .down:
             let descending = notes.sorted(by: >)
             let note = descending[state.stepIndex % descending.count]
             state.stepIndex = (state.stepIndex + 1) % descending.count
-            return [note]
+            return note
         case .random:
-            return [notes.randomElement() ?? notes[0]]
+            return notes.randomElement()
         case .upDown:
-            if notes.count == 1 { return notes }
+            if notes.count == 1 { return notes[0] }
             let clampedIndex = min(max(state.stepIndex, 0), notes.count - 1)
             let note = notes[clampedIndex]
             if clampedIndex == notes.count - 1 {
@@ -2100,59 +2195,51 @@ final class MIDIEngine {
                 state.direction = 1
             }
             state.stepIndex = clampedIndex + state.direction
-            return [note]
+            return note
         }
     }
 
-    private func applySongTranspose(to notes: [UInt8]) -> [UInt8] {
-        notes.map(applySongTranspose(to:))
+    /// Play the next arp step. All targets share the step, so layered instruments stay together.
+    func advanceArp(for sourceKey: String, velocity: UInt8) {
+        guard var state = chordArpStates[sourceKey] else { return }
+        let step = nextArpNote(state: &state).map { [$0] } ?? []
+        chordArpStates[sourceKey] = state
+
+        for targetChannel in channelStrips where activeNotes[sourceKey]?[targetChannel.id] != nil {
+            replaceTrackedChordNotes(sourceKey: sourceKey, targetChannel: targetChannel, notes: transposed(step, for: targetChannel), velocity: velocity)
+        }
     }
 
-    private func applySongTranspose(to note: UInt8) -> UInt8 {
-        UInt8(clamping: Int(note) + currentTransposeSemitones)
-    }
-    
     // MARK: - Secondary Zone Processing (Split Controller)
 
     /// Process a note from the ChordPad's secondary zone
     /// These notes play scale degree notes on all Single Note Target channels
     private func processSecondaryZoneNote(note: UInt8, velocity: UInt8, channel: UInt8, sourceName: String?) {
-        guard let audioEngine = audioEngine else { return }
-
         // Get the scale degree for this input note
         guard let degree = chordMapping.secondaryDegree(note) else { return }
 
         // Find all Single Note Target channels
-        let targetChannels = audioEngine.channelStrips.filter { $0.isSingleNoteTarget }
+        let targetChannels = channelStrips.filter { $0.isSingleNoteTarget }
         guard !targetChannels.isEmpty else { return }
 
         // Calculate the actual MIDI note from scale degree
-        let outputNote = ScaleEngine.noteForDegree(
+        guard let outputNote = ScaleEngine.noteForDegree(
             degree,
             root: currentChordRootNote,
             scale: currentScaleType,
             octave: chordMapping.secondaryBaseOctave
-        )
+        ) else { return }
 
         // Track notes and send to all targets
         let sourceKey = noteTrackingKey(sourceName: sourceName, channel: channel, note: note)
 
-        if activeNotes[sourceKey] == nil {
-            activeNotes[sourceKey] = [:]
-        }
+        releaseTrackedNotes(for: sourceKey)
 
         for targetChannel in targetChannels {
-            // Apply octave transpose (each octave = 12 semitones)
-            let transposeSemitones = targetChannel.octaveTranspose * 12
-            let transposedNote = UInt8(clamping: Int(outputNote) + transposeSemitones)
-
             // ChordPad routing uses channel 0 (non-MPE)
-            // Push to stack to handle rapid retriggers
-            if activeNotes[sourceKey]?[targetChannel.id] == nil {
-                activeNotes[sourceKey]?[targetChannel.id] = []
+            if let transposedNote = Self.validNote(outputNote + targetChannel.octaveTranspose * 12) {
+                sendTrackedNoteOn(sourceKey: sourceKey, targetChannel: targetChannel, note: transposedNote, velocity: velocity)
             }
-            activeNotes[sourceKey]?[targetChannel.id]?.append([(note: transposedNote, channel: 0)])
-            targetChannel.sendMIDI(noteOn: transposedNote, velocity: velocity, channel: 0)
         }
 
         let degreeNames = ["1", "2", "3", "4", "5", "6", "7"]
@@ -2162,8 +2249,6 @@ final class MIDIEngine {
     // MARK: - Chord Triggering
 
     private func processChordTrigger(note: UInt8, velocity: UInt8, channel: UInt8, sourceName: String?) {
-        guard let audioEngine = audioEngine else { return }
-
         // Get chord notes from engine
         guard let chordNotes = ChordEngine.processChordTrigger(
             inputNote: note,
@@ -2177,34 +2262,30 @@ final class MIDIEngine {
         }
 
         // Find the ChordPad target channels
-        let targetChannels = audioEngine.channelStrips.filter { $0.isChordPadTarget }
+        let targetChannels = channelStrips.filter { $0.isChordPadTarget }
 
         // Create key for tracking this note
         let sourceKey = noteTrackingKey(sourceName: sourceName, channel: channel, note: note)
 
-        if activeNotes[sourceKey] != nil {
-            cancelPendingChordPlayback(for: sourceKey)
-            releaseTrackedNotes(for: sourceKey, audioEngine: audioEngine, reason: "duplicate chord trigger")
-        }
+        releaseTrackedNotes(for: sourceKey)
 
         switch chordPadPerformanceMode {
         case .hit:
             for targetChannel in targetChannels {
-                let transposedChordNotes = transposedChordNotes(chordNotes, for: targetChannel)
-                for transposedNote in transposedChordNotes {
-                    sendTrackedChordNoteOn(sourceKey: sourceKey, targetChannel: targetChannel, note: transposedNote, velocity: velocity)
+                for transposedNote in transposed(chordNotes, for: targetChannel) {
+                    sendTrackedNoteOn(sourceKey: sourceKey, targetChannel: targetChannel, note: transposedNote, velocity: velocity)
                 }
             }
         case .strum:
             for targetChannel in targetChannels {
-                let transposedNotes = transposedChordNotes(chordNotes, for: targetChannel)
+                let transposedNotes = transposed(chordNotes, for: targetChannel)
                 ensureChordTrackingEntry(sourceKey: sourceKey, targetChannelId: targetChannel.id)
 
                 var workItems: [DispatchWorkItem] = []
                 for (index, transposedNote) in transposedNotes.enumerated() {
                     let workItem = DispatchWorkItem { [weak self, weak targetChannel] in
                         guard let self, let targetChannel else { return }
-                        self.sendTrackedChordNoteOn(sourceKey: sourceKey, targetChannel: targetChannel, note: transposedNote, velocity: velocity)
+                        self.sendTrackedNoteOn(sourceKey: sourceKey, targetChannel: targetChannel, note: transposedNote, velocity: velocity)
                     }
                     workItems.append(workItem)
 
@@ -2215,32 +2296,17 @@ final class MIDIEngine {
                 pendingChordStrums[sourceKey, default: []].append(contentsOf: workItems)
             }
         case .arp:
-            var arpState = ChordArpState(
-                targetNotes: Dictionary(uniqueKeysWithValues: targetChannels.map { ($0.id, transposedChordNotes(chordNotes, for: $0)) })
-            )
-
             for targetChannel in targetChannels {
                 ensureChordTrackingEntry(sourceKey: sourceKey, targetChannelId: targetChannel.id)
-                let notes = arpState.targetNotes[targetChannel.id] ?? []
-                let nextNotes = nextArpNotes(from: notes, state: &arpState)
-                replaceTrackedChordNotes(sourceKey: sourceKey, targetChannel: targetChannel, notes: nextNotes, velocity: velocity)
             }
+            chordArpStates[sourceKey] = ChordArpState(notes: chordNotes)
+            advanceArp(for: sourceKey, velocity: velocity)
 
-            chordArpStates[sourceKey] = arpState
-
+            // The timer fires on the main run loop. Hopping through a Task here could play one
+            // more step after the chord was released and triggered again.
             let timer = Timer.scheduledTimer(withTimeInterval: chordArpIntervalSeconds(), repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self,
-                          let audioEngine = self.audioEngine,
-                          var state = self.chordArpStates[sourceKey] else { return }
-
-                    for targetChannel in audioEngine.channelStrips where targetChannels.contains(where: { $0.id == targetChannel.id }) {
-                        let notes = state.targetNotes[targetChannel.id] ?? []
-                        let nextNotes = self.nextArpNotes(from: notes, state: &state)
-                        self.replaceTrackedChordNotes(sourceKey: sourceKey, targetChannel: targetChannel, notes: nextNotes, velocity: velocity)
-                    }
-
-                    self.chordArpStates[sourceKey] = state
+                MainActor.assumeIsolated {
+                    self?.advanceArp(for: sourceKey, velocity: velocity)
                 }
             }
             chordArpTimers[sourceKey] = timer
@@ -2262,64 +2328,81 @@ final class MIDIEngine {
     
     // MARK: - Panic / All Notes Off
     
-    /// Send All Notes Off (CC 123) to all instruments - use to stop stuck notes
+    private static let pedalCCs: [UInt8] = [64, 66]  // Sustain, sostenuto
+    private static let allSoundOffCC: UInt8 = 120
+    private static let allNotesOffCC: UInt8 = 123
+
     var hasActiveNoteState: Bool {
         !activeNotes.isEmpty || outputNoteRefCount.contains(where: { $0.value > 0 })
     }
 
+    /// Silence every instrument. Never skipped: a synth can be stuck on a note, or on a
+    /// sustain pedal that was unplugged, while nothing is tracked here.
     func panicAllNotesOff() {
-        guard let audioEngine = audioEngine else { return }
+        releaseAllNotes()
+        consumedNotes.removeAll()
+        channelStrips.forEach { $0.forgetPedals() }
+        stopPedalRamps()
 
-        guard hasActiveNoteState else { return }
-
-        if !activeNotes.isEmpty || !outputNoteRefCount.isEmpty {
-            let trackedInputs = activeNotes.keys.sorted()
-            let trackedOutputs = outputNoteRefCount
-                .filter { $0.value > 0 }
-                .sorted { $0.key < $1.key }
-                .map { "\($0.key)=\($0.value)" }
-
-            print("⚠️ PANIC snapshot inputs=\(trackedInputs)")
-            print("⚠️ PANIC snapshot outputs=\(trackedOutputs)")
-        }
-        
-        // Prefer explicit note-offs first so synths can follow their normal release
-        // envelopes instead of being hard-cut by an emergency all-sound-off.
-        var releasedAnyTrackedNotes = false
-        for sourceKey in activeNotes.keys {
-            cancelPendingChordPlayback(for: sourceKey)
-        }
-        for (sourceKey, perChannel) in activeNotes {
-            for (channelId, stacks) in perChannel {
-                guard let strip = audioEngine.channelStrips.first(where: { $0.id == channelId }) else { continue }
-
-                for noteChannelPairs in stacks {
-                    for pair in noteChannelPairs {
-                        strip.sendMIDI(noteOff: pair.note, channel: pair.channel)
-                        outputNoteRefCount.removeValue(forKey: outputNoteKey(channelId: channelId, note: pair.note, midiChannel: pair.channel))
-                        releasedAnyTrackedNotes = true
-                    }
+        // Sent raw, so that a plugin parameter mapped to one of these CCs keeps its value
+        for strip in channelStrips where isPlayable(strip) {
+            for channel: UInt8 in 0..<16 {
+                for cc in Self.pedalCCs + [Self.allNotesOffCC, Self.allSoundOffCC] {
+                    sendRaw([0xB0 | channel, cc, 0], to: strip)
                 }
             }
-
-            activeNotes.removeValue(forKey: sourceKey)
         }
 
-        // Follow up with MIDI All Notes Off as a soft fallback (all channels, including chord targets).
-        for strip in audioEngine.channelStrips where strip.isInstrumentLoaded {
-            for ch: UInt8 in 0..<16 {
-                strip.sendMIDI(controlChange: 123, value: 0, channel: ch)
+        updateLastMessage("PANIC: All Notes Off")
+    }
+
+    /// Let go of every held note but let tails and pedals ring. For musical changes, such as
+    /// a new key in Free Mode, where a panic would cut the sound dead.
+    func releaseAllNotes() {
+        for sourceKey in Set(pendingChordStrums.keys).union(chordArpTimers.keys) {
+            cancelPendingChordPlayback(for: sourceKey)
+        }
+
+        for sourceKey in activeNotes.keys {
+            releaseTrackedNotes(for: sourceKey)
+        }
+        outputNoteRefCount.removeAll()
+    }
+
+    // MARK: - Helpers
+
+    @ObservationIgnored private var pendingLastMessage: (() -> String)?
+    @ObservationIgnored private var isActivityUpdateScheduled = false
+
+    private func updateLastMessage(_ message: @autoclosure @escaping () -> String) {
+        pendingLastMessage = message
+        scheduleActivityUpdate()
+    }
+
+    /// Publishes activity at most ten times a second. Every publish redraws the views that show it.
+    private func scheduleActivityUpdate() {
+        guard !isActivityUpdateScheduled else { return }
+        isActivityUpdateScheduled = true
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self else { return }
+            isActivityUpdateScheduled = false
+            lastActivity = Date()
+            if let message = pendingLastMessage {
+                pendingLastMessage = nil
+                lastReceivedMessage = message()
             }
         }
-        
-        updateLastMessage(releasedAnyTrackedNotes ? "RELEASE: Sent Note Offs" : "PANIC: All Notes Off")
     }
-    
-    // MARK: - Helpers
-    
-    private func updateLastMessage(_ message: String) {
-        DispatchQueue.main.async { [weak self] in
-            self?.lastReceivedMessage = message
+}
+
+// MARK: - Raw MIDI
+
+private extension ChannelStrip {
+    func sendMIDI(bytes: [UInt8]) {
+        guard let midiBlock = instrument?.auAudioUnit.scheduleMIDIEventBlock else { return }
+        bytes.withUnsafeBufferPointer { buffer in
+            midiBlock(AUEventSampleTimeImmediate, 0, buffer.count, buffer.baseAddress!)
         }
     }
 }

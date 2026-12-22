@@ -38,13 +38,18 @@ final class MacAudioEngine: ObservableObject {
         }
     }
 
-    private var pendingPluginLoads = 0
-    private let pluginLoadQueue = DispatchQueue(label: "com.keyframe.mac.pluginLoad")
+    private let defaults: UserDefaults
     private let outputDeviceKey = "mac.selectedOutputDevice"
 
     /// Callback when master volume changes (for iOS sync)
     var onMasterVolumeChanged: ((Float) -> Void)?
     var onChannelStateChanged: (() -> Void)?
+
+    /// Called on the main thread when channels or their MIDI settings change
+    var onRoutingChanged: (() -> Void)?
+
+    /// Called by panic so note tracking can be cleared along with the sound
+    var onPanic: (() -> Void)?
 
     @Published var masterVolume: Float = 1.0 {
         didSet {
@@ -65,10 +70,9 @@ final class MacAudioEngine: ObservableObject {
 
     // MARK: - Audio Engine
 
-    private let engine = AVAudioEngine()
+    private let engine: AVAudioEngine
+    private let loadAudioUnit: MacAudioUnitLoader
     private let masterMixer = AVAudioMixerNode()
-
-    var inputNode: AVAudioInputNode { engine.inputNode }
 
     var currentInputName: String {
         guard let deviceID = defaultInputDeviceID(), let name = getDeviceName(deviceID) else {
@@ -83,14 +87,24 @@ final class MacAudioEngine: ObservableObject {
 
     // MARK: - Channel Strips
 
-    private(set) var channelStrips: [MacChannelStrip] = []
+    private(set) var channelStrips: [MacChannelStrip] = [] {
+        didSet { onRoutingChanged?() }
+    }
+
+    /// Changes whenever a restoration in progress should no longer take effect
+    private var restorationToken = UUID()
 
     // MARK: - Backing Track Player
 
     private var trackPlayerNode: AVAudioPlayerNode?
     private var trackAudioFile: AVAudioFile?
     private var trackMixerNode: AVAudioMixerNode?
-    private var currentBackingTrack: BackingTrack?
+    private(set) var currentBackingTrack: BackingTrack?
+
+    /// Identifies the scheduled playback. Stopping a player also calls its completion
+    /// handler, so a handler only counts while its schedule is still the current one.
+    private var trackSchedule: UUID?
+    private var trackStartOffset: Double = 0
 
     @Published private(set) var isBackingTrackPlaying = false
     @Published private(set) var backingTrackPosition: Double = 0
@@ -105,7 +119,14 @@ final class MacAudioEngine: ObservableObject {
 
     // MARK: - Initialization
 
-    private init() {
+    init(
+        defaults: UserDefaults = .standard,
+        engine: AVAudioEngine = AVAudioEngine(),
+        loader: @escaping MacAudioUnitLoader = MacChannelStrip.systemLoader
+    ) {
+        self.defaults = defaults
+        self.engine = engine
+        self.loadAudioUnit = loader
         setupAudioGraph()
         refreshOutputDevices()
         restoreOutputDeviceSelection()
@@ -190,56 +211,43 @@ final class MacAudioEngine: ObservableObject {
 
     /// Send all notes off to all channels (panic button)
     func panicAllNotesOff() {
+        onPanic?()
         for channel in channelStrips {
-            for note: UInt8 in 0...127 {
-                channel.sendMIDI(noteOff: note)
-            }
+            channel.sendAllNotesOff()
         }
         print("MacAudioEngine: Panic - all notes off")
     }
 
     // MARK: - Channel Management
 
-    func addChannel(kind: MacChannelKind = .instrument) -> MacChannelStrip? {
+    /// - Parameter id: The id of the channel's configuration
+    @discardableResult
+    func addChannel(kind: MacChannelKind = .instrument, id: UUID = UUID()) -> MacChannelStrip {
         let wasRunning = isRunning
         if kind == .audioInput && wasRunning { stop() }
 
-        let channel = MacChannelStrip(engine: engine, index: channelStrips.count)
-        channel.kind = kind
+        let channel = MacChannelStrip(engine: engine, index: channelStrips.count, id: id, kind: kind, loader: loadAudioUnit)
         channel.onMixerStateChanged = { [weak self] in
             self?.onChannelStateChanged?()
         }
+        channel.onSoloChanged = { [weak self] in
+            self?.updateSolo()
+        }
+        channel.onRoutingChanged = { [weak self] in
+            self?.onRoutingChanged?()
+        }
+        channel.onChainRebuilt = { [weak self] in
+            self?.ensureChannelConnections()
+        }
         channelStrips.append(channel)
         connectChannelToMaster(channel)
+        updateSolo()
         if kind == .audioInput {
-            channel.useAudioInput(engine.inputNode)
+            useAudioInput(for: channel)
         }
 
         if kind == .audioInput && wasRunning { start() }
         return channel
-    }
-
-    /// Add multiple channels at once efficiently
-    func addChannels(count: Int) -> [MacChannelStrip] {
-        guard count > 0 else { return [] }
-
-        var newChannels: [MacChannelStrip] = []
-        for _ in 0..<count {
-            if let channel = addChannel() {
-                newChannels.append(channel)
-            }
-        }
-
-        print("MacAudioEngine: Added \(count) channels in batch")
-        return newChannels
-    }
-
-    /// Ensure we have at least the specified number of channels
-    func ensureChannelCount(_ targetCount: Int) {
-        let currentCount = channelStrips.count
-        if targetCount > currentCount {
-            _ = addChannels(count: targetCount - currentCount)
-        }
     }
 
     func removeChannel(at index: Int) {
@@ -247,21 +255,82 @@ final class MacAudioEngine: ObservableObject {
 
         let channel = channelStrips.remove(at: index)
         channel.cleanup()
+        if channel.kind == .audioInput {
+            connectAudioInputs()
+        }
 
         // Re-index remaining channels
         for (i, ch) in channelStrips.enumerated() {
             ch.index = i
         }
+        updateSolo()
 
         print("MacAudioEngine: Removed channel at index \(index), \(channelStrips.count) remaining")
     }
 
     func removeAllChannels() {
-        for channel in channelStrips {
+        cancelRestoration()
+        let removed = channelStrips
+        channelStrips.removeAll()
+        for channel in removed {
             channel.cleanup()
         }
-        channelStrips.removeAll()
+        connectAudioInputs()
         print("MacAudioEngine: Removed all channels")
+    }
+
+    // MARK: - Audio Input
+
+    /// Route the Mac's current hardware input through a channel
+    func useAudioInput(for channel: MacChannelStrip) {
+        channel.useAudioInput()
+        connectAudioInputs()
+    }
+
+    func useInstrumentSource(for channel: MacChannelStrip) {
+        channel.useInstrumentSource()
+        connectAudioInputs()
+    }
+
+    /// The single owner of the hardware input's connections. The node has one output bus, so
+    /// every channel that listens to it has to be connected in the same call.
+    private func connectAudioInputs() {
+        let destinations = channelStrips.compactMap(\.audioInputDestination)
+
+        // Touching the input node asks for the microphone, so leave it alone until needed
+        guard !destinations.isEmpty || isAudioInputConnected else { return }
+
+        engine.disconnectNodeOutput(engine.inputNode)
+        isAudioInputConnected = false
+
+        let format = engine.inputNode.outputFormat(forBus: 0)
+        guard !destinations.isEmpty else { return }
+        guard format.sampleRate > 0, format.channelCount > 0 else {
+            print("MacAudioEngine: Audio input format is not ready")
+            return
+        }
+        engine.connect(
+            engine.inputNode,
+            to: destinations.map { AVAudioConnectionPoint(node: $0, bus: 0) },
+            fromBus: 0,
+            format: format
+        )
+        isAudioInputConnected = true
+    }
+
+    private var isAudioInputConnected = false
+
+    // MARK: - Solo
+
+    private var isSoloUpdateSuspended = false
+
+    /// While any channel is soloed, the others are silent. Their own mute is not changed.
+    private func updateSolo() {
+        guard !isSoloUpdateSuspended else { return }
+        let isAnySoloed = channelStrips.contains(where: \.isSoloed)
+        for channel in channelStrips {
+            channel.isSilencedBySolo = isAnySoloed && !channel.isSoloed
+        }
     }
 
     func channel(at index: Int) -> MacChannelStrip? {
@@ -271,86 +340,65 @@ final class MacAudioEngine: ObservableObject {
 
     // MARK: - Plugin Restoration
 
-    func restorePlugins(from configs: [MacChannelConfiguration], completion: (() -> Void)? = nil) {
-        print("MacAudioEngine: Restoring plugins from \(configs.count) channel configs")
+    /// Abandon a restoration in progress. Its late plugin loads no longer have any effect.
+    func cancelRestoration() {
+        restorationToken = UUID()
+        setRestorationState(false, progress: "")
+    }
 
-        // Ensure we have enough channel strips
-        while channelStrips.count < configs.count {
-            _ = addChannel(kind: configs[channelStrips.count].kind)
+    /// Replace every channel with the configured ones and load their plugins.
+    /// Channels load side by side; within a channel, plugins load in order.
+    /// The completion is not called if another show replaces this one first.
+    func restoreChannels(from configs: [MacChannelConfiguration], completion: @escaping () -> Void) {
+        removeAllChannels()
+        let token = restorationToken
+
+        for config in configs {
+            let channel = addChannel(kind: config.kind, id: config.id)
+            channel.name = config.name
+            channel.volume = config.volume
+            channel.pan = config.pan
+            channel.isMuted = config.isMuted
+            if config.kind == .instrument {
+                channel.midiChannel = config.midiChannel
+                channel.midiSourceName = config.midiSourceName
+                channel.scaleFilterEnabled = config.scaleFilterEnabled
+                channel.isChordPadTarget = config.isChordPadTarget
+            }
         }
 
-        // Count total plugins to load
-        var totalPlugins = 0
-        for (index, config) in configs.enumerated() {
-            guard index < channelStrips.count else { continue }
-            if config.kind == .instrument, config.instrument != nil { totalPlugins += 1 }
-            totalPlugins += config.effects.count
+        let totalPlugins = configs.reduce(0) { total, config in
+            total + config.effects.count + (config.kind == .instrument && config.instrument != nil ? 1 : 0)
         }
-
-        if totalPlugins == 0 {
+        guard totalPlugins > 0 else {
             print("MacAudioEngine: No plugins to restore")
-            completion?()
+            completion()
             return
         }
 
-        DispatchQueue.main.async {
-            self.isRestoringPlugins = true
-            self.restorationProgress = "Loading plugins..."
-        }
+        setRestorationState(true, progress: "Loading plugins...")
+        var loadedPlugins = 0
+        var remainingChannels = configs.count
 
-        pluginLoadQueue.sync {
-            pendingPluginLoads = totalPlugins
-        }
-
-        var loadedCount = 0
-
-        let markPluginLoaded: (String, Bool) -> Void = { [weak self] name, success in
-            guard let self = self else { return }
-
-            self.pluginLoadQueue.sync {
-                self.pendingPluginLoads -= 1
-                loadedCount += 1
-            }
-
-            let remaining = self.pluginLoadQueue.sync { self.pendingPluginLoads }
-
-            DispatchQueue.main.async {
-                self.restorationProgress = "Loaded \(loadedCount)/\(totalPlugins): \(name)"
-            }
-
-            if remaining == 0 {
-                DispatchQueue.main.async {
-                    self.isRestoringPlugins = false
-                    self.restorationProgress = ""
+        for (channel, config) in zip(channelStrips, configs) {
+            channel.restorePlugins(
+                instrument: config.kind == .instrument ? config.instrument : nil,
+                effects: config.effects,
+                onPluginFinished: { [weak self] plugin, success in
+                    guard let self, self.restorationToken == token else { return }
+                    loadedPlugins += 1
+                    let result = success ? "Loaded" : "Could not load"
+                    self.setRestorationState(true, progress: "\(loadedPlugins)/\(totalPlugins): \(result) \(plugin.name)")
+                },
+                completion: { [weak self] in
+                    guard let self, self.restorationToken == token else { return }
+                    remainingChannels -= 1
+                    guard remainingChannels == 0 else { return }
+                    self.setRestorationState(false, progress: "")
                     print("MacAudioEngine: All plugins restored")
-                    completion?()
+                    completion()
                 }
-            }
-        }
-
-        for (index, config) in configs.enumerated() {
-            guard index < channelStrips.count else { continue }
-            let strip = channelStrips[index]
-            if config.kind == .audioInput {
-                strip.useAudioInput(engine.inputNode)
-            } else if strip.kind != .instrument {
-                strip.useInstrumentSource()
-            }
-
-            if config.kind == .instrument, let instrumentConfig = config.instrument {
-                DispatchQueue.main.async {
-                    self.restorationProgress = "Loading \(instrumentConfig.name)..."
-                }
-                strip.loadInstrument(instrumentConfig.audioComponentDescription) { success, error in
-                    markPluginLoaded(instrumentConfig.name, success)
-                }
-            }
-
-            for effectConfig in config.effects {
-                strip.addEffect(effectConfig.audioComponentDescription) { success, error in
-                    markPluginLoaded(effectConfig.name, success)
-                }
-            }
+            )
         }
     }
 
@@ -492,6 +540,24 @@ final class MacAudioEngine: ObservableObject {
 
     // MARK: - Preset Application
 
+    /// Recall captured channel states. States are matched by channel id only: a state whose
+    /// channel is gone must not land on whichever channel now has its position.
+    func applyChannelStates(_ states: [MacChannelState], spilloverEnabled: Bool = false) {
+        isSoloUpdateSuspended = true
+        for state in states {
+            guard let channel = channelStrips.first(where: { $0.id == state.channelId }) else { continue }
+            channel.applyStateWithSpillover(
+                volume: state.volume,
+                pan: state.pan,
+                mute: state.isMuted,
+                spilloverEnabled: spilloverEnabled
+            )
+            channel.isSoloed = state.isSoloed
+        }
+        isSoloUpdateSuspended = false
+        updateSolo()
+    }
+
     func applyChannelStates(_ states: [MacChannelPresetState]) {
         for state in states {
             if let channel = channelStrips.first(where: { $0.id == state.channelId }) {
@@ -500,13 +566,17 @@ final class MacAudioEngine: ObservableObject {
         }
     }
 
-    func applyChannelStates(_ states: [MacChannelPresetState], configs: [MacChannelConfiguration]) {
-        for state in states {
-            if let configIndex = configs.firstIndex(where: { $0.id == state.channelId }),
-               configIndex < channelStrips.count {
-                let channel = channelStrips[configIndex]
-                applyStateToChannel(state, channel: channel)
-            }
+    /// The current mixer as channel states, for capturing into a section
+    func captureChannelStates() -> [MacChannelState] {
+        channelStrips.enumerated().map { index, channel in
+            MacChannelState(
+                channelId: channel.id,
+                channelIndex: index,
+                volume: channel.volume,
+                pan: channel.pan,
+                isMuted: channel.isMuted,
+                isSoloed: channel.isSoloed
+            )
         }
     }
 
@@ -579,26 +649,18 @@ final class MacAudioEngine: ObservableObject {
             status = AudioObjectGetPropertyDataSize(deviceID, &outputAddress, 0, nil, &outputSize)
 
             if status == noErr && outputSize > 0 {
-                let bufferListPtr = UnsafeMutablePointer<AudioBufferList>.allocate(capacity: 1)
-                defer { bufferListPtr.deallocate() }
+                let channelCount = Self.channelCount(byteSize: outputSize) { size, buffer in
+                    AudioObjectGetPropertyData(deviceID, &outputAddress, 0, nil, &size, buffer)
+                }
 
-                status = AudioObjectGetPropertyData(deviceID, &outputAddress, 0, nil, &outputSize, bufferListPtr)
-
-                if status == noErr {
-                    let bufferList = bufferListPtr.pointee
-                    let channelCount = bufferList.mBuffers.mNumberChannels
-
-                    if channelCount > 0 {
-                        if let name = getDeviceName(deviceID) {
-                            let uid = getDeviceUID(deviceID)
-                            outputDevices.append(AudioDeviceInfo(
-                                id: deviceID,
-                                name: name,
-                                uid: uid,
-                                isOutput: true
-                            ))
-                        }
-                    }
+                if channelCount > 0, let name = getDeviceName(deviceID) {
+                    let uid = getDeviceUID(deviceID)
+                    outputDevices.append(AudioDeviceInfo(
+                        id: deviceID,
+                        name: name,
+                        uid: uid,
+                        isOutput: true
+                    ))
                 }
             }
         }
@@ -607,6 +669,26 @@ final class MacAudioEngine: ObservableObject {
             self.availableOutputDevices = outputDevices
             print("MacAudioEngine: Found \(outputDevices.count) output devices")
         }
+    }
+
+    /// Read an AudioBufferList and add up its channels. A device reports one buffer per
+    /// stream, so the list is usually larger than the AudioBufferList struct itself.
+    static func channelCount(
+        byteSize: UInt32,
+        read: (inout UInt32, UnsafeMutableRawPointer) -> OSStatus
+    ) -> Int {
+        let capacity = max(Int(byteSize), MemoryLayout<AudioBufferList>.size)
+        let storage = UnsafeMutableRawPointer.allocate(
+            byteCount: capacity,
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { storage.deallocate() }
+        storage.initializeMemory(as: UInt8.self, repeating: 0, count: capacity)
+
+        var size = byteSize
+        guard read(&size, storage) == noErr else { return 0 }
+        let buffers = UnsafeMutableAudioBufferListPointer(storage.assumingMemoryBound(to: AudioBufferList.self))
+        return buffers.reduce(0) { $0 + Int($1.mNumberChannels) }
     }
 
     private func getDeviceName(_ deviceID: AudioDeviceID) -> String? {
@@ -690,11 +772,11 @@ final class MacAudioEngine: ObservableObject {
         guard let deviceID = selectedOutputDeviceID,
               let device = availableOutputDevices.first(where: { $0.id == deviceID }) else { return }
 
-        UserDefaults.standard.set(device.uid, forKey: outputDeviceKey)
+        defaults.set(device.uid, forKey: outputDeviceKey)
     }
 
     private func restoreOutputDeviceSelection() {
-        guard let savedUID = UserDefaults.standard.string(forKey: outputDeviceKey) else { return }
+        guard let savedUID = defaults.string(forKey: outputDeviceKey) else { return }
 
         // Delay slightly to allow device list to populate
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
@@ -709,13 +791,15 @@ final class MacAudioEngine: ObservableObject {
 
     // MARK: - Backing Track Player
 
-    /// Load a backing track for playback
-    func loadBackingTrack(_ track: BackingTrack) {
-        stopBackingTrack()
+    /// Load a backing track for playback. If it cannot be loaded, no track is loaded: the
+    /// previous song's track must never play in its place.
+    @discardableResult
+    func loadBackingTrack(_ track: BackingTrack) -> Bool {
+        unloadBackingTrack()
 
         guard let url = track.resolveBookmark() else {
             print("MacAudioEngine: Failed to resolve backing track bookmark")
-            return
+            return false
         }
 
         _ = url.startAccessingSecurityScopedResource()
@@ -737,16 +821,27 @@ final class MacAudioEngine: ObservableObject {
             }
 
             print("MacAudioEngine: Loaded backing track '\(track.name)' (\(String(format: "%.1f", backingTrackDuration))s)")
+            return true
 
         } catch {
             print("MacAudioEngine: Failed to load backing track: \(error)")
+            return false
         }
+    }
+
+    /// Stop playback and forget the current track
+    func unloadBackingTrack() {
+        stopBackingTrack()
+        trackAudioFile = nil
+        currentBackingTrack = nil
+        backingTrackDuration = 0
     }
 
     /// Load and immediately start playing a backing track
     func loadAndPlayBackingTrack(_ track: BackingTrack) {
-        loadBackingTrack(track)
-        playBackingTrack()
+        if loadBackingTrack(track) {
+            startBackingTrack()
+        }
     }
 
     private func setupTrackPlayer() {
@@ -765,42 +860,49 @@ final class MacAudioEngine: ObservableObject {
         trackMixerNode = mixerNode
     }
 
-    /// Start or resume backing track playback
-    func playBackingTrack() {
-        guard let playerNode = trackPlayerNode,
-              let audioFile = trackAudioFile else { return }
-
+    /// Play or pause the backing track (for the transport button)
+    func toggleBackingTrackPlayback() {
         if isBackingTrackPlaying {
-            // Pause
-            playerNode.pause()
-            isBackingTrackPlaying = false
-            stopBackingTrackTimer()
+            pauseBackingTrack()
         } else {
-            // Play
-            if playerNode.isPlaying {
-                playerNode.play()
-            } else {
-                // Schedule the file
-                playerNode.scheduleFile(audioFile, at: nil) { [weak self] in
-                    DispatchQueue.main.async {
-                        self?.handleTrackPlaybackComplete()
-                    }
-                }
-                playerNode.play()
-            }
-
-            isBackingTrackPlaying = true
-            startBackingTrackTimer()
-
-            // Apply volume from track settings
-            if let track = currentBackingTrack {
-                trackMixerNode?.outputVolume = track.volume
-            }
+            startBackingTrack()
         }
+    }
+
+    /// Start or resume backing track playback
+    func startBackingTrack() {
+        guard !isBackingTrackPlaying, let playerNode = trackPlayerNode, trackAudioFile != nil else { return }
+
+        // A player raises an exception when its engine is stopped
+        guard engine.isRunning else {
+            print("MacAudioEngine: Cannot play backing track, engine is stopped")
+            return
+        }
+
+        // After a pause the rest of the track is still scheduled
+        if trackSchedule == nil {
+            guard scheduleBackingTrack(from: 0) else { return }
+        }
+        playerNode.play()
+
+        isBackingTrackPlaying = true
+        startBackingTrackTimer()
+
+        // Apply volume from track settings
+        if let track = currentBackingTrack {
+            trackMixerNode?.outputVolume = track.volume
+        }
+    }
+
+    func pauseBackingTrack() {
+        trackPlayerNode?.pause()
+        isBackingTrackPlaying = false
+        stopBackingTrackTimer()
     }
 
     /// Stop backing track playback
     func stopBackingTrack() {
+        trackSchedule = nil
         trackPlayerNode?.stop()
         isBackingTrackPlaying = false
         backingTrackPosition = 0
@@ -809,46 +911,54 @@ final class MacAudioEngine: ObservableObject {
 
     /// Seek to a position in the backing track
     func seekBackingTrack(to seconds: Double) {
-        guard let playerNode = trackPlayerNode,
-              let audioFile = trackAudioFile else { return }
+        guard scheduleBackingTrack(from: seconds) else { return }
+        backingTrackPosition = trackStartOffset
 
-        let sampleRate = audioFile.processingFormat.sampleRate
-        let framePosition = AVAudioFramePosition(seconds * sampleRate)
-
-        playerNode.stop()
-
-        // Schedule from the new position
-        playerNode.scheduleSegment(
-            audioFile,
-            startingFrame: framePosition,
-            frameCount: AVAudioFrameCount(audioFile.length - framePosition),
-            at: nil
-        ) { [weak self] in
-            DispatchQueue.main.async {
-                self?.handleTrackPlaybackComplete()
-            }
-        }
-
-        backingTrackPosition = seconds
-
-        if isBackingTrackPlaying {
-            playerNode.play()
+        if isBackingTrackPlaying && engine.isRunning {
+            trackPlayerNode?.play()
         }
     }
 
-    private func handleTrackPlaybackComplete() {
+    /// Replace whatever is scheduled with the track from `seconds` to its end
+    private func scheduleBackingTrack(from seconds: Double) -> Bool {
+        guard let playerNode = trackPlayerNode,
+              let audioFile = trackAudioFile, audioFile.length > 0 else { return false }
+
+        let sampleRate = audioFile.processingFormat.sampleRate
+        let startFrame = min(max(0, AVAudioFramePosition(seconds * sampleRate)), audioFile.length - 1)
+
+        let schedule = UUID()
+        trackSchedule = schedule
+        trackStartOffset = Double(startFrame) / sampleRate
+
+        playerNode.stop()
+        playerNode.scheduleSegment(
+            audioFile,
+            startingFrame: startFrame,
+            frameCount: AVAudioFrameCount(audioFile.length - startFrame),
+            at: nil,
+            completionCallbackType: .dataPlayedBack
+        ) { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.handleTrackPlaybackComplete(of: schedule)
+            }
+        }
+        return true
+    }
+
+    private func handleTrackPlaybackComplete(of schedule: UUID) {
+        guard trackSchedule == schedule else { return }
+
         // Check if looping is enabled
-        if let track = currentBackingTrack, track.loopEnabled {
+        if let track = currentBackingTrack, track.loopEnabled, engine.isRunning {
             seekBackingTrack(to: 0)
-            playBackingTrack()
         } else {
-            isBackingTrackPlaying = false
-            backingTrackPosition = 0
-            stopBackingTrackTimer()
+            stopBackingTrack()
         }
     }
 
     private func startBackingTrackTimer() {
+        stopBackingTrackTimer()
         backingTrackTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             self?.updateBackingTrackPosition()
         }
@@ -862,11 +972,9 @@ final class MacAudioEngine: ObservableObject {
     private func updateBackingTrackPosition() {
         guard let playerNode = trackPlayerNode,
               let nodeTime = playerNode.lastRenderTime,
-              let playerTime = playerNode.playerTime(forNodeTime: nodeTime),
-              let audioFile = trackAudioFile else { return }
+              let playerTime = playerNode.playerTime(forNodeTime: nodeTime) else { return }
 
-        let sampleRate = audioFile.processingFormat.sampleRate
-        backingTrackPosition = Double(playerTime.sampleTime) / sampleRate
+        backingTrackPosition = trackStartOffset + Double(playerTime.sampleTime) / playerTime.sampleRate
     }
 
     /// Update backing track volume
