@@ -44,7 +44,7 @@ class PluginWindowManager: ObservableObject {
 
     /// Open a plugin editor window for an effect
     func openEffectEditor(for channel: MacChannelStrip, effectIndex: Int, channelName: String) {
-        let windowId = "effect-\(channel.id)-\(effectIndex)"
+        guard let windowId = channel.effectWindowId(at: effectIndex) else { return }
 
         // If window already exists (even if hidden), bring to front
         if let existing = windows[windowId] {
@@ -62,8 +62,8 @@ class PluginWindowManager: ObservableObject {
                 return
             }
 
-            let effectName = effectIndex < channel.effectInfos.count
-                ? channel.effectInfos[effectIndex].name
+            let effectName = effectIndex < channel.effectSlots.count
+                ? channel.effectSlots[effectIndex].info.name
                 : "Effect \(effectIndex + 1)"
 
             self.createWindow(
@@ -205,7 +205,7 @@ struct PluginEditorButton: View {
                 .font(.caption)
         }
         .help("Open Plugin Editor")
-        .disabled(isInstrument ? !channel.isInstrumentLoaded : (effectIndex ?? 0) >= channel.effects.count)
+        .disabled(isInstrument ? !channel.isInstrumentLoaded : !channel.effectSlots.indices.contains(effectIndex ?? 0) || channel.effectSlots[effectIndex ?? 0].unit == nil)
     }
 
     private func openEditor() {

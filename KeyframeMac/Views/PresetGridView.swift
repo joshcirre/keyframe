@@ -99,9 +99,6 @@ struct PresetGridView: View {
                 Text("Are you sure you want to delete \"\(song.name)\" and all its sections?")
             }
         }
-        .onAppear {
-            setupMIDITriggerCallbacks()
-        }
     }
 
     // MARK: - Header
@@ -261,23 +258,8 @@ struct PresetGridView: View {
     }
 
     private func applySectionSettings(_ section: SongSection) {
-        // Apply channel states (match by UUID first, fall back to index)
-        for (index, channelState) in section.channelStates.enumerated() {
-            let channel: MacChannelStrip?
-            if let match = audioEngine.channelStrips.first(where: { $0.id == channelState.channelId }) {
-                channel = match
-            } else if index < audioEngine.channelStrips.count {
-                channel = audioEngine.channelStrips[index]
-            } else {
-                channel = nil
-            }
-            if let channel = channel {
-                channel.volume = channelState.volume
-                channel.pan = channelState.pan
-                channel.isMuted = channelState.isMuted
-                channel.isSoloed = channelState.isSoloed
-            }
-        }
+        // Apply channel states
+        audioEngine.applyChannelStates(section.channelStates)
 
         // Send section's external MIDI (e.g., Helix snapshot)
         midiEngine.sendExternalMIDIMessages(section.externalMIDIMessages)
@@ -291,7 +273,7 @@ struct PresetGridView: View {
         var updatedSong = song
         let newSection = SongSection(
             name: "Section \(song.sections.count + 1)",
-            channelStates: captureCurrentChannelStates(),
+            channelStates: audioEngine.captureChannelStates(),
             order: song.sections.count
         )
         updatedSong.sections.append(newSection)
@@ -340,19 +322,6 @@ struct PresetGridView: View {
         sessionStore.saveCurrentSession()
     }
 
-    private func captureCurrentChannelStates() -> [MacChannelState] {
-        audioEngine.channelStrips.enumerated().map { index, channel in
-            MacChannelState(
-                channelId: channel.id,
-                channelIndex: index,
-                volume: channel.volume,
-                pan: channel.pan,
-                isMuted: channel.isMuted,
-                isSoloed: channel.isSoloed
-            )
-        }
-    }
-
     private func deleteSong(_ song: MacSong) {
         sessionStore.currentSession.songs.removeAll { $0.id == song.id }
 
@@ -387,66 +356,6 @@ struct PresetGridView: View {
                 sectionName: section.name
             )
         }
-    }
-
-    private func setupMIDITriggerCallbacks() {
-        // When a MIDI trigger fires, select the corresponding song/section
-        midiEngine.onSongTriggerFired = { [weak sessionStore, weak audioEngine, weak midiEngine] songId, sectionIndex in
-            guard let store = sessionStore,
-                  let audio = audioEngine,
-                  let midi = midiEngine,
-                  let song = store.currentSession.songs.first(where: { $0.id == songId }) else { return }
-
-            DispatchQueue.main.async {
-                let previousSongId = store.currentSongId
-                store.currentSongId = songId
-                store.currentSectionIndex = sectionIndex ?? (song.sections.isEmpty ? nil : 0)
-
-                // Apply song-level settings if song changed (BPM and key only)
-                if previousSongId != songId {
-                    if let bpm = song.bpm {
-                        audio.setTempo(bpm)
-                        midi.currentBPM = Int(bpm)
-                        midi.sendTapTempo(bpm: Int(bpm))
-                    }
-                    if let scale = song.scale, let rootNote = song.rootNote {
-                        midi.currentRootNote = rootNote.midiValue
-                        midi.currentScaleType = scale
-                    }
-                    // NOTE: External MIDI is now section-level only
-                }
-
-                // Apply section settings (includes external MIDI)
-                let actualSectionIndex = sectionIndex ?? 0
-                if actualSectionIndex < song.sections.count {
-                    let section = song.sections[actualSectionIndex]
-                    // Apply channel states (match by UUID first, fall back to index)
-                    for (stateIndex, channelState) in section.channelStates.enumerated() {
-                        let channel: MacChannelStrip?
-                        if let match = audio.channelStrips.first(where: { $0.id == channelState.channelId }) {
-                            channel = match
-                        } else if stateIndex < audio.channelStrips.count {
-                            channel = audio.channelStrips[stateIndex]
-                        } else {
-                            channel = nil
-                        }
-                        if let channel = channel {
-                            channel.volume = channelState.volume
-                            channel.pan = channelState.pan
-                            channel.isMuted = channelState.isMuted
-                            channel.isSoloed = channelState.isSoloed
-                        }
-                    }
-                    // Send section MIDI (external MIDI messages)
-                    midi.sendExternalMIDIMessages(section.externalMIDIMessages)
-                }
-
-                print("PresetGridView: MIDI triggered song '\(song.name)'\(sectionIndex.map { " section \($0 + 1)" } ?? "")")
-            }
-        }
-
-        // Load existing mappings
-        midiEngine.loadSongTriggerMappings(from: sessionStore.currentSession)
     }
 }
 
@@ -980,7 +889,7 @@ struct SongEditorSheet: View {
                 }
             } else {
                 // New song - create default section
-                sections = [SongSection(name: "Intro", channelStates: captureCurrentChannelStates(), order: 0)]
+                sections = [SongSection(name: "Intro", channelStates: audioEngine.captureChannelStates(), order: 0)]
             }
         }
     }
@@ -1042,23 +951,10 @@ struct SongEditorSheet: View {
         }
     }
 
-    private func captureCurrentChannelStates() -> [MacChannelState] {
-        audioEngine.channelStrips.enumerated().map { index, channel in
-            MacChannelState(
-                channelId: channel.id,
-                channelIndex: index,
-                volume: channel.volume,
-                pan: channel.pan,
-                isMuted: channel.isMuted,
-                isSoloed: channel.isSoloed
-            )
-        }
-    }
-
     private func addNewSection() {
         let newSection = SongSection(
             name: "Section \(sections.count + 1)",
-            channelStates: captureCurrentChannelStates(),
+            channelStates: audioEngine.captureChannelStates(),
             order: sections.count
         )
         sections.append(newSection)
@@ -1293,27 +1189,9 @@ struct SectionEditorSheet: View {
 
             // Always sync channel states with current mixer channels
             // This ensures we show current channel names and pick up any new channels
-            // Match by UUID first, fall back to index for rebuild compatibility
-            channelStates = audioEngine.channelStrips.enumerated().map { index, channel in
-                // Try to find existing state for this channel by UUID first
-                if let existingState = section.channelStates.first(where: { $0.channelId == channel.id }) {
-                    return existingState
-                }
-                // Fall back to index-based matching
-                else if index < section.channelStates.count {
-                    return section.channelStates[index]
-                }
-                // New channel - use current mixer state
-                else {
-                    return MacChannelState(
-                        channelId: channel.id,
-                        channelIndex: index,
-                        volume: channel.volume,
-                        pan: channel.pan,
-                        isMuted: channel.isMuted,
-                        isSoloed: channel.isSoloed
-                    )
-                }
+            channelStates = audioEngine.captureChannelStates().map { current in
+                // New channels start from their current mixer state
+                section.channelStates.first { $0.channelId == current.channelId } ?? current
             }
         }
         .alert("Delete Section?", isPresented: $showingDeleteConfirmation) {
@@ -1624,22 +1502,16 @@ struct SectionEditorSheet: View {
     }
 
     private func captureCurrentMixer() {
-        channelStates = audioEngine.channelStrips.enumerated().map { index, channel in
-            MacChannelState(
-                channelId: channel.id,
-                channelIndex: index,
-                volume: channel.volume,
-                pan: channel.pan,
-                isMuted: channel.isMuted,
-                isSoloed: channel.isSoloed
-            )
-        }
+        channelStates = audioEngine.captureChannelStates()
     }
 
     private func saveSection() {
         var updatedSection = section
         updatedSection.name = name
+        // States whose channel cannot be identified are not shown, but are not thrown away
+        let shownIds = Set(channelStates.map(\.channelId))
         updatedSection.channelStates = channelStates
+            + section.channelStates.filter { !shownIds.contains($0.channelId) }
         updatedSection.externalMIDIMessages = externalMIDIMessages
         onSave(updatedSection)
         dismiss()

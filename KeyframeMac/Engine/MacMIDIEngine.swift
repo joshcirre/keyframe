@@ -1,5 +1,127 @@
+import Combine
 import CoreMIDI
 import Foundation
+import os
+
+// MARK: - Note Ledger
+
+/// Tracks which incoming notes are holding which instrument notes.
+///
+/// Several inputs can hold the same output note (snapped notes, layers, two keyboards), so
+/// each output is counted and released only when its last holder lets go.
+struct NoteLedger {
+    struct Input: Hashable {
+        let sourceName: String?
+        let channel: UInt8
+        let note: UInt8
+    }
+
+    struct Output: Hashable {
+        let channelId: UUID
+        let note: UInt8
+    }
+
+    private var active: [Input: [Output]] = [:]
+    private var frozen: [Input: Set<Output>] = [:]
+    private var holdCounts: [Output: Int] = [:]
+
+    var isEmpty: Bool { active.isEmpty && frozen.isEmpty && holdCounts.isEmpty }
+
+    /// Record a new note. Returns outputs to release first: a second note-on without a
+    /// note-off in between replaces the earlier one.
+    mutating func noteOn(_ input: Input, outputs: [Output]) -> [Output] {
+        let released = release(active.removeValue(forKey: input) ?? [])
+        guard !outputs.isEmpty else { return released }
+
+        active[input] = outputs
+        for output in outputs {
+            holdCounts[output, default: 0] += 1
+        }
+        return released
+    }
+
+    /// Record a release. Returns the outputs to silence. While frozen, the note joins
+    /// whatever the same key already left ringing, so it is still let go exactly once.
+    mutating func noteOff(_ input: Input, isFrozen: Bool) -> [Output] {
+        guard let outputs = active.removeValue(forKey: input) else { return [] }
+        guard isFrozen else { return release(outputs) }
+
+        for output in outputs where !frozen[input, default: []].insert(output).inserted {
+            _ = release([output])
+        }
+        return []
+    }
+
+    mutating func releaseFrozen() -> [Output] {
+        let outputs = frozen.values.flatMap { $0 }
+        frozen.removeAll()
+        return release(outputs)
+    }
+
+    /// Forget everything. Returns every output that was sounding.
+    mutating func releaseAll() -> [Output] {
+        let outputs = Array(holdCounts.keys)
+        self = NoteLedger()
+        return outputs
+    }
+
+    private mutating func release(_ outputs: [Output]) -> [Output] {
+        outputs.filter { output in
+            let count = holdCounts[output, default: 0]
+            holdCounts[output] = count > 1 ? count - 1 : nil
+            return count <= 1
+        }
+    }
+}
+
+// MARK: - Routing Snapshot
+
+/// Everything the MIDI thread needs to decide where an event goes. The main thread builds a
+/// new one whenever something changes, so the MIDI thread never reads live objects.
+private struct MIDIRouting {
+    struct Channel {
+        let strip: MacChannelStrip
+        let midiChannel: Int
+        let sourceName: String?
+        let hasInstrument: Bool
+        let isScaleFiltered: Bool
+        let isChordPadTarget: Bool
+        let zones: [KeyboardZone]
+    }
+
+    var channels: [Channel] = []
+
+    var rootNote = 0
+    var scaleType: ScaleType = .major
+    var filterMode: FilterMode = .snap
+    var isScaleFilterEnabled = true
+
+    var chordPadChannel = 10
+    var chordPadSourceName: String?
+    var chordMapping: ChordMapping = .defaultMapping
+
+    var isLearningMode = false
+    var isCCLearningMode = false
+    var isControlBindingLearning = false
+    var isFreezeLearnMode = false
+    var learningTarget: MIDILearnTarget?
+    var presetTriggerLearnTarget: PresetTriggerLearnTarget?
+    var songTriggerLearnTarget: SongTriggerLearnTarget?
+
+    var midiMappings: [MIDICCMapping] = []
+    var controlBindings: [ControlBinding] = []
+    var presetTriggerMappings: [PresetTriggerMapping] = []
+    var songTriggerMappings: [SongTriggerMapping] = []
+
+    var freezeMode: FreezeMode = .sustain
+    var freezeTriggerCC: Int?
+    var freezeTriggerChannel: Int?
+    var freezeTriggerSourceName: String?
+
+    var isExternalPresetTriggerEnabled = false
+    var externalPresetTriggerChannel = 1
+    var externalPresetTriggerSource: String?
+}
 
 /// MIDI Engine for macOS - handles CoreMIDI input/output and Network MIDI
 /// Adapted from iOS MIDIEngine
@@ -20,44 +142,73 @@ final class MacMIDIEngine: ObservableObject {
 
     // MARK: - Scale/Chord Settings
 
-    @Published var currentRootNote: Int = 0
-    @Published var currentScaleType: ScaleType = .major
-    @Published var filterMode: FilterMode = .snap
-    @Published var isScaleFilterEnabled = true
+    @Published var currentRootNote: Int = 0 {
+        didSet { publishRouting() }
+    }
+    @Published var currentScaleType: ScaleType = .major {
+        didSet { publishRouting() }
+    }
+    @Published var filterMode: FilterMode = .snap {
+        didSet { publishRouting() }
+    }
+    @Published var isScaleFilterEnabled = true {
+        didSet { publishRouting() }
+    }
 
     // MARK: - ChordPad Settings
 
     @Published var chordPadChannel: Int = 10 {
-        didSet { saveChordPadSettings() }
+        didSet {
+            publishRouting()
+            saveChordPadSettings()
+        }
     }
     @Published var chordPadSourceName: String? = nil {
-        didSet { saveChordPadSettings() }
+        didSet {
+            publishRouting()
+            saveChordPadSettings()
+        }
     }
     var chordMapping: ChordMapping = .defaultMapping {
-        didSet { saveChordPadSettings() }
+        didSet {
+            publishRouting()
+            saveChordPadSettings()
+        }
     }
 
     // MARK: - MIDI Learn Mode
 
-    @Published var isLearningMode = false
-    @Published var isCCLearningMode = false
+    @Published var isLearningMode = false {
+        didSet { publishRouting() }
+    }
+    @Published var isCCLearningMode = false {
+        didSet { publishRouting() }
+    }
     var onNoteLearn: ((Int, Int, String?) -> Void)?
     var onCCLearn: ((Int, Int, String?) -> Void)?
 
     // MARK: - MIDI CC Mappings
 
     /// Active CC mappings - loaded from session on startup
-    @Published var midiMappings: [MIDICCMapping] = []
+    @Published var midiMappings: [MIDICCMapping] = [] {
+        didSet { publishRouting() }
+    }
 
     /// New cross-platform bindings can fan one MIDI input out to multiple actions.
-    @Published var controlBindings: [ControlBinding] = []
-    @Published var isControlBindingLearning = false
+    @Published var controlBindings: [ControlBinding] = [] {
+        didSet { publishRouting() }
+    }
+    @Published var isControlBindingLearning = false {
+        didSet { publishRouting() }
+    }
     private var onControlBindingInputLearned: ((ControlMIDIInput) -> Void)?
     private var controlToggleStates: [UUID: Bool] = [:]
     private var controlInputHighStates: [UUID: Bool] = [:]
 
     /// When set, the next CC received will be mapped to this target
-    @Published var learningTarget: MIDILearnTarget?
+    @Published var learningTarget: MIDILearnTarget? {
+        didSet { publishRouting() }
+    }
 
     /// Callback when a CC mapping is completed
     var onMappingLearned: ((MIDICCMapping) -> Void)?
@@ -65,10 +216,14 @@ final class MacMIDIEngine: ObservableObject {
     // MARK: - Preset Trigger MIDI Learn
 
     /// Active preset trigger mappings - loaded from session
-    @Published var presetTriggerMappings: [PresetTriggerMapping] = []
+    @Published var presetTriggerMappings: [PresetTriggerMapping] = [] {
+        didSet { publishRouting() }
+    }
 
     /// When set, the next PC/CC/Note will be mapped to trigger this preset
-    @Published var presetTriggerLearnTarget: PresetTriggerLearnTarget?
+    @Published var presetTriggerLearnTarget: PresetTriggerLearnTarget? {
+        didSet { publishRouting() }
+    }
 
     /// Callback when preset trigger mapping is learned
     var onPresetTriggerLearned: ((PresetTriggerMapping) -> Void)?
@@ -76,10 +231,14 @@ final class MacMIDIEngine: ObservableObject {
     // MARK: - Song Trigger MIDI Learn
 
     /// Active song trigger mappings - loaded from session
-    @Published var songTriggerMappings: [SongTriggerMapping] = []
+    @Published var songTriggerMappings: [SongTriggerMapping] = [] {
+        didSet { publishRouting() }
+    }
 
     /// When set, the next PC/CC/Note will be mapped to trigger this song/section
-    @Published var songTriggerLearnTarget: SongTriggerLearnTarget?
+    @Published var songTriggerLearnTarget: SongTriggerLearnTarget? {
+        didSet { publishRouting() }
+    }
 
     /// Callback when song trigger mapping is learned
     var onSongTriggerLearned: ((SongTriggerMapping) -> Void)?
@@ -89,15 +248,25 @@ final class MacMIDIEngine: ObservableObject {
 
     // MARK: - MIDI Freeze/Hold
 
-    @Published var isFreezeActive = false
-    @Published var freezeMode: FreezeMode = .sustain
-    private var frozenNotes: [Int: [UUID: [UInt8]]] = [:]
+    /// Mirrors the state the MIDI thread acts on
+    @Published private(set) var isFreezeActive = false
+    @Published var freezeMode: FreezeMode = .sustain {
+        didSet { publishRouting() }
+    }
 
     // Freeze trigger mapping (learnable)
-    var freezeTriggerCC: Int? = 64  // Default: sustain pedal (CC 64)
-    var freezeTriggerChannel: Int? = nil  // nil = any channel
-    var freezeTriggerSourceName: String? = nil  // nil = any source
-    @Published var isFreezeLearnMode = false
+    var freezeTriggerCC: Int? = 64 {  // Default: sustain pedal (CC 64)
+        didSet { publishRouting() }
+    }
+    var freezeTriggerChannel: Int? = nil {  // nil = any channel
+        didSet { publishRouting() }
+    }
+    var freezeTriggerSourceName: String? = nil {  // nil = any source
+        didSet { publishRouting() }
+    }
+    @Published var isFreezeLearnMode = false {
+        didSet { publishRouting() }
+    }
     var onFreezeLearn: ((Int, Int, String?) -> Void)?  // (cc, channel, sourceName)
 
     // MARK: - Control Callbacks
@@ -168,17 +337,26 @@ final class MacMIDIEngine: ObservableObject {
 
     /// Enable external MIDI controller preset selection
     @Published var isExternalPresetTriggerEnabled: Bool = false {
-        didSet { saveOutputSettings() }
+        didSet {
+            publishRouting()
+            saveOutputSettings()
+        }
     }
 
     /// MIDI channel to listen for preset triggers (1-16, channel 16 reserved for iOS remote)
     @Published var externalPresetTriggerChannel: Int = 1 {
-        didSet { saveOutputSettings() }
+        didSet {
+            publishRouting()
+            saveOutputSettings()
+        }
     }
 
     /// Optional MIDI source filter for preset triggers (nil = any source)
     @Published var externalPresetTriggerSource: String? = nil {
-        didSet { saveOutputSettings() }
+        didSet {
+            publishRouting()
+            saveOutputSettings()
+        }
     }
 
     /// Callback when external MIDI controller triggers a preset change
@@ -200,20 +378,27 @@ final class MacMIDIEngine: ObservableObject {
     private let autoConnectHelixKey = "mac.autoConnectHelix"
 
     private var lastSentTempo: Int?
-    private var activeNotes: [Int: [UUID: [UInt8]]] = [:]
-    private var sourceNameMap: [MIDIEndpointRef: String] = [:]
-    
-    // Reference count for output notes - allows multiple inputs to map to same output
-    // Key: (channelStripId, outputNote), Value: count of inputs currently holding this note
-    // Only sends Note-Off when count reaches 0
-    private var outputNoteRefCount: [String: Int] = [:]
-    
-    // Lock for thread-safe note tracking - CoreMIDI callbacks come from background threads
-    private let noteTrackingLock = NSLock()
-    
-    private func outputNoteKey(channelId: UUID, note: UInt8) -> String {
-        return "\(channelId.uuidString):\(note)"
+
+    /// State shared between the main thread and CoreMIDI's thread. The lock is only ever
+    /// held to swap a value or to update the ledger and hand notes to the instruments. The
+    /// main thread does no UI, session or file work while holding it.
+    private struct SharedState {
+        var routing = MIDIRouting()
+        var sourceNames: [MIDIEndpointRef: String] = [:]
+        var connectedSourceNames: Set<String> = []
+        var ledger = NoteLedger()
+        var isFreezeActive = false
     }
+
+    private let shared = OSAllocatedUnfairLock(uncheckedState: SharedState())
+
+    /// Keyboard zones by channel id, kept from the session for the routing snapshot
+    private var keyboardZones: [UUID: [KeyboardZone]] = [:]
+    private var sessionObserver: AnyCancellable?
+
+    private let defaults: UserDefaults
+    private let connectsHardware: Bool
+    private var isLoadingSettings = false
 
     // MARK: - Audio Engine Reference
 
@@ -222,10 +407,22 @@ final class MacMIDIEngine: ObservableObject {
 
     // MARK: - Initialization
 
-    private init() {
+    /// - Parameter connectsHardware: False keeps CoreMIDI and Network MIDI untouched, for tests
+    init(defaults: UserDefaults = .standard, connectsHardware: Bool = true) {
+        self.defaults = defaults
+        self.connectsHardware = connectsHardware
+
+        // Applying a loaded value must not write back the settings not yet read
+        isLoadingSettings = true
         loadChordPadSettings()
         loadOutputSettings()
-        setupMIDI()
+        isLoadingSettings = false
+
+        publishRouting()
+        if connectsHardware {
+            configureNetworkSession()
+            setupMIDI()
+        }
     }
 
     deinit {
@@ -234,11 +431,77 @@ final class MacMIDIEngine: ObservableObject {
 
     func setAudioEngine(_ engine: MacAudioEngine) {
         self.audioEngine = engine
+        engine.onRoutingChanged = { [weak self] in self?.publishRouting() }
+        engine.onPanic = { [weak self] in self?.resetNotes() }
+        publishRouting()
     }
 
     func setSessionStore(_ store: MacSessionStore) {
         self.sessionStore = store
-        controlBindings = store.controlBindings
+        loadMappings(from: store.currentSession)
+
+        sessionObserver = store.$currentSession
+            .map { session in
+                Dictionary(
+                    session.channels.filter { !$0.keyboardZones.isEmpty }.map { ($0.id, $0.keyboardZones) },
+                    uniquingKeysWith: { first, _ in first }
+                )
+            }
+            .removeDuplicates()
+            .sink { [weak self] zones in
+                self?.keyboardZones = zones
+                self?.publishRouting()
+            }
+    }
+
+    // MARK: - Routing Snapshot
+
+    /// Rebuild what the MIDI thread sees. Main thread only.
+    private func publishRouting() {
+        var routing = MIDIRouting()
+        routing.channels = (audioEngine?.channelStrips ?? []).map { strip in
+            MIDIRouting.Channel(
+                strip: strip,
+                midiChannel: strip.midiChannel,
+                sourceName: strip.midiSourceName,
+                hasInstrument: strip.instrumentInfo != nil,
+                isScaleFiltered: strip.scaleFilterEnabled,
+                isChordPadTarget: strip.isChordPadTarget,
+                zones: keyboardZones[strip.id] ?? []
+            )
+        }
+        routing.rootNote = currentRootNote
+        routing.scaleType = currentScaleType
+        routing.filterMode = filterMode
+        routing.isScaleFilterEnabled = isScaleFilterEnabled
+        routing.chordPadChannel = chordPadChannel
+        routing.chordPadSourceName = chordPadSourceName
+        routing.chordMapping = chordMapping
+        routing.isLearningMode = isLearningMode
+        routing.isCCLearningMode = isCCLearningMode
+        routing.isControlBindingLearning = isControlBindingLearning
+        routing.isFreezeLearnMode = isFreezeLearnMode
+        routing.learningTarget = learningTarget
+        routing.presetTriggerLearnTarget = presetTriggerLearnTarget
+        routing.songTriggerLearnTarget = songTriggerLearnTarget
+        routing.midiMappings = midiMappings
+        routing.controlBindings = controlBindings
+        routing.presetTriggerMappings = presetTriggerMappings
+        routing.songTriggerMappings = songTriggerMappings
+        routing.freezeMode = freezeMode
+        routing.freezeTriggerCC = freezeTriggerCC
+        routing.freezeTriggerChannel = freezeTriggerChannel
+        routing.freezeTriggerSourceName = freezeTriggerSourceName
+        routing.isExternalPresetTriggerEnabled = isExternalPresetTriggerEnabled
+        routing.externalPresetTriggerChannel = externalPresetTriggerChannel
+        routing.externalPresetTriggerSource = externalPresetTriggerSource
+
+        let newRouting = routing
+        shared.withLockUnchecked { $0.routing = newRouting }
+    }
+
+    private var routing: MIDIRouting {
+        shared.withLockUnchecked { $0.routing }
     }
 
     func startControlBindingLearn(_ completion: @escaping (ControlMIDIInput) -> Void) {
@@ -268,8 +531,6 @@ final class MacMIDIEngine: ObservableObject {
     // MARK: - Persistence
 
     private func loadChordPadSettings() {
-        let defaults = UserDefaults.standard
-
         if defaults.object(forKey: chordPadChannelKey) != nil {
             chordPadChannel = defaults.integer(forKey: chordPadChannelKey)
         }
@@ -283,7 +544,7 @@ final class MacMIDIEngine: ObservableObject {
     }
 
     private func saveChordPadSettings() {
-        let defaults = UserDefaults.standard
+        guard !isLoadingSettings else { return }
 
         defaults.set(chordPadChannel, forKey: chordPadChannelKey)
         defaults.set(chordPadSourceName, forKey: chordPadSourceNameKey)
@@ -294,8 +555,6 @@ final class MacMIDIEngine: ObservableObject {
     }
 
     private func loadOutputSettings() {
-        let defaults = UserDefaults.standard
-
         // Network MIDI: default to true (enabled) for seamless iOS remote connection
         // Only disable if user explicitly turned it off
         if defaults.object(forKey: networkSessionEnabledKey) != nil {
@@ -330,7 +589,7 @@ final class MacMIDIEngine: ObservableObject {
     }
 
     private func saveOutputSettings() {
-        let defaults = UserDefaults.standard
+        guard !isLoadingSettings else { return }
 
         defaults.set(externalMIDIChannel, forKey: externalMIDIChannelKey)
         defaults.set(isNetworkSessionEnabled, forKey: networkSessionEnabledKey)
@@ -353,8 +612,6 @@ final class MacMIDIEngine: ObservableObject {
     }
 
     private func restoreSelectedDestination() {
-        let defaults = UserDefaults.standard
-
         if savedDestinationName == nil {
             savedDestinationName = defaults.string(forKey: selectedDestinationKey)
         }
@@ -392,7 +649,7 @@ final class MacMIDIEngine: ObservableObject {
             var sourceName: String? = nil
             if let refCon = srcConnRefCon {
                 let endpoint = MIDIEndpointRef(truncatingIfNeeded: UInt(bitPattern: refCon))
-                sourceName = self?.sourceNameMap[endpoint]
+                sourceName = self?.shared.withLockUnchecked { $0.sourceNames[endpoint] }
             }
             self?.handleMIDIEventList(eventList, sourceName: sourceName)
         }
@@ -429,6 +686,8 @@ final class MacMIDIEngine: ObservableObject {
     // MARK: - Network MIDI
 
     private func configureNetworkSession() {
+        guard connectsHardware, !isLoadingSettings else { return }
+
         let networkSession = MIDINetworkSession.default()
 
         networkSession.isEnabled = isNetworkSessionEnabled
@@ -457,17 +716,17 @@ final class MacMIDIEngine: ObservableObject {
     func connectToAllSources() {
         guard isInitialized else { return }
 
-        sourceNameMap.removeAll()
+        // Built aside and swapped in whole, so a note arriving meanwhile keeps its source
+        let endpoints = (0..<MIDIGetNumberOfSources()).map { index in
+            let source = MIDIGetSource(index)
+            return (source: source, name: getEndpointName(source) ?? "Unknown")
+        }
+        shared.withLockUnchecked { state in
+            state.sourceNames = Dictionary(endpoints.map { ($0.source, $0.name) }, uniquingKeysWith: { first, _ in first })
+        }
 
         var sources: [MacMIDISourceInfo] = []
-        let sourceCount = MIDIGetNumberOfSources()
-
-        for i in 0..<sourceCount {
-            let source = MIDIGetSource(i)
-            let name = getEndpointName(source) ?? "Unknown"
-
-            sourceNameMap[source] = name
-
+        for (source, name) in endpoints {
             let refCon = UnsafeMutableRawPointer(bitPattern: Int(source))
             let status = MIDIPortConnectSource(inputPort, source, refCon)
 
@@ -478,9 +737,21 @@ final class MacMIDIEngine: ObservableObject {
             }
         }
 
+        setConnectedSources(sources)
+    }
+
+    func setConnectedSources(_ sources: [MacMIDISourceInfo]) {
+        shared.withLockUnchecked { $0.connectedSourceNames = Set(sources.map(\.name)) }
         DispatchQueue.main.async { [weak self] in
             self?.connectedSources = sources
         }
+    }
+
+    /// A channel's saved source is not connected (unplugged, or renamed by macOS).
+    /// Until it returns, the channel can be played from any source.
+    func isSourceMissing(_ sourceName: String?) -> Bool {
+        guard let sourceName else { return false }
+        return !connectedSources.contains { $0.name == sourceName }
     }
 
     func refreshDestinations() {
@@ -623,83 +894,25 @@ final class MacMIDIEngine: ObservableObject {
 
     // MARK: - MIDI Event Processing
 
-    private func handleMIDIEventList(_ eventList: UnsafePointer<MIDIEventList>, sourceName: String?) {
+    func handleMIDIEventList(_ eventList: UnsafePointer<MIDIEventList>, sourceName: String?) {
         let numPackets = Int(eventList.pointee.numPackets)
         guard numPackets > 0 else { return }
 
+        let wordsOffset = MemoryLayout<MIDIEventPacket>.offset(of: \.words)!
         var packet = UnsafeRawPointer(eventList)
             .advanced(by: MemoryLayout<MIDIEventList>.offset(of: \.packet)!)
             .assumingMemoryBound(to: MIDIEventPacket.self)
 
         for _ in 0..<numPackets {
-            handleMIDIEventPacket(packet.pointee, sourceName: sourceName)
+            // Read the words in place: a packet is only as long as its word count says
+            let words = UnsafeBufferPointer(
+                start: UnsafeRawPointer(packet).advanced(by: wordsOffset).assumingMemoryBound(to: UInt32.self),
+                count: min(Int(packet.pointee.wordCount), 64)
+            )
+            Self.forEachChannelVoiceMessage(in: words) { word in
+                handleChannelVoiceMessage(word, sourceName: sourceName)
+            }
             packet = UnsafePointer(MIDIEventPacketNext(packet))
-        }
-    }
-
-    private func handleMIDIEventPacket(_ packet: MIDIEventPacket, sourceName: String?) {
-        // MIDIEventPacket can contain multiple UMP messages
-        // wordCount tells us how many 32-bit words are valid
-        // MIDI 1.0 Channel Voice messages (type 0x2) are always 1 word each
-        let wordCount = Int(packet.wordCount)
-        guard wordCount > 0 else { return }
-
-        // Access words tuple - up to 64 words possible
-        let words: [UInt32] = [
-            packet.words.0, packet.words.1, packet.words.2, packet.words.3,
-            packet.words.4, packet.words.5, packet.words.6, packet.words.7,
-            packet.words.8, packet.words.9, packet.words.10, packet.words.11,
-            packet.words.12, packet.words.13, packet.words.14, packet.words.15
-        ]
-
-        var index = 0
-        while index < wordCount && index < words.count {
-            let word = words[index]
-            let umpType = (word >> 28) & 0x0F  // Upper nibble = UMP message type
-
-            // Determine words per message based on UMP type
-            let wordsPerMessage: Int
-            switch umpType {
-            case 0x0, 0x1, 0x2:  // Utility, System, MIDI 1.0 Channel Voice = 1 word
-                wordsPerMessage = 1
-            case 0x3, 0x4:       // Data 64-bit, MIDI 2.0 Channel Voice = 2 words
-                wordsPerMessage = 2
-            case 0x5:           // Data 128-bit = 4 words
-                wordsPerMessage = 4
-            default:
-                wordsPerMessage = 1
-            }
-
-            // Process MIDI 1.0 Channel Voice messages (type 0x2)
-            if umpType == 0x2 {
-                let status = UInt8((word >> 16) & 0xFF)
-                let data1 = UInt8((word >> 8) & 0xFF)
-                let data2 = UInt8(word & 0xFF)
-
-                let messageType = status & 0xF0
-                let channel = status & 0x0F
-
-                switch messageType {
-                case 0x90:
-                    if data2 > 0 {
-                        processNoteOn(note: data1, velocity: data2, channel: channel, sourceName: sourceName)
-                    } else {
-                        processNoteOff(note: data1, channel: channel, sourceName: sourceName)
-                    }
-                case 0x80:
-                    processNoteOff(note: data1, channel: channel, sourceName: sourceName)
-                case 0xB0:
-                    processCC(cc: data1, value: data2, channel: channel, sourceName: sourceName)
-                case 0xC0:
-                    processProgramChange(program: data1, channel: channel, sourceName: sourceName)
-                case 0xE0:
-                    processPitchBend(lsb: data1, msb: data2, channel: channel, sourceName: sourceName)
-                default:
-                    break
-                }
-            }
-
-            index += wordsPerMessage
         }
 
         // Throttle lastActivity updates to max 10Hz to reduce main thread load
@@ -712,46 +925,98 @@ final class MacMIDIEngine: ObservableObject {
         }
     }
 
-    // MARK: - Note Processing
+    /// Length in 32-bit words of each Universal MIDI Packet message type
+    private static let wordsPerMessageType = [1, 1, 1, 2, 2, 4, 1, 1, 2, 2, 2, 3, 3, 4, 4, 4]
 
-    private func channelAcceptsMIDI(_ strip: MacChannelStrip, sourceName: String?, midiChannel: Int) -> Bool {
-        let channelMatches = strip.midiChannel == 0 || strip.midiChannel == midiChannel
-        let sourceMatches = strip.midiSourceName == nil || strip.midiSourceName == sourceName
-        return channelMatches && sourceMatches
+    /// Walk a packet message by message, passing on MIDI 1.0 Channel Voice messages (type 0x2)
+    static func forEachChannelVoiceMessage(in words: UnsafeBufferPointer<UInt32>, _ body: (UInt32) -> Void) {
+        var index = 0
+        while index < words.count {
+            let messageType = Int(words[index] >> 28)  // Upper nibble = UMP message type
+            if messageType == 0x2 {
+                body(words[index])
+            }
+            index += wordsPerMessageType[messageType]
+        }
     }
 
-    /// Check if a note falls within any of the channel's keyboard zones
-    /// Returns transformed (note, velocity) tuples for each matching zone
-    private func applyKeyboardZones(note: UInt8, velocity: UInt8, config: MacChannelConfiguration) -> [(note: UInt8, velocity: UInt8)] {
-        // If no zones configured, pass through unchanged (full range)
-        if config.keyboardZones.isEmpty {
-            return [(note, velocity)]
+    private func handleChannelVoiceMessage(_ word: UInt32, sourceName: String?) {
+        let status = UInt8((word >> 16) & 0xFF)
+        let data1 = UInt8((word >> 8) & 0x7F)
+        let data2 = UInt8(word & 0x7F)
+        let channel = status & 0x0F
+
+        switch status & 0xF0 {
+        case 0x90:
+            if data2 > 0 {
+                processNoteOn(note: data1, velocity: data2, channel: channel, sourceName: sourceName)
+            } else {
+                processNoteOff(note: data1, channel: channel, sourceName: sourceName)
+            }
+        case 0x80:
+            processNoteOff(note: data1, channel: channel, sourceName: sourceName)
+        case 0xB0:
+            processCC(cc: data1, value: data2, channel: channel, sourceName: sourceName)
+        case 0xC0:
+            processProgramChange(program: data1, channel: channel, sourceName: sourceName)
+        case 0xE0:
+            processPitchBend(lsb: data1, msb: data2, channel: channel, sourceName: sourceName)
+        default:
+            break
         }
+    }
 
-        var results: [(note: UInt8, velocity: UInt8)] = []
+    // MARK: - Note Processing
 
-        for zone in config.keyboardZones {
-            if let transformed = zone.transform(note: Int(note), velocity: Int(velocity)) {
-                results.append((UInt8(transformed.note), UInt8(transformed.velocity)))
+    /// The channels an event plays
+    private func targets(in routing: MIDIRouting, sourceName: String?, midiChannel: Int) -> [MIDIRouting.Channel] {
+        let onChannel = routing.channels.filter { $0.midiChannel == 0 || $0.midiChannel == midiChannel }
+
+        let matches = onChannel.filter { $0.sourceName == nil || $0.sourceName == sourceName }
+        if !matches.isEmpty { return matches }
+
+        // Fallback: a renamed device no longer matches the saved source, which would silently
+        // drop everything it plays. Only for channels whose own source is not connected - an
+        // unrelated keyboard must not play an instrument reserved for one that is.
+        let connected = shared.withLockUnchecked { $0.connectedSourceNames }
+        return onChannel.filter { channel in
+            guard let savedSource = channel.sourceName else { return false }
+            return channel.hasInstrument && !connected.contains(savedSource)
+        }
+    }
+
+    /// Update the ledger and send in one step, so a release on another thread can never fall
+    /// between a note being recorded and being played.
+    private func play(
+        _ input: NoteLedger.Input,
+        notes: [(strip: MacChannelStrip, note: UInt8, velocity: UInt8)]
+    ) {
+        shared.withLockUnchecked { state in
+            let outputs = notes.map { NoteLedger.Output(channelId: $0.strip.id, note: $0.note) }
+            Self.sendNoteOffs(state.ledger.noteOn(input, outputs: outputs), routing: state.routing)
+            for (strip, note, velocity) in notes {
+                strip.sendMIDI(noteOn: note, velocity: velocity)
             }
         }
+    }
 
-        return results
+    private static func sendNoteOffs(_ outputs: [NoteLedger.Output], routing: MIDIRouting) {
+        for output in outputs {
+            routing.channels.first { $0.strip.id == output.channelId }?.strip.sendMIDI(noteOff: output.note)
+        }
     }
 
     private func processNoteOn(note: UInt8, velocity: UInt8, channel: UInt8, sourceName: String?) {
         let midiChannel = Int(channel) + 1
+        let routing = self.routing
 
-        if isControlBindingLearning {
-            let input = ControlMIDIInput(messageType: .noteOn, number: Int(note), channel: midiChannel, sourceName: sourceName)
-            isControlBindingLearning = false
-            let completion = onControlBindingInputLearned
-            onControlBindingInputLearned = nil
-            DispatchQueue.main.async { completion?(input) }
+        if routing.isControlBindingLearning {
+            finishControlBindingLearn(ControlMIDIInput(messageType: .noteOn, number: Int(note), channel: midiChannel, sourceName: sourceName))
             return
         }
 
         if applyControlBindings(
+            routing.controlBindings,
             messageType: .noteOn,
             number: Int(note),
             rawValue: Int(velocity),
@@ -762,240 +1027,110 @@ final class MacMIDIEngine: ObservableObject {
             return
         }
 
-        // FAST PATH: Send MIDI to instruments immediately before any other processing
-        // This is critical for low-latency response
-        if let audioEngine = audioEngine {
-            let sourceHash = sourceName?.hashValue ?? 0
-            let sourceKey = sourceHash ^ (Int(channel) << 8) ^ Int(note)
-
-            // Check for ChordPad early (but don't process - just skip fast path)
-            let isChordPad = chordPadSourceName == sourceName && midiChannel == chordPadChannel && chordMapping.buttonMap[Int(note)] != nil
-
-            if !isChordPad && !isLearningMode && presetTriggerLearnTarget == nil && songTriggerLearnTarget == nil {
-                // Get cached session for zone support
-                let session = sessionStore?.currentSession
-
-                // First pass: try strict source matching
-                var matchedChannels: [MacChannelStrip] = []
-                for strip in audioEngine.channelStrips {
-                    let channelMatches = strip.midiChannel == 0 || strip.midiChannel == midiChannel
-                    let sourceMatches = strip.midiSourceName == nil || strip.midiSourceName == sourceName
-
-                    if channelMatches && sourceMatches {
-                        matchedChannels.append(strip)
-                    }
-                }
-
-                // Fallback: If no channels matched specific source but have instrument loaded,
-                // route to channels with matching MIDI channel that have instruments (ignore source filter)
-                // This prevents MIDI from being silently dropped due to source name mismatch
-                if matchedChannels.isEmpty {
-                    for strip in audioEngine.channelStrips {
-                        let channelMatches = strip.midiChannel == 0 || strip.midiChannel == midiChannel
-                        let hasInstrument = strip.instrumentInfo != nil
-
-                        if channelMatches && hasInstrument {
-                            matchedChannels.append(strip)
-                        }
-                    }
-                }
-
-                // Collect all notes to send and tracking updates
-                var notesToSend: [(strip: MacChannelStrip, note: UInt8, velocity: UInt8)] = []
-                var trackingUpdates: [(stripId: UUID, notes: [UInt8])] = []
-
-                for strip in matchedChannels {
-                    // Find config for zone support
-                    let config = session?.channels.first { $0.id == strip.id }
-
-                    // Apply keyboard zones
-                    let zoneTransformed: [(note: UInt8, velocity: UInt8)]
-                    if let config = config, !config.keyboardZones.isEmpty {
-                        var results: [(note: UInt8, velocity: UInt8)] = []
-                        for zone in config.keyboardZones {
-                            if let transformed = zone.transform(note: Int(note), velocity: Int(velocity)) {
-                                results.append((UInt8(transformed.note), UInt8(transformed.velocity)))
-                            }
-                        }
-                        zoneTransformed = results.isEmpty ? [] : results
-                    } else {
-                        zoneTransformed = [(note, velocity)]
-                    }
-
-                    guard !zoneTransformed.isEmpty else { continue }
-
-                    var allProcessedNotes: [UInt8] = []
-
-                    for (zoneNote, zoneVelocity) in zoneTransformed {
-                        let processedNotes: [UInt8]
-
-                        // Apply scale filter
-                        if strip.scaleFilterEnabled && isScaleFilterEnabled {
-                            processedNotes = applyScaleFilter(note: zoneNote)
-                        } else {
-                            processedNotes = [zoneNote]
-                        }
-
-                        allProcessedNotes.append(contentsOf: processedNotes)
-
-                        // Collect notes to send
-                        for processedNote in processedNotes {
-                            notesToSend.append((strip, processedNote, zoneVelocity))
-                        }
-                    }
-
-                    trackingUpdates.append((strip.id, allProcessedNotes))
-                }
-                
-                // Thread-safe: update tracking dictionaries
-                noteTrackingLock.lock()
-                if activeNotes[sourceKey] == nil {
-                    activeNotes[sourceKey] = [:]
-                }
-                for (stripId, notes) in trackingUpdates {
-                    activeNotes[sourceKey]?[stripId] = notes
-                }
-                for (strip, processedNote, _) in notesToSend {
-                    let key = outputNoteKey(channelId: strip.id, note: processedNote)
-                    outputNoteRefCount[key, default: 0] += 1
-                }
-                noteTrackingLock.unlock()
-                
-                // Send MIDI outside the lock for low latency
-                for (strip, processedNote, velocity) in notesToSend {
-                    strip.sendMIDI(noteOn: processedNote, velocity: velocity)
-                }
-
-                // Defer non-critical work (throttled to reduce main thread load)
-                let now = Date()
-                let shouldUpdateMessage = now.timeIntervalSince(lastMessageUpdateTime) > 0.1
-                if shouldUpdateMessage {
-                    lastMessageUpdateTime = now
-                    DispatchQueue.main.async { [weak self] in
-                        self?.onSongTrigger?(Int(note), midiChannel, sourceName)
-                        self?.lastReceivedMessage = "\(sourceName ?? "?"): Note \(note) vel \(velocity) ch \(channel + 1)"
-                    }
-                }
-                return
-            }
-        }
-
-        // SLOW PATH: Handle special modes (learn modes, triggers, chord pad)
-        // These are less time-critical since they're configuration operations
-
         // Preset trigger learn mode - capture Note On
-        if let target = presetTriggerLearnTarget {
+        if let target = routing.presetTriggerLearnTarget {
             completePresetTriggerLearn(type: .noteOn, channel: midiChannel, data1: Int(note), data2: Int(velocity), sourceName: sourceName, target: target)
             return
         }
 
         // Song trigger learn mode - capture Note On
-        if let target = songTriggerLearnTarget {
+        if let target = routing.songTriggerLearnTarget {
             completeSongTriggerLearn(type: .noteOn, channel: midiChannel, data1: Int(note), data2: Int(velocity), sourceName: sourceName, target: target)
             return
         }
 
-        // Check for preset trigger mappings
-        if checkPresetTriggers(type: .noteOn, channel: midiChannel, data1: Int(note), data2: Int(velocity), sourceName: sourceName) {
+        // Triggers come before routing: a note that switches sections must not also play
+        if checkPresetTriggers(routing.presetTriggerMappings, type: .noteOn, channel: midiChannel, data1: Int(note), data2: Int(velocity), sourceName: sourceName) {
+            return
+        }
+        if checkSongTriggers(routing.songTriggerMappings, type: .noteOn, channel: midiChannel, data1: Int(note), data2: Int(velocity), sourceName: sourceName) {
             return
         }
 
-        // Check for song trigger mappings
-        if checkSongTriggers(type: .noteOn, channel: midiChannel, data1: Int(note), data2: Int(velocity), sourceName: sourceName) {
-            return
-        }
-
-        if isLearningMode {
+        if routing.isLearningMode {
             DispatchQueue.main.async { [weak self] in
                 self?.onNoteLearn?(Int(note), midiChannel, sourceName)
             }
             return
         }
 
+        let input = NoteLedger.Input(sourceName: sourceName, channel: channel, note: note)
+
         // ChordPad processing
-        if audioEngine != nil,
-           let chordPadSource = chordPadSourceName,
+        if let chordPadSource = routing.chordPadSourceName,
            chordPadSource == sourceName,
-           midiChannel == chordPadChannel,
-           chordMapping.buttonMap[Int(note)] != nil {
-            processChordTrigger(note: note, velocity: velocity, channel: channel, sourceName: sourceName)
+           midiChannel == routing.chordPadChannel,
+           routing.chordMapping.buttonMap[Int(note)] != nil {
+            processChordTrigger(input, velocity: velocity, routing: routing)
             return
         }
 
-        updateLastMessage("\(sourceName ?? "?"): Note \(note) vel \(velocity) ch \(channel + 1)")
-    }
-
-    private func processNoteOff(note: UInt8, channel: UInt8, sourceName: String?) {
-        let midiChannel = Int(channel) + 1
-        if applyControlBindings(
-            messageType: .noteOn,
-            number: Int(note),
-            rawValue: 0,
-            channel: midiChannel,
-            sourceName: sourceName,
-            isRelease: true
-        ) {
-            return
-        }
-
-        guard let audioEngine = audioEngine else { return }
-
-        let sourceHash = sourceName?.hashValue ?? 0
-        let sourceKey = sourceHash ^ (Int(channel) << 8) ^ Int(note)
-
-        // Thread-safe: read and remove from activeNotes atomically
-        noteTrackingLock.lock()
-        guard let channelMappings = activeNotes.removeValue(forKey: sourceKey) else {
-            noteTrackingLock.unlock()
-            return
-        }
-
-        // If freeze is active, move notes to frozenNotes instead of releasing
-        if isFreezeActive {
-            frozenNotes[sourceKey] = channelMappings
-            noteTrackingLock.unlock()
-            return
-        }
-
-        // Collect ref count updates while holding lock
-        var notesToRelease: [(channel: MacChannelStrip, note: UInt8)] = []
-        for (channelId, processedNotes) in channelMappings {
-            if let targetChannel = audioEngine.channelStrips.first(where: { $0.id == channelId }) {
-                for processedNote in processedNotes {
-                    let key = outputNoteKey(channelId: channelId, note: processedNote)
-                    let currentCount = outputNoteRefCount[key, default: 0]
-                    if currentCount <= 1 {
-                        // Last input holding this note - will send Note-Off
-                        outputNoteRefCount.removeValue(forKey: key)
-                        notesToRelease.append((targetChannel, processedNote))
-                    } else {
-                        // Other inputs still holding this note - just decrement
-                        outputNoteRefCount[key] = currentCount - 1
-                    }
+        var notes: [(strip: MacChannelStrip, note: UInt8, velocity: UInt8)] = []
+        for target in targets(in: routing, sourceName: sourceName, midiChannel: midiChannel) {
+            for (zoneNote, zoneVelocity) in Self.applyKeyboardZones(target.zones, note: note, velocity: velocity) {
+                // Apply scale filter
+                let played = target.isScaleFiltered && routing.isScaleFilterEnabled
+                    ? Self.applyScaleFilter(note: zoneNote, routing: routing)
+                    : zoneNote
+                if let played {
+                    notes.append((target.strip, played, zoneVelocity))
                 }
             }
         }
-        noteTrackingLock.unlock()
-        
-        // Send note-offs outside the lock to minimize lock duration
-        for (targetChannel, processedNote) in notesToRelease {
-            targetChannel.sendMIDI(noteOff: processedNote)
+        play(input, notes: notes)
+
+        // Defer non-critical work (throttled to reduce main thread load)
+        let now = Date()
+        if now.timeIntervalSince(lastMessageUpdateTime) > 0.1 {
+            lastMessageUpdateTime = now
+            DispatchQueue.main.async { [weak self] in
+                self?.onSongTrigger?(Int(note), midiChannel, sourceName)
+                self?.lastReceivedMessage = "\(sourceName ?? "?"): Note \(note) vel \(velocity) ch \(channel + 1)"
+            }
+        }
+    }
+
+    /// The notes and velocities a key plays through a channel's keyboard zones
+    private static func applyKeyboardZones(_ zones: [KeyboardZone], note: UInt8, velocity: UInt8) -> [(note: UInt8, velocity: UInt8)] {
+        // If no zones configured, pass through unchanged (full range)
+        guard !zones.isEmpty else { return [(note, velocity)] }
+
+        return zones.compactMap { zone in
+            zone.transform(note: Int(note), velocity: Int(velocity)).map { (UInt8($0.note), UInt8($0.velocity)) }
+        }
+    }
+
+    private func processNoteOff(note: UInt8, channel: UInt8, sourceName: String?) {
+        _ = applyControlBindings(
+            routing.controlBindings,
+            messageType: .noteOn,
+            number: Int(note),
+            rawValue: 0,
+            channel: Int(channel) + 1,
+            sourceName: sourceName,
+            isRelease: true
+        )
+
+        // Always release what the note-on played. If a binding or trigger consumed the
+        // note-on there is nothing recorded, and this does nothing.
+        let input = NoteLedger.Input(sourceName: sourceName, channel: channel, note: note)
+        shared.withLockUnchecked { state in
+            let released = state.ledger.noteOff(input, isFrozen: state.isFreezeActive)
+            Self.sendNoteOffs(released, routing: state.routing)
         }
     }
 
     private func processCC(cc: UInt8, value: UInt8, channel: UInt8, sourceName: String?) {
         let midiChannel = Int(channel) + 1
+        let routing = self.routing
 
-        if isControlBindingLearning {
-            let input = ControlMIDIInput(messageType: .controlChange, number: Int(cc), channel: midiChannel, sourceName: sourceName)
-            isControlBindingLearning = false
-            let completion = onControlBindingInputLearned
-            onControlBindingInputLearned = nil
-            DispatchQueue.main.async { completion?(input) }
+        if routing.isControlBindingLearning {
+            finishControlBindingLearn(ControlMIDIInput(messageType: .controlChange, number: Int(cc), channel: midiChannel, sourceName: sourceName))
             return
         }
 
         if applyControlBindings(
+            routing.controlBindings,
             messageType: .controlChange,
             number: Int(cc),
             rawValue: Int(value),
@@ -1008,29 +1143,29 @@ final class MacMIDIEngine: ObservableObject {
         }
 
         // Preset trigger learn mode - capture CC for preset triggering
-        if let target = presetTriggerLearnTarget {
+        if let target = routing.presetTriggerLearnTarget {
             completePresetTriggerLearn(type: .controlChange, channel: midiChannel, data1: Int(cc), data2: Int(value), sourceName: sourceName, target: target)
             return
         }
 
         // Song trigger learn mode - capture CC for song triggering
-        if let target = songTriggerLearnTarget {
+        if let target = routing.songTriggerLearnTarget {
             completeSongTriggerLearn(type: .controlChange, channel: midiChannel, data1: Int(cc), data2: Int(value), sourceName: sourceName, target: target)
             return
         }
 
         // Check for preset trigger mappings (CC-based triggers)
-        if checkPresetTriggers(type: .controlChange, channel: midiChannel, data1: Int(cc), data2: Int(value), sourceName: sourceName) {
+        if checkPresetTriggers(routing.presetTriggerMappings, type: .controlChange, channel: midiChannel, data1: Int(cc), data2: Int(value), sourceName: sourceName) {
             return
         }
 
         // Check for song trigger mappings (CC-based triggers)
-        if checkSongTriggers(type: .controlChange, channel: midiChannel, data1: Int(cc), data2: Int(value), sourceName: sourceName) {
+        if checkSongTriggers(routing.songTriggerMappings, type: .controlChange, channel: midiChannel, data1: Int(cc), data2: Int(value), sourceName: sourceName) {
             return
         }
 
         // Freeze Learn mode - intercept CC for freeze trigger assignment
-        if isFreezeLearnMode {
+        if routing.isFreezeLearnMode {
             DispatchQueue.main.async { [weak self] in
                 self?.onFreezeLearn?(Int(cc), midiChannel, sourceName)
                 self?.isFreezeLearnMode = false
@@ -1039,23 +1174,23 @@ final class MacMIDIEngine: ObservableObject {
         }
 
         // Check for freeze trigger CC
-        if let triggerCC = freezeTriggerCC, Int(cc) == triggerCC {
-            let channelMatch = freezeTriggerChannel == nil || freezeTriggerChannel == midiChannel
-            let sourceMatch = freezeTriggerSourceName == nil || freezeTriggerSourceName == sourceName
+        if let triggerCC = routing.freezeTriggerCC, Int(cc) == triggerCC {
+            let channelMatch = routing.freezeTriggerChannel == nil || routing.freezeTriggerChannel == midiChannel
+            let sourceMatch = routing.freezeTriggerSourceName == nil || routing.freezeTriggerSourceName == sourceName
 
             if channelMatch && sourceMatch {
-                handleFreezeTrigger(value: value)
+                handleFreezeTrigger(value: value, mode: routing.freezeMode)
                 return  // Don't pass freeze CC to instruments
             }
         }
 
         // MIDI Learn mode - capture CC for fader/pan mapping
-        if let target = learningTarget {
+        if let target = routing.learningTarget {
             completeMIDILearn(cc: Int(cc), channel: midiChannel, sourceName: sourceName, target: target)
             return
         }
 
-        if isCCLearningMode {
+        if routing.isCCLearningMode {
             DispatchQueue.main.async { [weak self] in
                 self?.onCCLearn?(Int(cc), midiChannel, sourceName)
             }
@@ -1064,12 +1199,14 @@ final class MacMIDIEngine: ObservableObject {
 
         // Check for iOS remote control messages on channel 16
         if midiChannel == 16 {
-            handleRemoteControlCC(cc: Int(cc), value: Int(value))
+            DispatchQueue.main.async { [weak self] in
+                self?.handleRemoteControlCC(cc: Int(cc), value: Int(value))
+            }
             return
         }
 
         // Check for learned MIDI mappings
-        if applyMIDIMappings(cc: Int(cc), value: Int(value), channel: midiChannel, sourceName: sourceName) {
+        if applyMIDIMappings(routing.midiMappings, cc: Int(cc), value: Int(value), channel: midiChannel, sourceName: sourceName) {
             // Mapping was applied, don't pass through to channels
             updateLastMessage("\(sourceName ?? "?"): CC \(cc) = \(value) ch \(channel + 1) [mapped]")
             return
@@ -1079,23 +1216,8 @@ final class MacMIDIEngine: ObservableObject {
             self?.onFaderControl?(Int(cc), Int(value), midiChannel, sourceName)
         }
 
-        guard let audioEngine = audioEngine else { return }
-
-        // First try strict source matching
-        var targetChannels = audioEngine.channelStrips.filter { strip in
-            channelAcceptsMIDI(strip, sourceName: sourceName, midiChannel: midiChannel)
-        }
-
-        // Fallback: if no strict match, route to channels with instruments that match MIDI channel
-        if targetChannels.isEmpty {
-            targetChannels = audioEngine.channelStrips.filter { strip in
-                let channelMatches = strip.midiChannel == 0 || strip.midiChannel == midiChannel
-                return channelMatches && strip.instrumentInfo != nil
-            }
-        }
-
-        for targetChannel in targetChannels {
-            targetChannel.sendMIDI(controlChange: cc, value: value)
+        for target in targets(in: routing, sourceName: sourceName, midiChannel: midiChannel) {
+            target.strip.sendMIDI(controlChange: cc, value: value)
         }
 
         updateLastMessage("\(sourceName ?? "?"): CC \(cc) = \(value) ch \(channel + 1)")
@@ -1104,6 +1226,7 @@ final class MacMIDIEngine: ObservableObject {
     // MARK: - Unified Control Binding Execution
 
     private func applyControlBindings(
+        _ controlBindings: [ControlBinding],
         messageType: ControlMIDIMessageType,
         number: Int,
         rawValue: Int,
@@ -1208,13 +1331,27 @@ final class MacMIDIEngine: ObservableObject {
                 if value >= 0.5 {
                     windowManager.openEffectEditor(for: channel, effectIndex: effectIndex, channelName: sessionStore.currentSession.channels[channelIndex].name)
                 } else {
-                    windowManager.hideWindow(id: "effect-\(channel.id)-\(effectIndex)")
+                    if let windowId = channel.effectWindowId(at: effectIndex) {
+                        windowManager.hideWindow(id: windowId)
+                    }
                 }
             }
         }
     }
 
     // MARK: - MIDI Learn
+
+    // Learning finishes on the main thread. The checks there also ignore further messages
+    // that arrived before the learn mode was switched off.
+
+    private func finishControlBindingLearn(_ input: ControlMIDIInput) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isControlBindingLearning else { return }
+            let completion = self.onControlBindingInputLearned
+            self.cancelControlBindingLearn()
+            completion?(input)
+        }
+    }
 
     /// Start learning a MIDI CC for the specified target
     func startMIDILearn(for target: MIDILearnTarget) {
@@ -1240,28 +1377,25 @@ final class MacMIDIEngine: ObservableObject {
             displayName: target.displayName
         )
 
-        // Store mapping
-        if !midiMappings.contains(where: { $0.id == mapping.id }) {
-            midiMappings.append(mapping)
-        }
-
-        // Notify via callback
         DispatchQueue.main.async { [weak self] in
-            self?.onMappingLearned?(mapping)
-            self?.learningTarget = nil
+            guard let self, self.learningTarget == target else { return }
+            self.learningTarget = nil
+
+            // Learning a control again replaces what it did before
+            self.midiMappings.removeAll {
+                $0.cc == mapping.cc && $0.channel == mapping.channel && $0.sourceName == mapping.sourceName
+            }
+            self.midiMappings.append(mapping)
+            self.sessionStore?.addMIDIMapping(mapping)
+            self.onMappingLearned?(mapping)
+
+            print("MacMIDIEngine: Learned CC \(cc) ch\(channel) → '\(target.displayName)'")
         }
-
-        // Save to session
-        sessionStore?.addMIDIMapping(mapping)
-
-        print("MacMIDIEngine: Learned CC \(cc) ch\(channel) → '\(target.displayName)'")
     }
 
     /// Apply learned MIDI mappings to incoming CC
     /// Returns true if a mapping was found and applied
-    private func applyMIDIMappings(cc: Int, value: Int, channel: Int, sourceName: String?) -> Bool {
-        guard let audioEngine = audioEngine else { return false }
-
+    private func applyMIDIMappings(_ midiMappings: [MIDICCMapping], cc: Int, value: Int, channel: Int, sourceName: String?) -> Bool {
         // Find matching mappings
         let matchingMappings = midiMappings.filter { mapping in
             mapping.cc == cc &&
@@ -1271,60 +1405,46 @@ final class MacMIDIEngine: ObservableObject {
 
         guard !matchingMappings.isEmpty else { return false }
 
-        let normalizedValue = Float(value) / 127.0
+        DispatchQueue.main.async { [weak self] in
+            guard let audioEngine = self?.audioEngine else { return }
+            let normalizedValue = Float(value) / 127.0
 
-        for mapping in matchingMappings {
-            switch mapping.target {
-            case .channelVolume:
-                if let channelId = mapping.targetChannelId,
-                   let channel = audioEngine.channelStrips.first(where: { $0.id == channelId }) {
-                    DispatchQueue.main.async {
-                        channel.volume = normalizedValue
-                    }
-                }
+            for mapping in matchingMappings {
+                let strip = audioEngine.channelStrips.first { $0.id == mapping.targetChannelId }
 
-            case .channelPan:
-                if let channelId = mapping.targetChannelId,
-                   let channel = audioEngine.channelStrips.first(where: { $0.id == channelId }) {
+                switch mapping.target {
+                case .channelVolume:
+                    strip?.volume = normalizedValue
+
+                case .channelPan:
                     // Pan: 0 = left (-1), 64 = center (0), 127 = right (1)
-                    let pan = (normalizedValue * 2.0) - 1.0
-                    DispatchQueue.main.async {
-                        channel.pan = pan
-                    }
-                }
+                    strip?.pan = (normalizedValue * 2.0) - 1.0
 
-            case .channelMute:
-                if let channelId = mapping.targetChannelId,
-                   let channel = audioEngine.channelStrips.first(where: { $0.id == channelId }) {
+                case .channelMute:
                     // Toggle on any non-zero value, or use threshold
-                    let muted = value > 63
-                    DispatchQueue.main.async {
-                        channel.isMuted = muted
-                    }
-                }
+                    strip?.isMuted = value > 63
 
-            case .masterVolume:
-                DispatchQueue.main.async {
+                case .masterVolume:
                     audioEngine.masterVolume = normalizedValue
-                }
 
-            case .pluginParameter:
-                // TODO: Implement plugin parameter control
-                // Requires access to AU parameters via AudioUnit API
-                break
+                case .pluginParameter:
+                    // TODO: Implement plugin parameter control
+                    // Requires access to AU parameters via AudioUnit API
+                    break
+                }
             }
         }
 
         return true
     }
 
-    /// Load mappings from session (call when session changes)
+    /// Load every mapping and trigger from a session (call when session changes)
     func loadMappings(from session: MacSession) {
-        DispatchQueue.main.async { [weak self] in
-            self?.midiMappings = session.midiMappings
-            self?.controlBindings = session.controlBindings ?? []
-        }
-        print("MacMIDIEngine: Loaded \(session.midiMappings.count) legacy mappings and \(session.controlBindings?.count ?? 0) control bindings")
+        midiMappings = session.midiMappings
+        controlBindings = session.controlBindings ?? []
+        presetTriggerMappings = session.presetTriggerMappings
+        songTriggerMappings = session.songTriggerMappings
+        print("MacMIDIEngine: Loaded \(midiMappings.count) legacy mappings, \(controlBindings.count) control bindings, \(presetTriggerMappings.count) preset triggers and \(songTriggerMappings.count) song triggers")
     }
 
     /// Remove a specific mapping
@@ -1359,24 +1479,24 @@ final class MacMIDIEngine: ObservableObject {
             displayName: target.presetName
         )
 
-        // Store mapping
-        if !presetTriggerMappings.contains(where: { $0.id == mapping.id }) {
-            presetTriggerMappings.append(mapping)
-        }
-
-        // Notify and save
         DispatchQueue.main.async { [weak self] in
-            self?.onPresetTriggerLearned?(mapping)
-            self?.presetTriggerLearnTarget = nil
-        }
+            guard let self, self.presetTriggerLearnTarget == target else { return }
+            self.presetTriggerLearnTarget = nil
 
-        sessionStore?.addPresetTriggerMapping(mapping)
-        print("MacMIDIEngine: Learned \(type.rawValue) \(data1) ch\(channel) → preset '\(target.presetName)'")
+            self.presetTriggerMappings.removeAll {
+                $0.triggerType == type && $0.data1 == data1 && $0.channel == channel && $0.sourceName == sourceName
+            }
+            self.presetTriggerMappings.append(mapping)
+            self.sessionStore?.addPresetTriggerMapping(mapping)
+            self.onPresetTriggerLearned?(mapping)
+
+            print("MacMIDIEngine: Learned \(type.rawValue) \(data1) ch\(channel) → preset '\(target.presetName)'")
+        }
     }
 
     /// Check for matching preset trigger and fire if found
     /// Returns true if a trigger was matched
-    private func checkPresetTriggers(type: PresetTriggerType, channel: Int, data1: Int, data2: Int, sourceName: String?) -> Bool {
+    private func checkPresetTriggers(_ presetTriggerMappings: [PresetTriggerMapping], type: PresetTriggerType, channel: Int, data1: Int, data2: Int, sourceName: String?) -> Bool {
         guard let mapping = presetTriggerMappings.first(where: { $0.matches(type: type, channel: channel, data1: data1, data2: data2, sourceName: sourceName) }) else {
             return false
         }
@@ -1426,24 +1546,24 @@ final class MacMIDIEngine: ObservableObject {
             displayName: displayName
         )
 
-        // Store mapping
-        if !songTriggerMappings.contains(where: { $0.id == mapping.id }) {
-            songTriggerMappings.append(mapping)
-        }
-
-        // Notify and save
         DispatchQueue.main.async { [weak self] in
-            self?.onSongTriggerLearned?(mapping)
-            self?.songTriggerLearnTarget = nil
-        }
+            guard let self, self.songTriggerLearnTarget == target else { return }
+            self.songTriggerLearnTarget = nil
 
-        sessionStore?.addSongTriggerMapping(mapping)
-        print("MacMIDIEngine: Learned \(type.rawValue) \(data1) ch\(channel) → song '\(displayName)'")
+            self.songTriggerMappings.removeAll {
+                $0.triggerType == type && $0.data1 == data1 && $0.channel == channel && $0.sourceName == sourceName
+            }
+            self.songTriggerMappings.append(mapping)
+            self.sessionStore?.addSongTriggerMapping(mapping)
+            self.onSongTriggerLearned?(mapping)
+
+            print("MacMIDIEngine: Learned \(type.rawValue) \(data1) ch\(channel) → song '\(displayName)'")
+        }
     }
 
     /// Check for matching song trigger and fire if found
     /// Returns true if a trigger was matched
-    private func checkSongTriggers(type: PresetTriggerType, channel: Int, data1: Int, data2: Int, sourceName: String?) -> Bool {
+    private func checkSongTriggers(_ songTriggerMappings: [SongTriggerMapping], type: PresetTriggerType, channel: Int, data1: Int, data2: Int, sourceName: String?) -> Bool {
         guard let mapping = songTriggerMappings.first(where: { $0.matches(type: type, channel: channel, data1: data1, data2: data2, sourceName: sourceName) }) else {
             return false
         }
@@ -1454,22 +1574,6 @@ final class MacMIDIEngine: ObservableObject {
 
         print("MacMIDIEngine: Song trigger matched → \(mapping.displayName)")
         return true
-    }
-
-    /// Load preset trigger mappings from session
-    func loadPresetTriggerMappings(from session: MacSession) {
-        DispatchQueue.main.async { [weak self] in
-            self?.presetTriggerMappings = session.presetTriggerMappings
-        }
-        print("MacMIDIEngine: Loaded \(session.presetTriggerMappings.count) preset trigger mappings")
-    }
-
-    /// Load song trigger mappings from session
-    func loadSongTriggerMappings(from session: MacSession) {
-        DispatchQueue.main.async { [weak self] in
-            self?.songTriggerMappings = session.songTriggerMappings
-        }
-        print("MacMIDIEngine: Loaded \(session.songTriggerMappings.count) song trigger mappings")
     }
 
     /// Remove a preset trigger mapping
@@ -1486,22 +1590,24 @@ final class MacMIDIEngine: ObservableObject {
 
     private func processProgramChange(program: UInt8, channel: UInt8, sourceName: String?) {
         let midiChannel = Int(channel) + 1
+        let routing = self.routing
 
         // Preset trigger learn mode - capture Program Change
-        if let target = presetTriggerLearnTarget {
+        if let target = routing.presetTriggerLearnTarget {
             completePresetTriggerLearn(type: .programChange, channel: midiChannel, data1: Int(program), data2: 0, sourceName: sourceName, target: target)
             return
         }
 
         // Song trigger learn mode - capture Program Change
-        if let target = songTriggerLearnTarget {
+        if let target = routing.songTriggerLearnTarget {
             completeSongTriggerLearn(type: .programChange, channel: midiChannel, data1: Int(program), data2: 0, sourceName: sourceName, target: target)
             return
         }
 
         // Check for song trigger mappings (PC-based triggers)
-        if checkSongTriggers(type: .programChange, channel: midiChannel, data1: Int(program), data2: 0, sourceName: sourceName) {
+        if checkSongTriggers(routing.songTriggerMappings, type: .programChange, channel: midiChannel, data1: Int(program), data2: 0, sourceName: sourceName) {
             // Song trigger matched, but still process iOS remote below if on channel 16
+            guard midiChannel == 16 else { return }
         }
 
         // iOS remote preset change on channel 16
@@ -1514,14 +1620,14 @@ final class MacMIDIEngine: ObservableObject {
         }
 
         // Check for learned preset trigger mappings first
-        if checkPresetTriggers(type: .programChange, channel: midiChannel, data1: Int(program), data2: 0, sourceName: sourceName) {
+        if checkPresetTriggers(routing.presetTriggerMappings, type: .programChange, channel: midiChannel, data1: Int(program), data2: 0, sourceName: sourceName) {
             return
         }
 
         // Legacy: External MIDI controller preset trigger (simple channel-based)
-        if isExternalPresetTriggerEnabled && midiChannel == externalPresetTriggerChannel {
+        if routing.isExternalPresetTriggerEnabled && midiChannel == routing.externalPresetTriggerChannel {
             // Check source filter if configured
-            if let requiredSource = externalPresetTriggerSource {
+            if let requiredSource = routing.externalPresetTriggerSource {
                 guard sourceName == requiredSource else { return }
             }
 
@@ -1533,25 +1639,8 @@ final class MacMIDIEngine: ObservableObject {
     }
 
     private func processPitchBend(lsb: UInt8, msb: UInt8, channel: UInt8, sourceName: String?) {
-        guard let audioEngine = audioEngine else { return }
-
-        let midiChannel = Int(channel) + 1
-
-        // First try strict source matching
-        var targetChannels = audioEngine.channelStrips.filter { strip in
-            channelAcceptsMIDI(strip, sourceName: sourceName, midiChannel: midiChannel)
-        }
-
-        // Fallback: if no strict match, route to channels with instruments that match MIDI channel
-        if targetChannels.isEmpty {
-            targetChannels = audioEngine.channelStrips.filter { strip in
-                let channelMatches = strip.midiChannel == 0 || strip.midiChannel == midiChannel
-                return channelMatches && strip.instrumentInfo != nil
-            }
-        }
-
-        for targetChannel in targetChannels {
-            targetChannel.sendMIDI(pitchBend: lsb, msb: msb)
+        for target in targets(in: routing, sourceName: sourceName, midiChannel: Int(channel) + 1) {
+            target.strip.sendMIDI(pitchBend: lsb, msb: msb)
         }
     }
 
@@ -1728,53 +1817,31 @@ final class MacMIDIEngine: ObservableObject {
 
     // MARK: - Scale Filtering
 
-    private func applyScaleFilter(note: UInt8) -> [UInt8] {
-        switch filterMode {
+    /// The note to play, or nil when the filter blocks it
+    private static func applyScaleFilter(note: UInt8, routing: MIDIRouting) -> UInt8? {
+        switch routing.filterMode {
         case .block:
-            if ScaleEngine.isInScale(note: note, root: currentRootNote, scale: currentScaleType) {
-                return [note]
-            }
-            return []
+            return ScaleEngine.isInScale(note: note, root: routing.rootNote, scale: routing.scaleType) ? note : nil
         case .snap:
-            let snapped = ScaleEngine.snapToScale(note: note, root: currentRootNote, scale: currentScaleType)
-            return [snapped]
+            return ScaleEngine.snapToScale(note: note, root: routing.rootNote, scale: routing.scaleType)
         }
     }
 
     // MARK: - Chord Triggering
 
-    private func processChordTrigger(note: UInt8, velocity: UInt8, channel: UInt8, sourceName: String?) {
-        guard let audioEngine = audioEngine else { return }
-
+    private func processChordTrigger(_ input: NoteLedger.Input, velocity: UInt8, routing: MIDIRouting) {
         guard let chordNotes = ChordEngine.processChordTrigger(
-            inputNote: note,
-            mapping: chordMapping,
-            rootNote: currentRootNote,
-            scaleType: currentScaleType,
-            baseOctave: chordMapping.baseOctave
+            inputNote: input.note,
+            mapping: routing.chordMapping,
+            rootNote: routing.rootNote,
+            scaleType: routing.scaleType,
+            baseOctave: routing.chordMapping.baseOctave
         ) else { return }
 
-        let targetChannels = audioEngine.channelStrips.filter { $0.isChordPadTarget }
-
-        let sourceHash = sourceName?.hashValue ?? 0
-        let sourceKey = sourceHash ^ (Int(channel) << 8) ^ Int(note)
-
-        // Thread-safe: update tracking dictionaries
-        noteTrackingLock.lock()
-        if activeNotes[sourceKey] == nil {
-            activeNotes[sourceKey] = [:]
-        }
-        for targetChannel in targetChannels {
-            activeNotes[sourceKey]?[targetChannel.id] = chordNotes
-        }
-        noteTrackingLock.unlock()
-
-        // Send MIDI outside the lock
-        for targetChannel in targetChannels {
-            for chordNote in chordNotes {
-                targetChannel.sendMIDI(noteOn: chordNote, velocity: velocity)
-            }
-        }
+        let targets = routing.channels.filter(\.isChordPadTarget)
+        play(input, notes: targets.flatMap { target in
+            chordNotes.map { (target.strip, $0, velocity) }
+        })
 
         updateLastMessage("Chord: \(chordNotes.map { String($0) }.joined(separator: ","))")
     }
@@ -1789,98 +1856,52 @@ final class MacMIDIEngine: ObservableObject {
 
     // MARK: - Freeze/Hold
 
-    private func handleFreezeTrigger(value: UInt8) {
-        // Use lock to ensure freeze state is read/written atomically with note tracking
-        noteTrackingLock.lock()
-        let wasActive = isFreezeActive
-        let shouldRelease: Bool
-        
-        switch freezeMode {
-        case .sustain:
-            // Sustain mode: active while pedal pressed (value > 63)
-            let nowActive = value > 63
-            shouldRelease = wasActive && !nowActive
-            // Update freeze state synchronously within lock for correct MIDI processing
-            isFreezeActive = nowActive
-        case .toggle:
-            // Toggle mode: latch on/off with each press (only on press, not release)
-            if value > 63 {
-                isFreezeActive.toggle()
-                shouldRelease = wasActive && !isFreezeActive
-            } else {
-                shouldRelease = false
+    private func handleFreezeTrigger(value: UInt8, mode: FreezeMode) {
+        updateFreeze { isActive in
+            switch mode {
+            case .sustain:
+                // Sustain mode: active while pedal pressed (value > 63)
+                return value > 63
+            case .toggle:
+                // Toggle mode: latch on/off with each press (only on press, not release)
+                return value > 63 ? !isActive : isActive
             }
         }
-        noteTrackingLock.unlock()
-        
+    }
+
+    /// Change the freeze state, letting go of frozen notes when it ends
+    private func updateFreeze(_ change: (Bool) -> Bool) {
+        shared.withLockUnchecked { state in
+            state.isFreezeActive = change(state.isFreezeActive)
+            if !state.isFreezeActive {
+                Self.sendNoteOffs(state.ledger.releaseFrozen(), routing: state.routing)
+            }
+        }
+
         // Update published property on main thread for UI
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+            guard let self else { return }
             // Re-read current state (may have changed since lock released)
-            _ = self.isFreezeActive  // Force publish update
-        }
-        
-        if shouldRelease {
-            releaseFrozenNotes()
+            self.isFreezeActive = self.shared.withLockUnchecked { $0.isFreezeActive }
         }
     }
 
     /// Release all frozen notes by sending note-off to their target channels (smooth off)
     func releaseFrozenNotes() {
-        guard let audioEngine = audioEngine else { return }
-
-        // Thread-safe: copy and clear frozen notes, and reconcile refcounts
-        noteTrackingLock.lock()
-        let notesToRelease = frozenNotes
-        frozenNotes.removeAll()
-        
-        // Collect notes that actually need note-off (refcount reaches 0)
-        var actualNotesToRelease: [(channel: MacChannelStrip, note: UInt8)] = []
-        for (_, channelMappings) in notesToRelease {
-            for (channelId, processedNotes) in channelMappings {
-                if let targetChannel = audioEngine.channelStrips.first(where: { $0.id == channelId }) {
-                    for note in processedNotes {
-                        let key = outputNoteKey(channelId: channelId, note: note)
-                        let currentCount = outputNoteRefCount[key, default: 0]
-                        if currentCount <= 1 {
-                            // Last holder - send note-off
-                            outputNoteRefCount.removeValue(forKey: key)
-                            actualNotesToRelease.append((targetChannel, note))
-                        } else {
-                            // Other inputs still holding this note - just decrement
-                            outputNoteRefCount[key] = currentCount - 1
-                        }
-                    }
-                } else {
-                    // Channel strip no longer exists - clean up refcounts anyway
-                    for note in processedNotes {
-                        let key = outputNoteKey(channelId: channelId, note: note)
-                        let currentCount = outputNoteRefCount[key, default: 0]
-                        if currentCount <= 1 {
-                            outputNoteRefCount.removeValue(forKey: key)
-                        } else {
-                            outputNoteRefCount[key] = currentCount - 1
-                        }
-                    }
-                }
-            }
-        }
-        noteTrackingLock.unlock()
-
-        // Send note-offs outside the lock
-        for (targetChannel, note) in actualNotesToRelease {
-            targetChannel.sendMIDI(noteOff: note)
+        shared.withLockUnchecked { state in
+            Self.sendNoteOffs(state.ledger.releaseFrozen(), routing: state.routing)
         }
     }
 
     /// Manually toggle freeze state (for UI button)
     func toggleFreeze() {
-        DispatchQueue.main.async { [weak self] in
-            self?.isFreezeActive.toggle()
-            if !(self?.isFreezeActive ?? true) {
-                self?.releaseFrozenNotes()
-            }
-        }
+        updateFreeze { !$0 }
+    }
+
+    /// Forget all held notes and end freeze, after panic or when the show is replaced
+    func resetNotes() {
+        releaseAllActiveNotes()
+        updateFreeze { _ in false }
     }
 
     /// Clear freeze trigger mapping
@@ -1892,28 +1913,14 @@ final class MacMIDIEngine: ObservableObject {
 
     /// Release all active notes (for preset switching)
     func releaseAllActiveNotes() {
-        guard let audioEngine = audioEngine else { return }
-
-        // Thread-safe: copy and clear active notes
-        noteTrackingLock.lock()
-        let notesToRelease = activeNotes
-        activeNotes.removeAll()
-        outputNoteRefCount.removeAll()
-        noteTrackingLock.unlock()
-
-        // Send note-offs outside the lock
-        for (_, channelMappings) in notesToRelease {
-            for (channelId, processedNotes) in channelMappings {
-                if let targetChannel = audioEngine.channelStrips.first(where: { $0.id == channelId }) {
-                    for note in processedNotes {
-                        targetChannel.sendMIDI(noteOff: note)
-                    }
-                }
-            }
+        shared.withLockUnchecked { state in
+            Self.sendNoteOffs(state.ledger.releaseAll(), routing: state.routing)
         }
+    }
 
-        // Also release frozen notes
-        releaseFrozenNotes()
+    /// True when no note is being tracked as held
+    var isNoteLedgerEmpty: Bool {
+        shared.withLockUnchecked { $0.ledger.isEmpty }
     }
 
     // MARK: - Helpers

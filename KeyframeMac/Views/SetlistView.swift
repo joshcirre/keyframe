@@ -330,27 +330,10 @@ struct SetlistView: View {
         }
 
         // Apply channel states with spillover support
-        // Match by UUID first, fall back to index for rebuild compatibility
-        let spilloverEnabled = sessionStore.currentSession.spilloverEnabled
-        for (index, channelState) in preset.channelStates.enumerated() {
-            let channel: MacChannelStrip?
-            if let match = audioEngine.channelStrips.first(where: { $0.id == channelState.channelId }) {
-                channel = match
-            } else if index < audioEngine.channelStrips.count {
-                channel = audioEngine.channelStrips[index]
-            } else {
-                channel = nil
-            }
-            if let channel = channel {
-                channel.applyStateWithSpillover(
-                    volume: channelState.volume,
-                    pan: channelState.pan,
-                    mute: channelState.isMuted,
-                    spilloverEnabled: spilloverEnabled
-                )
-                channel.isSoloed = channelState.isSoloed
-            }
-        }
+        audioEngine.applyChannelStates(
+            preset.channelStates,
+            spilloverEnabled: sessionStore.currentSession.spilloverEnabled
+        )
 
         // Send external MIDI messages
         midiEngine.sendExternalMIDIMessages(preset.externalMIDIMessages)
@@ -359,7 +342,7 @@ struct SetlistView: View {
         if let backingTrack = preset.backingTrack, backingTrack.autoStart {
             audioEngine.loadAndPlayBackingTrack(backingTrack)
         } else {
-            audioEngine.stopBackingTrack()
+            audioEngine.unloadBackingTrack()
         }
 
         print("SetlistView: Activated preset '\(preset.name)'")

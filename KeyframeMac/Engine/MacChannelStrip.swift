@@ -2,6 +2,7 @@ import AVFoundation
 import AudioToolbox
 import AppKit
 import CoreAudioKit
+import os
 
 struct MacAUParameterInfo: Identifiable, Equatable {
     let address: AUParameterAddress
@@ -15,47 +16,97 @@ struct MacAUParameterInfo: Identifiable, Equatable {
     var id: String { keyPath }
 }
 
+/// Creates audio units. Replaceable so tests can control when and whether loads finish.
+typealias MacAudioUnitLoader = (AudioComponentDescription, @escaping (AVAudioUnit?, Error?) -> Void) -> Void
+
+enum MacPluginLoadError: LocalizedError {
+    case engineUnavailable
+    case missingAudioUnit
+    case tooManyEffects
+    /// The channel, plugin or show was replaced while the plugin was loading
+    case superseded
+
+    var errorDescription: String? {
+        switch self {
+        case .engineUnavailable: return "Engine not available"
+        case .missingAudioUnit: return "The plugin could not be created"
+        case .tooManyEffects: return "Maximum effects reached"
+        case .superseded: return "The plugin is no longer needed"
+        }
+    }
+}
+
+/// One position in the effects chain. It exists whether or not its plugin could be loaded,
+/// so slot order always matches the configured order.
+struct MacEffectSlot: Identifiable {
+    /// The id of the plugin's configuration
+    let id: UUID
+    let info: MacAUInfo
+    fileprivate(set) var unit: AVAudioUnit?
+    /// The saved state could not be read, so it must not be replaced by the live state
+    fileprivate(set) var keepsSavedState = false
+}
+
 /// Represents a single channel strip with instrument, effects, and mixing controls
 /// Adapted from iOS ChannelStrip, using AppKit for plugin UI hosting
 final class MacChannelStrip: ObservableObject, Identifiable {
 
     // MARK: - Properties
 
-    let id = UUID()
+    /// The id of this channel's configuration, stable across launches
+    let id: UUID
     var index: Int
     var name: String
-    @Published var kind: MacChannelKind = .instrument
+    @Published private(set) var kind: MacChannelKind
 
     // MARK: - Audio Nodes
 
     private weak var engine: AVAudioEngine?
     private let mixer = AVAudioMixerNode()
-    private var audioInputNode: AVAudioNode?
+
+    /// Where the audio engine delivers the hardware input for an audio channel.
+    /// Only MacAudioEngine connects the shared input node.
+    private(set) var audioInputDestination: AVAudioMixerNode?
+
+    private let loadAudioUnit: MacAudioUnitLoader
 
     /// The instrument AU (synthesizer/sampler)
     private(set) var instrument: AVAudioUnit? {
-        didSet { objectWillChange.send() }
+        didSet {
+            live.withLockUnchecked { $0.instrument = instrument }
+            objectWillChange.send()
+        }
     }
-    var instrumentInfo: MacAUInfo?
+    private(set) var instrumentInfo: MacAUInfo? {
+        didSet { onRoutingChanged?() }
+    }
+    private var instrumentKeepsSavedState = false
 
     /// Insert effects chain (up to 4)
-    private(set) var effects: [AVAudioUnit] = [] {
-        didSet { objectWillChange.send() }
-    }
-    var effectInfos: [MacAUInfo] = []
+    @Published private(set) var effectSlots: [MacEffectSlot] = []
     let maxEffects = 4
     private var effectParameterCache: [String: AUParameter] = [:]
 
+    /// Changes whenever a pending instrument load should no longer take effect
+    private var instrumentLoadToken = UUID()
+    private var isRemoved = false
+
     /// Output node for connecting to master
     var outputNode: AVAudioMixerNode { mixer }
+
+    // MARK: - Engine Callbacks
+
+    /// The chain was rebuilt, so the connection to master may need repair
+    var onChainRebuilt: (() -> Void)?
+    var onSoloChanged: (() -> Void)?
+    /// Something that decides which MIDI reaches this channel changed
+    var onRoutingChanged: (() -> Void)?
 
     // MARK: - Channel Controls
 
     @Published var volume: Float = 1.0 {
         didSet {
-            if !isMuted {
-                mixer.outputVolume = pow(volume, 2.2)
-            }
+            applyGain()
             if oldValue != volume { onMixerStateChanged?() }
         }
     }
@@ -69,42 +120,74 @@ final class MacChannelStrip: ObservableObject, Identifiable {
 
     @Published var isMuted: Bool = false {
         didSet {
-            mixer.outputVolume = isMuted ? 0 : pow(volume, 2.2)
+            applyGain()
             if oldValue != isMuted { onMixerStateChanged?() }
         }
     }
 
-    @Published var isSoloed: Bool = false
+    @Published var isSoloed: Bool = false {
+        didSet { if oldValue != isSoloed { onSoloChanged?() } }
+    }
+
+    /// Set by the audio engine while other channels are soloed and this one is not
+    var isSilencedBySolo = false {
+        didSet { applyGain() }
+    }
+
+    /// The only place that decides how loud a channel is
+    static func effectiveGain(volume: Float, isMuted: Bool, isSilencedBySolo: Bool) -> Float {
+        isMuted || isSilencedBySolo ? 0 : pow(volume, 2.2)
+    }
+
+    private func applyGain() {
+        mixer.outputVolume = Self.effectiveGain(volume: volume, isMuted: isMuted, isSilencedBySolo: isSilencedBySolo)
+    }
+
     var onMixerStateChanged: (() -> Void)?
 
     // MARK: - MIDI Settings
 
-    @Published var midiChannel: Int = 0  // 0 = omni
-    @Published var midiSourceName: String? = nil
-    @Published var scaleFilterEnabled: Bool = false
-    @Published var isChordPadTarget: Bool = false
+    @Published var midiChannel: Int = 0 {  // 0 = omni
+        didSet { onRoutingChanged?() }
+    }
+    @Published var midiSourceName: String? = nil {
+        didSet { onRoutingChanged?() }
+    }
+    @Published var scaleFilterEnabled: Bool = false {
+        didSet { onRoutingChanged?() }
+    }
+    @Published var isChordPadTarget: Bool = false {
+        didSet { onRoutingChanged?() }
+    }
 
     // MARK: - Spillover (smooth preset transitions)
 
-    /// Set of currently active (held) MIDI notes
-    private(set) var activeNotes: Set<UInt8> = []
+    /// State shared between the main thread and the MIDI thread
+    private struct LiveState {
+        var instrument: AVAudioUnit?
 
-    /// Pending volume to apply when all notes release
-    var pendingVolume: Float?
+        /// Set of currently active (held) MIDI notes
+        var activeNotes: Set<UInt8> = []
 
-    /// Pending mute state to apply when all notes release
-    var pendingMute: Bool?
+        /// Changes to apply when all notes release
+        var pendingVolume: Float?
+        var pendingMute: Bool?
+        var pendingPan: Float?
 
-    /// Pending pan to apply when all notes release
-    var pendingPan: Float?
+        var hasPendingChanges: Bool {
+            pendingVolume != nil || pendingMute != nil || pendingPan != nil
+        }
+    }
+
+    private let live = OSAllocatedUnfairLock(uncheckedState: LiveState())
+
+    var activeNotes: Set<UInt8> { live.withLockUnchecked { $0.activeNotes } }
 
     /// Check if this channel has notes being held
     var hasActiveNotes: Bool { !activeNotes.isEmpty }
 
     /// Check if there are pending state changes
-    var hasPendingChanges: Bool {
-        pendingVolume != nil || pendingMute != nil || pendingPan != nil
-    }
+    var hasPendingChanges: Bool { live.withLockUnchecked { $0.hasPendingChanges } }
 
     // MARK: - Metering
 
@@ -116,7 +199,8 @@ final class MacChannelStrip: ObservableObject, Identifiable {
     // MARK: - State
 
     var isInstrumentLoaded: Bool { instrument != nil }
-    @Published private(set) var isLoading: Bool = false
+    @Published private var loadsInFlight = 0
+    var isLoading: Bool { loadsInFlight > 0 }
 
     // MARK: - Host Musical Context
 
@@ -125,19 +209,32 @@ final class MacChannelStrip: ObservableObject, Identifiable {
 
     // MARK: - Initialization
 
-    init(engine: AVAudioEngine, index: Int) {
+    init(
+        engine: AVAudioEngine,
+        index: Int,
+        id: UUID = UUID(),
+        kind: MacChannelKind = .instrument,
+        loader: @escaping MacAudioUnitLoader = MacChannelStrip.systemLoader
+    ) {
         self.engine = engine
         self.index = index
+        self.id = id
+        self.kind = kind
+        self.loadAudioUnit = loader
         self.name = "Channel \(index + 1)"
 
         setupMixer()
+    }
+
+    static let systemLoader: MacAudioUnitLoader = { description, completion in
+        AVAudioUnit.instantiate(with: description, options: [], completionHandler: completion)
     }
 
     private func setupMixer() {
         guard let engine = engine else { return }
 
         engine.attach(mixer)
-        mixer.outputVolume = volume
+        applyGain()
         mixer.pan = pan
 
         // NOTE: Metering tap is installed lazily when instrument is loaded
@@ -210,67 +307,111 @@ final class MacChannelStrip: ObservableObject, Identifiable {
         pendingPeakLevel = db.isFinite ? db : -60
     }
 
-    // MARK: - Instrument Loading
+    // MARK: - Plugin Loading
 
-    func loadInstrument(_ description: AudioComponentDescription, completion: @escaping (Bool, Error?) -> Void) {
-        guard let engine = engine else {
-            print("MacChannelStrip \(index): loadInstrument failed - no engine")
-            completion(false, NSError(domain: "MacChannelStrip", code: 1, userInfo: [NSLocalizedDescriptionKey: "Engine not available"]))
-            return
-        }
-
-        print("MacChannelStrip \(index): Loading instrument type=\(description.componentType) subtype=\(description.componentSubType)")
-        isLoading = true
-        unloadInstrument()
-
-        AVAudioUnit.instantiate(with: description, options: []) { [weak self] audioUnit, error in
-            guard let self = self else {
-                print("MacChannelStrip: loadInstrument - self was deallocated")
-                return
-            }
-
+    /// Create an audio unit and return on the main thread.
+    private func instantiate(_ description: AudioComponentDescription, completion: @escaping (Result<AVAudioUnit, Error>) -> Void) {
+        loadsInFlight += 1
+        loadAudioUnit(description) { [weak self] audioUnit, error in
             DispatchQueue.main.async {
-                self.isLoading = false
-
-                if let error = error {
-                    print("MacChannelStrip \(self.index): Failed to load instrument: \(error)")
-                    completion(false, error)
-                    return
-                }
-
-                guard let audioUnit = audioUnit else {
-                    print("MacChannelStrip \(self.index): Instrument AudioUnit is nil")
-                    completion(false, NSError(domain: "MacChannelStrip", code: 2, userInfo: [NSLocalizedDescriptionKey: "AudioUnit is nil"]))
-                    return
-                }
-
-                self.instrument = audioUnit
-                engine.attach(audioUnit)
-                print("MacChannelStrip \(self.index): Attached instrument to engine")
-
-                // Verify scheduleMIDIEventBlock is available
-                if audioUnit.auAudioUnit.scheduleMIDIEventBlock != nil {
-                    print("MacChannelStrip \(self.index): scheduleMIDIEventBlock is available")
+                self?.loadsInFlight -= 1
+                if let error {
+                    completion(.failure(error))
+                } else if let audioUnit {
+                    completion(.success(audioUnit))
                 } else {
-                    print("MacChannelStrip \(self.index): WARNING - scheduleMIDIEventBlock is nil!")
+                    completion(.failure(MacPluginLoadError.missingAudioUnit))
                 }
-
-                self.applyMusicalContext(to: audioUnit.auAudioUnit)
-                self.rebuildAudioChain()
-                
-                // Ensure channel stays connected to master after chain rebuild
-                MacAudioEngine.shared.ensureChannelConnections()
-
-                // Install metering tap now that we have an instrument
-                self.installMeteringTapIfNeeded()
-
-                print("MacChannelStrip \(self.index): Loaded instrument successfully")
-                completion(true, nil)
             }
         }
     }
 
+    /// Load every configured plugin, one at a time and in the configured order.
+    /// Every effect has its slot from the start, and keeps it if its plugin fails.
+    func restorePlugins(
+        instrument: MacPluginConfiguration?,
+        effects: [MacPluginConfiguration],
+        onPluginFinished: @escaping (MacPluginConfiguration, Bool) -> Void,
+        completion: @escaping () -> Void
+    ) {
+        effectSlots = effects.map { MacEffectSlot(id: $0.id, info: MacAUInfo($0)) }
+
+        func loadEffect(at index: Int) {
+            guard index < effects.count else {
+                completion()
+                return
+            }
+            let effect = effects[index]
+            loadEffectSlot(effect) { success, _ in
+                onPluginFinished(effect, success)
+                loadEffect(at: index + 1)
+            }
+        }
+
+        if let instrument {
+            loadInstrument(instrument) { success, _ in
+                onPluginFinished(instrument, success)
+                loadEffect(at: 0)
+            }
+        } else {
+            loadEffect(at: 0)
+        }
+    }
+
+    // MARK: - Instrument Loading
+
+    func loadInstrument(_ plugin: MacPluginConfiguration, completion: @escaping (Bool, Error?) -> Void) {
+        guard engine != nil, !isRemoved else {
+            print("MacChannelStrip \(index): loadInstrument failed - no engine")
+            completion(false, MacPluginLoadError.engineUnavailable)
+            return
+        }
+
+        print("MacChannelStrip \(index): Loading instrument '\(plugin.name)'")
+        unloadInstrument()
+        let token = instrumentLoadToken
+
+        instantiate(plugin.audioComponentDescription) { [weak self] result in
+            guard let self, let engine = self.engine, !self.isRemoved, self.instrumentLoadToken == token else {
+                completion(false, MacPluginLoadError.superseded)
+                return
+            }
+
+            let audioUnit: AVAudioUnit
+            switch result {
+            case .success(let loaded):
+                audioUnit = loaded
+            case .failure(let error):
+                print("MacChannelStrip \(self.index): Failed to load instrument: \(error)")
+                self.onRoutingChanged?()
+                completion(false, error)
+                return
+            }
+
+            engine.attach(audioUnit)
+            if audioUnit.auAudioUnit.scheduleMIDIEventBlock == nil {
+                print("MacChannelStrip \(self.index): WARNING - scheduleMIDIEventBlock is nil!")
+            }
+
+            self.applyMusicalContext(to: audioUnit.auAudioUnit)
+            self.instrument = audioUnit
+            self.rebuildAudioChain()
+
+            // Install metering tap now that we have an instrument
+            self.installMeteringTapIfNeeded()
+
+            // Restored in the same turn, so a save can never capture the factory sound instead
+            self.instrumentKeepsSavedState = !self.restoreState(plugin.presetData, to: audioUnit)
+            self.instrumentInfo = MacAUInfo(plugin)
+
+            print("MacChannelStrip \(self.index): Loaded instrument successfully")
+            completion(true, nil)
+        }
+    }
+
     func unloadInstrument() {
+        // Also abandons a load that has not finished
+        instrumentLoadToken = UUID()
         guard let instrument = instrument, let engine = engine else { return }
 
         // Close any open plugin window for this channel's instrument
@@ -280,24 +421,27 @@ final class MacChannelStrip: ObservableObject, Identifiable {
         instrument.auAudioUnit.musicalContextBlock = nil
         instrument.auAudioUnit.transportStateBlock = nil
 
-        engine.detach(instrument)
         self.instrument = nil
+        engine.detach(instrument)
         self.instrumentInfo = nil
 
         // Remove metering tap when no instrument
         removeMeteringTap()
 
         rebuildAudioChain()
-        MacAudioEngine.shared.ensureChannelConnections()
     }
 
-    /// Route the Mac's current hardware input through this strip and its effects.
-    func useAudioInput(_ inputNode: AVAudioNode) {
+    /// Receive the Mac's current hardware input through this strip and its effects.
+    /// Called by MacAudioEngine, which owns the connection to the input itself.
+    func useAudioInput() {
+        guard let engine, !isRemoved else { return }
         kind = .audioInput
-        audioInputNode = inputNode
+        unloadInstrument()
 
-        if instrument != nil {
-            unloadInstrument()
+        if audioInputDestination == nil {
+            let destination = AVAudioMixerNode()
+            engine.attach(destination)
+            audioInputDestination = destination
         }
 
         midiSourceName = nil
@@ -310,91 +454,115 @@ final class MacChannelStrip: ObservableObject, Identifiable {
 
     func useInstrumentSource() {
         kind = .instrument
-        audioInputNode = nil
+        removeAudioInputDestination()
         if instrument == nil {
             removeMeteringTap()
         }
         rebuildAudioChain()
     }
 
+    private func removeAudioInputDestination() {
+        guard let destination = audioInputDestination else { return }
+        engine?.detach(destination)
+        audioInputDestination = nil
+    }
+
     // MARK: - Effects Chain
 
-    func addEffect(_ description: AudioComponentDescription, completion: @escaping (Bool, Error?) -> Void) {
-        guard let engine = engine else {
-            completion(false, NSError(domain: "MacChannelStrip", code: 1, userInfo: [NSLocalizedDescriptionKey: "Engine not available"]))
+    /// The window id for an effect's editor, tied to the plugin rather than its position
+    func effectWindowId(at index: Int) -> String? {
+        guard effectSlots.indices.contains(index) else { return nil }
+        return "effect-\(id)-\(effectSlots[index].id)"
+    }
+
+    /// Add a new effect. If it fails to load, nothing is added.
+    func addEffect(_ plugin: MacPluginConfiguration, completion: @escaping (Bool, Error?) -> Void) {
+        guard effectSlots.count < maxEffects else {
+            completion(false, MacPluginLoadError.tooManyEffects)
             return
         }
 
-        guard effects.count < maxEffects else {
-            completion(false, NSError(domain: "MacChannelStrip", code: 3, userInfo: [NSLocalizedDescriptionKey: "Maximum effects reached"]))
+        effectSlots.append(MacEffectSlot(id: plugin.id, info: MacAUInfo(plugin)))
+        loadEffectSlot(plugin) { [weak self] success, error in
+            if !success {
+                self?.effectSlots.removeAll { $0.id == plugin.id }
+            }
+            completion(success, error)
+        }
+    }
+
+    private func loadEffectSlot(_ plugin: MacPluginConfiguration, completion: @escaping (Bool, Error?) -> Void) {
+        guard engine != nil, !isRemoved else {
+            completion(false, MacPluginLoadError.engineUnavailable)
             return
         }
 
-        isLoading = true
+        instantiate(plugin.audioComponentDescription) { [weak self] result in
+            let audioUnit: AVAudioUnit
+            switch result {
+            case .success(let loaded):
+                audioUnit = loaded
+            case .failure(let error):
+                print("MacChannelStrip: Failed to load effect '\(plugin.name)': \(error)")
+                completion(false, error)
+                return
+            }
 
-        AVAudioUnit.instantiate(with: description, options: []) { [weak self] audioUnit, error in
-            guard let self = self else { return }
-
-            DispatchQueue.main.async {
-                self.isLoading = false
-
-                if let error = error {
-                    print("MacChannelStrip \(self.index): Failed to load effect: \(error)")
-                    completion(false, error)
+            // Small delay to let the audio unit initialize before rebuilding chain
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                // The slot is gone when the effect or its channel was removed meanwhile
+                guard let self, let engine = self.engine, !self.isRemoved,
+                      let slotIndex = self.effectSlots.firstIndex(where: { $0.id == plugin.id }) else {
+                    completion(false, MacPluginLoadError.superseded)
                     return
                 }
 
-                guard let audioUnit = audioUnit else {
-                    completion(false, NSError(domain: "MacChannelStrip", code: 2, userInfo: [NSLocalizedDescriptionKey: "AudioUnit is nil"]))
-                    return
-                }
-
-                self.effects.append(audioUnit)
                 engine.attach(audioUnit)
-
                 self.applyMusicalContext(to: audioUnit.auAudioUnit)
+                self.effectSlots[slotIndex].unit = audioUnit
+                self.rebuildAudioChain()
+                self.effectSlots[slotIndex].keepsSavedState = !self.restoreState(plugin.presetData, to: audioUnit)
 
-                // Small delay to let the audio unit initialize before rebuilding chain
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                    self.rebuildAudioChain()
-                    MacAudioEngine.shared.ensureChannelConnections()
-                    
-                    print("MacChannelStrip \(self.index): Added effect (\(self.effects.count) total)")
-                    completion(true, nil)
-                }
+                print("MacChannelStrip \(self.index): Loaded effect '\(plugin.name)'")
+                completion(true, nil)
             }
         }
     }
 
     func removeEffect(at index: Int) {
-        guard index < effects.count, let engine = engine else { return }
+        guard index < effectSlots.count, let engine = engine else { return }
 
         // Close any open plugin window for this effect
-        PluginWindowManager.shared.closeWindow(id: "effect-\(id)-\(index)")
-
-        let effect = effects.remove(at: index)
-        effectParameterCache.removeAll()
-        if index < effectInfos.count {
-            effectInfos.remove(at: index)
+        if let windowId = effectWindowId(at: index) {
+            PluginWindowManager.shared.closeWindow(id: windowId)
         }
 
-        effect.auAudioUnit.musicalContextBlock = nil
-        effect.auAudioUnit.transportStateBlock = nil
+        let slot = effectSlots.remove(at: index)
+        effectParameterCache.removeAll()
 
-        engine.detach(effect)
+        if let effect = slot.unit {
+            effect.auAudioUnit.musicalContextBlock = nil
+            effect.auAudioUnit.transportStateBlock = nil
+            engine.detach(effect)
+        }
         rebuildAudioChain()
     }
 
+    private func effectUnit(at index: Int) -> AVAudioUnit? {
+        effectSlots.indices.contains(index) ? effectSlots[index].unit : nil
+    }
+
+    func isEffectBypassed(at index: Int) -> Bool {
+        effectUnit(at: index)?.auAudioUnit.shouldBypassEffect ?? false
+    }
+
     func setEffectBypassed(_ bypassed: Bool, at index: Int) {
-        guard index < effects.count else { return }
-        effects[index].auAudioUnit.shouldBypassEffect = bypassed
+        effectUnit(at: index)?.auAudioUnit.shouldBypassEffect = bypassed
     }
 
     func applyEffectBypasses(_ bypasses: [Bool]) {
         for (index, bypassed) in bypasses.enumerated() {
-            if index < effects.count {
-                effects[index].auAudioUnit.shouldBypassEffect = bypassed
-            }
+            setEffectBypassed(bypassed, at: index)
         }
     }
 
@@ -406,15 +574,13 @@ final class MacChannelStrip: ObservableObject, Identifiable {
             return
         }
 
+        // Slots whose plugin is missing pass audio straight through
+        let effects = effectSlots.compactMap(\.unit)
+        let source: AVAudioNode? = kind == .audioInput ? audioInputDestination : instrument
+
         // Disconnect all existing connections
-        if kind == .audioInput, let audioInputNode {
-            engine.disconnectNodeOutput(audioInputNode)
-        }
-        if let instrument = instrument {
-            engine.disconnectNodeOutput(instrument)
-        }
-        for effect in effects {
-            engine.disconnectNodeOutput(effect)
+        for node in [source].compactMap({ $0 }) + effects {
+            engine.disconnectNodeOutput(node)
         }
         engine.disconnectNodeInput(mixer)
 
@@ -422,33 +588,15 @@ final class MacChannelStrip: ObservableObject, Identifiable {
         print("MacChannelStrip \(index): rebuildAudioChain with format: \(format.sampleRate)Hz, \(format.channelCount)ch")
 
         // Build the chain: source (instrument or hardware input) -> effects -> mixer
-        var previousNode: AVAudioNode? = kind == .audioInput ? audioInputNode : instrument
-
-        for effect in effects {
-            if let prev = previousNode {
-                let connectionFormat = prev === audioInputNode ? prev.outputFormat(forBus: 0) : format
-                guard connectionFormat.sampleRate > 0, connectionFormat.channelCount > 0 else {
-                    print("MacChannelStrip \(index): Audio input format is not ready")
-                    previousNode = nil
-                    continue
-                }
-                engine.connect(prev, to: effect, format: connectionFormat)
-                print("MacChannelStrip \(index): Connected \(type(of: prev)) -> \(type(of: effect))")
-            }
-            previousNode = effect
-        }
-
-        if let finalNode = previousNode {
-            let connectionFormat = finalNode === audioInputNode ? finalNode.outputFormat(forBus: 0) : format
-            guard connectionFormat.sampleRate > 0, connectionFormat.channelCount > 0 else {
-                print("MacChannelStrip \(index): Source format is not ready")
-                return
-            }
-            engine.connect(finalNode, to: mixer, format: connectionFormat)
-            print("MacChannelStrip \(index): Connected \(type(of: finalNode)) -> mixer")
-        } else {
+        if source == nil {
             print("MacChannelStrip \(index): No source to connect")
         }
+        let chain = [source].compactMap { $0 } + effects + [mixer]
+        for (node, next) in zip(chain, chain.dropFirst()) {
+            engine.connect(node, to: next, format: format)
+        }
+
+        onChainRebuilt?()
     }
 
     // MARK: - Host Musical Context
@@ -463,7 +611,7 @@ final class MacChannelStrip: ObservableObject, Identifiable {
             applyMusicalContext(to: instrument.auAudioUnit)
         }
 
-        for effect in effects {
+        for effect in effectSlots.compactMap(\.unit) {
             applyMusicalContext(to: effect.auAudioUnit)
         }
     }
@@ -513,67 +661,59 @@ final class MacChannelStrip: ObservableObject, Identifiable {
 
     // MARK: - MIDI Handling
 
-    func sendMIDI(noteOn note: UInt8, velocity: UInt8) {
-        guard let instrument = instrument else { return }
+    // Called from the MIDI thread as well as the main thread. Nothing here may wait on the
+    // main thread or touch published properties.
 
-        // Track active note for spillover
-        activeNotes.insert(note)
-
-        if let midiBlock = instrument.auAudioUnit.scheduleMIDIEventBlock {
-            let data: [UInt8] = [0x90, note, velocity]
-            data.withUnsafeBufferPointer { bufferPointer in
-                midiBlock(AUEventSampleTimeImmediate, 0, 3, bufferPointer.baseAddress!)
-            }
+    private func schedule(_ data: [UInt8], on instrument: AVAudioUnit) {
+        guard let midiBlock = instrument.auAudioUnit.scheduleMIDIEventBlock else { return }
+        data.withUnsafeBufferPointer { bufferPointer in
+            midiBlock(AUEventSampleTimeImmediate, 0, bufferPointer.count, bufferPointer.baseAddress!)
         }
     }
 
-    func sendMIDI(noteOff note: UInt8) {
-        guard let instrument = instrument else { return }
+    private func send(_ data: [UInt8]) {
+        guard let instrument = live.withLockUnchecked({ $0.instrument }) else { return }
+        schedule(data, on: instrument)
+    }
 
-        // Track note release for spillover
-        activeNotes.remove(note)
-
-        if let midiBlock = instrument.auAudioUnit.scheduleMIDIEventBlock {
-            let data: [UInt8] = [0x80, note, 0]
-            data.withUnsafeBufferPointer { bufferPointer in
-                midiBlock(AUEventSampleTimeImmediate, 0, 3, bufferPointer.baseAddress!)
-            }
+    func sendMIDI(noteOn note: UInt8, velocity: UInt8) {
+        let instrument = live.withLockUnchecked { state -> AVAudioUnit? in
+            guard let instrument = state.instrument else { return nil }
+            // Track active note for spillover
+            state.activeNotes.insert(note)
+            return instrument
         }
+        if let instrument { schedule([0x90, note, velocity], on: instrument) }
+    }
+
+    func sendMIDI(noteOff note: UInt8) {
+        let (instrument, shouldApply) = live.withLockUnchecked { state -> (AVAudioUnit?, Bool) in
+            guard let instrument = state.instrument else { return (nil, false) }
+            // Track note release for spillover
+            state.activeNotes.remove(note)
+            return (instrument, state.activeNotes.isEmpty && state.hasPendingChanges)
+        }
+        if let instrument { schedule([0x80, note, 0], on: instrument) }
 
         // Apply pending state changes when all notes are released
-        if activeNotes.isEmpty && hasPendingChanges {
-            applyPendingChanges()
+        if shouldApply {
+            DispatchQueue.main.async { [weak self] in self?.applyPendingChanges() }
         }
     }
 
     func sendMIDI(controlChange cc: UInt8, value: UInt8) {
-        guard let instrument = instrument else { return }
-
-        if let midiBlock = instrument.auAudioUnit.scheduleMIDIEventBlock {
-            let data: [UInt8] = [0xB0, cc, value]
-            data.withUnsafeBufferPointer { bufferPointer in
-                midiBlock(AUEventSampleTimeImmediate, 0, 3, bufferPointer.baseAddress!)
-            }
-        }
+        send([0xB0, cc, value])
     }
 
     func sendMIDI(pitchBend lsb: UInt8, msb: UInt8) {
-        guard let instrument = instrument else { return }
-
-        if let midiBlock = instrument.auAudioUnit.scheduleMIDIEventBlock {
-            // Pitch bend: 0xE0 + channel, LSB, MSB
-            let data: [UInt8] = [0xE0, lsb, msb]
-            data.withUnsafeBufferPointer { bufferPointer in
-                midiBlock(AUEventSampleTimeImmediate, 0, 3, bufferPointer.baseAddress!)
-            }
-        }
+        // Pitch bend: 0xE0 + channel, LSB, MSB
+        send([0xE0, lsb, msb])
     }
 
     // MARK: - Audio Unit Parameters
 
     func getEffectParameters(at index: Int) -> [MacAUParameterInfo] {
-        guard effects.indices.contains(index),
-              let parameterTree = effects[index].auAudioUnit.parameterTree else { return [] }
+        guard let parameterTree = effectUnit(at: index)?.auAudioUnit.parameterTree else { return [] }
         return collectParameters(from: parameterTree).filter(\.isWritable)
     }
 
@@ -586,10 +726,9 @@ final class MacChannelStrip: ObservableObject, Identifiable {
         outputMinimum: Float,
         outputMaximum: Float
     ) -> Bool {
-        guard effects.indices.contains(index),
-              let parameterTree = effects[index].auAudioUnit.parameterTree else { return false }
+        guard let parameterTree = effectUnit(at: index)?.auAudioUnit.parameterTree else { return false }
 
-        let cacheKey = "\(index):\(keyPath ?? fallbackAddress.map(String.init) ?? "unknown")"
+        let cacheKey = "\(effectSlots[index].id):\(keyPath ?? fallbackAddress.map(String.init) ?? "unknown")"
         guard let parameter = effectParameterCache[cacheKey]
                 ?? resolveParameter(in: parameterTree, keyPath: keyPath, fallbackAddress: fallbackAddress),
               parameter.flags.contains(.flag_IsWritable) else { return false }
@@ -640,24 +779,21 @@ final class MacChannelStrip: ObservableObject, Identifiable {
         }
     }
 
-    /// Send all notes off (MIDI panic)
+    /// What panic sends, in order: pedal up first so nothing stays held behind it, every
+    /// note individually, then All Notes Off and All Sound Off
+    static let panicMessages: [[UInt8]] = [[0xB0, 64, 0]]
+        + (UInt8(0)...127).map { [0x80, $0, 0] }
+        + [[0xB0, 123, 0], [0xB0, 120, 0]]
+
+    /// Silence the instrument whatever the note tracking believes (MIDI panic)
     func sendAllNotesOff() {
-        guard let instrument = instrument else { return }
-
-        if let midiBlock = instrument.auAudioUnit.scheduleMIDIEventBlock {
-            // CC 123 = All Notes Off
-            let data: [UInt8] = [0xB0, 123, 0]
-            data.withUnsafeBufferPointer { bufferPointer in
-                midiBlock(AUEventSampleTimeImmediate, 0, 3, bufferPointer.baseAddress!)
-            }
+        for message in Self.panicMessages {
+            send(message)
         }
-
-        activeNotes.removeAll()
 
         // Apply any pending changes immediately
-        if hasPendingChanges {
-            applyPendingChanges()
-        }
+        live.withLockUnchecked { $0.activeNotes.removeAll() }
+        applyPendingChanges()
     }
 
     // MARK: - Spillover State Management
@@ -665,42 +801,49 @@ final class MacChannelStrip: ObservableObject, Identifiable {
     /// Apply state changes with spillover support
     /// If notes are active, queue changes; otherwise apply immediately
     func applyStateWithSpillover(volume: Float? = nil, pan: Float? = nil, mute: Bool? = nil, spilloverEnabled: Bool = true) {
-        if spilloverEnabled && hasActiveNotes {
+        let isQueued = live.withLockUnchecked { state -> Bool in
+            guard spilloverEnabled && !state.activeNotes.isEmpty else { return false }
             // Queue changes for when notes release
-            if let v = volume { pendingVolume = v }
-            if let p = pan { pendingPan = p }
-            if let m = mute { pendingMute = m }
+            if let volume { state.pendingVolume = volume }
+            if let pan { state.pendingPan = pan }
+            if let mute { state.pendingMute = mute }
+            return true
+        }
+        if isQueued {
             print("MacChannelStrip \(index): Queued state changes (notes active)")
-        } else {
-            // Apply immediately
-            if let v = volume { self.volume = v }
-            if let p = pan { self.pan = p }
-            if let m = mute { self.isMuted = m }
+            return
+        }
+
+        // Apply immediately, dropping anything an earlier change left waiting
+        clearPendingChanges()
+        if let volume { self.volume = volume }
+        if let pan { self.pan = pan }
+        if let mute { self.isMuted = mute }
+    }
+
+    /// Take the pending changes out of the shared state
+    private func takePendingChanges() -> (volume: Float?, pan: Float?, mute: Bool?) {
+        live.withLockUnchecked { state in
+            defer {
+                state.pendingVolume = nil
+                state.pendingPan = nil
+                state.pendingMute = nil
+            }
+            return (state.pendingVolume, state.pendingPan, state.pendingMute)
         }
     }
 
     /// Apply any pending state changes
     private func applyPendingChanges() {
-        if let v = pendingVolume {
-            self.volume = v
-            pendingVolume = nil
-        }
-        if let p = pendingPan {
-            self.pan = p
-            pendingPan = nil
-        }
-        if let m = pendingMute {
-            self.isMuted = m
-            pendingMute = nil
-        }
-        print("MacChannelStrip \(index): Applied pending state changes")
+        let pending = takePendingChanges()
+        if let volume = pending.volume { self.volume = volume }
+        if let pan = pending.pan { self.pan = pan }
+        if let mute = pending.mute { self.isMuted = mute }
     }
 
     /// Clear any pending state changes without applying
     func clearPendingChanges() {
-        pendingVolume = nil
-        pendingPan = nil
-        pendingMute = nil
+        _ = takePendingChanges()
     }
 
     // MARK: - Plugin UI (macOS)
@@ -721,12 +864,12 @@ final class MacChannelStrip: ObservableObject, Identifiable {
 
     /// Get the view controller for an effect's UI
     func getEffectViewController(at index: Int, completion: @escaping (NSViewController?) -> Void) {
-        guard index < effects.count else {
+        guard let effect = effectUnit(at: index) else {
             completion(nil)
             return
         }
 
-        effects[index].auAudioUnit.requestViewController { viewController in
+        effect.auAudioUnit.requestViewController { viewController in
             DispatchQueue.main.async {
                 completion(viewController as? NSViewController)
             }
@@ -736,95 +879,81 @@ final class MacChannelStrip: ObservableObject, Identifiable {
     // MARK: - Cleanup
 
     func cleanup() {
-        guard let engine = engine else { return }
+        guard let engine = engine, !isRemoved else { return }
+
+        // Loads still in flight check this and drop their result
+        isRemoved = true
+
+        // Channel ids survive reopening a show, so a window left behind here would be
+        // mistaken for the new instance's editor
+        PluginWindowManager.shared.closeAllWindows(for: id)
 
         meterUpdateTimer?.invalidate()
         meterUpdateTimer = nil
 
         if meterTap {
             mixer.removeTap(onBus: 0)
+            meterTap = false
         }
 
-        if let instrument = instrument {
-            instrument.auAudioUnit.musicalContextBlock = nil
-            instrument.auAudioUnit.transportStateBlock = nil
-            engine.detach(instrument)
-        }
-
-        if kind == .audioInput, let audioInputNode {
-            engine.disconnectNodeOutput(audioInputNode)
-        }
-
-        for effect in effects {
-            effect.auAudioUnit.musicalContextBlock = nil
-            effect.auAudioUnit.transportStateBlock = nil
-            engine.detach(effect)
-        }
-
-        engine.detach(mixer)
-
+        let units = [instrument].compactMap { $0 } + effectSlots.compactMap(\.unit)
         self.instrument = nil
-        self.audioInputNode = nil
-        self.effects.removeAll()
+        self.effectSlots.removeAll()
+
+        for unit in units {
+            unit.auAudioUnit.musicalContextBlock = nil
+            unit.auAudioUnit.transportStateBlock = nil
+            engine.detach(unit)
+        }
+
+        removeAudioInputDestination()
+        engine.detach(mixer)
     }
 
     // MARK: - State Restoration
 
-    func restoreInstrumentState(_ data: Data) {
-        guard let instrument = instrument else { return }
+    /// Apply saved state. Returns false when there was state that could not be applied.
+    private func restoreState(_ data: Data?, to unit: AVAudioUnit) -> Bool {
+        guard let data else { return true }
 
         do {
-            let state = try NSKeyedUnarchiver.unarchivedObject(ofClasses: [NSDictionary.self, NSString.self, NSNumber.self, NSData.self, NSArray.self], from: data)
+            let state = try NSKeyedUnarchiver.unarchivedObject(ofClasses: [NSDictionary.self, NSString.self, NSNumber.self, NSData.self, NSArray.self, NSDate.self, NSNull.self, NSSet.self, NSURL.self, NSUUID.self], from: data)
             if let dict = state as? [String: Any] {
-                try instrument.auAudioUnit.fullState = dict
-                print("MacChannelStrip: Restored instrument state")
+                unit.auAudioUnit.fullState = dict
+                return true
             }
         } catch {
-            print("MacChannelStrip: Failed to restore instrument state: \(error)")
+            print("MacChannelStrip: Failed to restore plugin state: \(error)")
+        }
+        return false
+    }
+
+    private func saveState(of unit: AVAudioUnit) -> Data? {
+        guard let state = unit.auAudioUnit.fullState else { return nil }
+
+        do {
+            return try NSKeyedArchiver.archivedData(withRootObject: state, requiringSecureCoding: false)
+        } catch {
+            print("MacChannelStrip: Failed to save plugin state: \(error)")
+            return nil
         }
     }
 
-    func restoreEffectState(_ data: Data, at index: Int) {
-        guard index < effects.count else { return }
-        let effect = effects[index]
-
-        do {
-            let state = try NSKeyedUnarchiver.unarchivedObject(ofClasses: [NSDictionary.self, NSString.self, NSNumber.self, NSData.self, NSArray.self], from: data)
-            if let dict = state as? [String: Any] {
-                try effect.auAudioUnit.fullState = dict
-                print("MacChannelStrip: Restored effect \(index) state")
-            }
-        } catch {
-            print("MacChannelStrip: Failed to restore effect state: \(error)")
-        }
-    }
-
+    /// The instrument's current state, or nil when the saved state should be left alone
     func saveInstrumentState() -> Data? {
-        guard let instrument = instrument else { return nil }
-
-        do {
-            if let state = instrument.auAudioUnit.fullState {
-                return try NSKeyedArchiver.archivedData(withRootObject: state, requiringSecureCoding: false)
-            }
-        } catch {
-            print("MacChannelStrip: Failed to save instrument state: \(error)")
-        }
-        return nil
+        guard let instrument, !instrumentKeepsSavedState else { return nil }
+        return saveState(of: instrument)
     }
 
-    func saveEffectState(at index: Int) -> Data? {
-        guard index < effects.count else { return nil }
-        let effect = effects[index]
-
-        do {
-            if let state = effect.auAudioUnit.fullState {
-                return try NSKeyedArchiver.archivedData(withRootObject: state, requiringSecureCoding: false)
-            }
-        } catch {
-            print("MacChannelStrip: Failed to save effect state: \(error)")
-        }
-        return nil
+    /// The effect's current state, or nil when the saved state should be left alone
+    func saveEffectState(id: UUID) -> Data? {
+        guard let slot = effectSlots.first(where: { $0.id == id }),
+              let unit = slot.unit, !slot.keepsSavedState else { return nil }
+        return saveState(of: unit)
     }
+
+    /// The saved sound of a loaded plugin could not be read. It is being kept as it was.
+    var hasUnreadableInstrumentState: Bool { instrument != nil && instrumentKeepsSavedState }
 }
 
 // MARK: - AU Info
@@ -835,6 +964,14 @@ struct MacAUInfo: Codable, Equatable {
     let componentType: UInt32
     let componentSubType: UInt32
     let componentManufacturer: UInt32
+
+    init(_ plugin: MacPluginConfiguration) {
+        name = plugin.name
+        manufacturerName = plugin.manufacturerName
+        componentType = plugin.audioComponentDescription.componentType
+        componentSubType = plugin.audioComponentDescription.componentSubType
+        componentManufacturer = plugin.audioComponentDescription.componentManufacturer
+    }
 
     var isInstrument: Bool {
         componentType == kAudioUnitType_MusicDevice

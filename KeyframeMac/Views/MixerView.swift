@@ -181,7 +181,7 @@ struct MixerView: View {
                 CompactSaveButton(
                     isDirty: sessionStore.isDocumentDirty,
                     colors: colors,
-                    onSave: { sessionStore.saveCurrentSession() }
+                    onSave: { MacShowController.shared.save() }
                 )
             }
 
@@ -490,9 +490,10 @@ struct MixerView: View {
     }
 
     private func addChannel(kind: MacChannelKind) {
-        guard audioEngine.addChannel(kind: kind) != nil else { return }
+        let channel = audioEngine.addChannel(kind: kind)
 
         let config = MacChannelConfiguration(
+            id: channel.id,
             kind: kind,
             name: kind == .audioInput
                 ? "AUD \(audioEngine.channelStrips.count)"
@@ -509,7 +510,7 @@ struct MixerView: View {
     private func removeChannel(at index: Int) {
         audioEngine.removeChannel(at: index)
         sessionStore.removeChannel(at: index)
-        midiEngine.controlBindings = sessionStore.controlBindings
+        midiEngine.loadMappings(from: sessionStore.currentSession)
         KeyframeDiscovery.shared.broadcastState()
 
         if selectedChannelIndex == index {
@@ -519,22 +520,22 @@ struct MixerView: View {
         }
     }
 
+    /// A channel's configuration, followed by id: a plugin can finish loading after other
+    /// channels were removed and this one moved.
     private func binding(for index: Int) -> Binding<MacChannelConfiguration> {
-        Binding(
+        let channel = audioEngine.channelStrips[index]
+        return Binding(
             get: {
-                guard index < sessionStore.currentSession.channels.count else {
-                    return MacChannelConfiguration(name: "Channel \(index + 1)")
-                }
-                return sessionStore.currentSession.channels[index]
+                sessionStore.currentSession.channels.first { $0.id == channel.id }
+                    ?? MacChannelConfiguration(id: channel.id, name: channel.name)
             },
             set: { newValue in
                 sessionStore.updateChannel(newValue)
-                guard audioEngine.channelStrips.indices.contains(index) else { return }
-                let strip = audioEngine.channelStrips[index]
-                if newValue.kind == .audioInput, strip.kind != .audioInput {
-                    strip.useAudioInput(audioEngine.inputNode)
-                } else if newValue.kind == .instrument, strip.kind != .instrument {
-                    strip.useInstrumentSource()
+                guard audioEngine.channelStrips.contains(where: { $0 === channel }) else { return }
+                if newValue.kind == .audioInput, channel.kind != .audioInput {
+                    audioEngine.useAudioInput(for: channel)
+                } else if newValue.kind == .instrument, channel.kind != .instrument {
+                    audioEngine.useInstrumentSource(for: channel)
                 }
                 KeyframeDiscovery.shared.broadcastChannelState()
             }
@@ -618,11 +619,22 @@ struct TEChannelStripView: View {
     // MARK: - Subviews
 
     private var channelNameView: some View {
-        Text(config.name.uppercased())
-            .font(TEFonts.mono(10, weight: .bold))
-            .foregroundColor(colors.primaryText)
-            .lineLimit(1)
-            .frame(width: 56)
+        VStack(spacing: 2) {
+            Text(config.name.uppercased())
+                .font(TEFonts.mono(10, weight: .bold))
+                .foregroundColor(colors.primaryText)
+                .lineLimit(1)
+
+            if midiEngine.isSourceMissing(channel.midiSourceName) {
+                Text("SOURCE MISSING")
+                    .font(TEFonts.mono(7, weight: .bold))
+                    .foregroundColor(colors.warning)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .help("“\(channel.midiSourceName ?? "")” is not connected. Any source on this MIDI channel can play this instrument until it returns.")
+            }
+        }
+        .frame(width: 56)
     }
 
     private var instrumentSlotView: some View {
@@ -639,7 +651,14 @@ struct TEChannelStripView: View {
                     Text(info.name)
                         .font(TEFonts.mono(8))
                         .lineLimit(2)
-                        .foregroundColor(colors.primaryText)
+                        .foregroundColor(channel.hasUnreadableInstrumentState ? colors.warning : colors.primaryText)
+                } else if let missing = config.instrument {
+                    // Declared in the show but not running here
+                    Text(missing.name)
+                        .font(TEFonts.mono(8))
+                        .lineLimit(2)
+                        .foregroundColor(colors.warning)
+                        .help("“\(missing.name)” is not loaded on this Mac. It stays in the session.")
                 } else {
                     Image(systemName: "plus")
                         .font(TEFonts.mono(12, weight: .bold))
@@ -985,61 +1004,30 @@ struct PluginBrowserView: View {
         let channelName = config.name
 
         if selectedTab == 0 {
-            channel.loadInstrument(plugin.audioComponentDescription) { [channel] success, error in
-                if success {
-                    DispatchQueue.main.async {
-                        channel.instrumentInfo = MacAUInfo(
-                            name: plugin.name,
-                            manufacturerName: plugin.manufacturerName,
-                            componentType: plugin.audioComponentDescription.componentType,
-                            componentSubType: plugin.audioComponentDescription.componentSubType,
-                            componentManufacturer: plugin.audioComponentDescription.componentManufacturer
-                        )
+            let instrument = MacPluginConfiguration(plugin)
+            channel.loadInstrument(instrument) { [channel] success, error in
+                guard success else { return }
+                configBinding.wrappedValue.instrument = instrument
 
-                        configBinding.wrappedValue.instrument = MacPluginConfiguration(
-                            name: plugin.name,
-                            manufacturerName: plugin.manufacturerName,
-                            audioComponentDescription: plugin.audioComponentDescription
-                        )
-
-                        // Save to UserDefaults so instrument persists across force-quit
-                        MacSessionStore.shared.saveCurrentSession()
-
-                        // Auto-open the plugin editor window
-                        PluginWindowManager.shared.openInstrumentEditor(
-                            for: channel,
-                            channelName: channelName
-                        )
-                    }
-                }
+                // Auto-open the plugin editor window
+                PluginWindowManager.shared.openInstrumentEditor(
+                    for: channel,
+                    channelName: channelName
+                )
             }
         } else {
-            channel.addEffect(plugin.audioComponentDescription) { [channel] success, error in
-                if success {
-                    DispatchQueue.main.async {
-                        let info = MacAUInfo(
-                            name: plugin.name,
-                            manufacturerName: plugin.manufacturerName,
-                            componentType: plugin.audioComponentDescription.componentType,
-                            componentSubType: plugin.audioComponentDescription.componentSubType,
-                            componentManufacturer: plugin.audioComponentDescription.componentManufacturer
-                        )
-                        channel.effectInfos.append(info)
+            let effect = MacPluginConfiguration(plugin)
+            channel.addEffect(effect) { [channel] success, error in
+                guard success else { return }
+                configBinding.wrappedValue.effects.append(effect)
 
-                        configBinding.wrappedValue.effects.append(MacPluginConfiguration(
-                            name: plugin.name,
-                            manufacturerName: plugin.manufacturerName,
-                            audioComponentDescription: plugin.audioComponentDescription
-                        ))
-
-                        // Auto-open the effect editor window
-                        let effectIndex = channel.effects.count - 1
-                        PluginWindowManager.shared.openEffectEditor(
-                            for: channel,
-                            effectIndex: effectIndex,
-                            channelName: channelName
-                        )
-                    }
+                // Auto-open the effect editor window
+                if let effectIndex = channel.effectSlots.firstIndex(where: { $0.id == effect.id }) {
+                    PluginWindowManager.shared.openEffectEditor(
+                        for: channel,
+                        effectIndex: effectIndex,
+                        channelName: channelName
+                    )
                 }
             }
         }
@@ -1053,13 +1041,14 @@ struct PluginBrowserView: View {
 struct CompactSaveButton: View {
     let isDirty: Bool
     let colors: ThemeColors
-    let onSave: () -> Void
+    /// Returns true when the document was written
+    let onSave: () -> Bool
 
     @State private var showSavedFeedback = false
 
     var body: some View {
         Button(action: {
-            onSave()
+            guard onSave() else { return }
 
             // Show "saved" feedback
             withAnimation(.easeInOut(duration: 0.15)) {
