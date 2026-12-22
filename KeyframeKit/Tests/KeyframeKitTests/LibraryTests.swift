@@ -5,6 +5,7 @@ final class LibraryTests: XCTestCase {
     private var library: Library!
 
     override func setUp() {
+        setenv("KEYFRAME_ICLOUD", "", 1)  // Never the real one
         library = Library(directory: FileManager.default.temporaryDirectory.appending(path: "KeyframeKit-\(UUID().uuidString)"))
     }
 
@@ -96,12 +97,26 @@ final class LibraryTests: XCTestCase {
 
         try publishIPad()
         report = try call("check_setlist", #"{"setlist": "Sunday"}"#)
-        XCTAssertEqual(report["summary"] as? String, "1 of 2 songs ready")
+        XCTAssertEqual(report["summary"] as? String, "1 of 2 songs ready. iPad: not received.")
         let problems = "\((report["songs"] as! [JSONObject])[1]["problems"]!)"
         for text in ["No key", "No BPM", "not on Stage iPad"] { XCTAssertTrue(problems.contains(text), problems) }
 
         try call("save_setlist", #"{"setlist": "Sunday", "songs": [{"song": "Holy Forever"}]}"#)
+        report = try call("check_setlist", #"{"setlist": "Sunday"}"#)
+        XCTAssertEqual(report["isReady"] as? Bool, false)
+        XCTAssertEqual(report["delivery"] as? String, "not received")
+
+        let saved = try library.setlists().items[0]
+        var device = try library.devices().items[0]
+        device.receipts = [SetlistReceipt(setlistID: saved.id, revision: try saved.revision(songs: library.songs().items), receivedAt: Date(), sessionName: "Sunday")]
+        try library.save(device)
         XCTAssertEqual(try call("check_setlist", #"{"setlist": "Sunday"}"#)["isReady"] as? Bool, true)
+
+        // Saving without a change is not a new version, but a change in a song is
+        try call("save_song", #"{"song": "Holy Forever", "bpm": 72}"#)
+        XCTAssertEqual(try call("check_setlist", #"{"setlist": "Sunday"}"#)["isReady"] as? Bool, true)
+        try call("save_song", #"{"song": "Holy Forever", "bpm": 73}"#)
+        XCTAssertEqual(try call("check_setlist", #"{"setlist": "Sunday"}"#)["delivery"] as? String, "has an older version")
         XCTAssertEqual(try call("get_setlist", #"{"setlist": "Sunday"}"#)["date"] as? String, "2027-01-03")
     }
 

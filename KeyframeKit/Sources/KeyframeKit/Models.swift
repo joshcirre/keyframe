@@ -164,13 +164,16 @@ public struct DeviceInventory: Codable, Equatable, Identifiable, Sendable {
     public var plugins: [Plugin]
     /// Channels in the session that was open.
     public var channels: [Channel]
+    /// Setlists it has received.
+    public var receipts: [SetlistReceipt]?
 
-    public init(id: UUID, name: String, publishedAt: Date, plugins: [Plugin], channels: [Channel]) {
+    public init(id: UUID, name: String, publishedAt: Date, plugins: [Plugin], channels: [Channel], receipts: [SetlistReceipt]? = nil) {
         self.id = id
         self.name = name
         self.publishedAt = publishedAt
         self.plugins = plugins
         self.channels = channels
+        self.receipts = receipts
     }
 }
 

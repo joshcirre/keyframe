@@ -10,7 +10,18 @@ public struct Readiness: Codable, Equatable {
         public var warnings: [String]
     }
 
+    public enum Delivery: String, Codable {
+        case notReceived = "not received"
+        case outdated = "has an older version"
+        case upToDate = "up to date"
+    }
+
+    /// The iPad has the latest version, and every song will work.
     public var isReady: Bool
+    /// Whether the iPad has this setlist.
+    public var delivery: Delivery
+    /// What to open on the iPad.
+    public var sessionName: String?
     public var summary: String
     public var problems: [String]
     public var songs: [SongReport]
@@ -39,8 +50,16 @@ public struct Readiness: Codable, Equatable {
         let ready = reports.filter(\.problems.isEmpty).count
         self.problems = problems
         self.songs = reports
-        isReady = problems.isEmpty && ready == reports.count
-        summary = "\(ready) of \(reports.count) songs ready"
+
+        let receipt = device?.receipts?.first { $0.setlistID == setlist.id }
+        if let receipt {
+            delivery = receipt.revision == (try? setlist.revision(songs: songs)) ? .upToDate : .outdated
+        } else {
+            delivery = .notReceived
+        }
+        sessionName = receipt?.sessionName
+        isReady = problems.isEmpty && ready == reports.count && delivery == .upToDate
+        summary = "\(ready) of \(reports.count) songs ready. iPad: \(delivery.rawValue)."
     }
 
     private static func check(_ song: LibrarySong, item: SetlistItem, device: DeviceInventory?) -> SongReport {
