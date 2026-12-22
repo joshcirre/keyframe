@@ -45,6 +45,22 @@ struct MacEffectSlot: Identifiable {
     fileprivate(set) var unit: AVAudioUnit?
     /// The saved state could not be read, so it must not be replaced by the live state
     fileprivate(set) var keepsSavedState = false
+    /// The channel's own setting, kept here so it survives a plugin that is not loaded
+    fileprivate(set) var isBypassed: Bool
+    /// What a recalled song state asked for. Heard instead of the channel's setting, never saved.
+    fileprivate(set) var recalledBypass: Bool?
+
+    init(_ plugin: MacPluginConfiguration) {
+        id = plugin.id
+        info = MacAUInfo(plugin)
+        isBypassed = plugin.isBypassed
+    }
+
+    var isEffectivelyBypassed: Bool { recalledBypass ?? isBypassed }
+
+    fileprivate func applyBypass() {
+        unit?.auAudioUnit.shouldBypassEffect = isEffectivelyBypassed
+    }
 }
 
 /// Represents a single channel strip with instrument, effects, and mixing controls
@@ -334,7 +350,7 @@ final class MacChannelStrip: ObservableObject, Identifiable {
         onPluginFinished: @escaping (MacPluginConfiguration, Bool) -> Void,
         completion: @escaping () -> Void
     ) {
-        effectSlots = effects.map { MacEffectSlot(id: $0.id, info: MacAUInfo($0)) }
+        effectSlots = effects.map { MacEffectSlot($0) }
 
         func loadEffect(at index: Int) {
             guard index < effects.count else {
@@ -482,7 +498,7 @@ final class MacChannelStrip: ObservableObject, Identifiable {
             return
         }
 
-        effectSlots.append(MacEffectSlot(id: plugin.id, info: MacAUInfo(plugin)))
+        effectSlots.append(MacEffectSlot(plugin))
         loadEffectSlot(plugin) { [weak self] success, error in
             if !success {
                 self?.effectSlots.removeAll { $0.id == plugin.id }
@@ -522,6 +538,8 @@ final class MacChannelStrip: ObservableObject, Identifiable {
                 self.effectSlots[slotIndex].unit = audioUnit
                 self.rebuildAudioChain()
                 self.effectSlots[slotIndex].keepsSavedState = !self.restoreState(plugin.presetData, to: audioUnit)
+                // Last, because restoring state can change the plugin's own bypass
+                self.effectSlots[slotIndex].applyBypass()
 
                 print("MacChannelStrip \(self.index): Loaded effect '\(plugin.name)'")
                 completion(true, nil)
@@ -553,16 +571,24 @@ final class MacChannelStrip: ObservableObject, Identifiable {
     }
 
     func isEffectBypassed(at index: Int) -> Bool {
-        effectUnit(at: index)?.auAudioUnit.shouldBypassEffect ?? false
+        effectSlots.indices.contains(index) && effectSlots[index].isEffectivelyBypassed
     }
 
+    /// Change the channel's own setting. It replaces whatever a song had recalled.
     func setEffectBypassed(_ bypassed: Bool, at index: Int) {
-        effectUnit(at: index)?.auAudioUnit.shouldBypassEffect = bypassed
+        guard effectSlots.indices.contains(index) else { return }
+        let isChanged = effectSlots[index].isBypassed != bypassed
+        effectSlots[index].isBypassed = bypassed
+        effectSlots[index].recalledBypass = nil
+        effectSlots[index].applyBypass()
+        if isChanged { onMixerStateChanged?() }
     }
 
+    /// Recall a song's bypasses without changing the channel's own settings
     func applyEffectBypasses(_ bypasses: [Bool]) {
-        for (index, bypassed) in bypasses.enumerated() {
-            setEffectBypassed(bypassed, at: index)
+        for (index, bypassed) in bypasses.enumerated() where effectSlots.indices.contains(index) {
+            effectSlots[index].recalledBypass = bypassed
+            effectSlots[index].applyBypass()
         }
     }
 

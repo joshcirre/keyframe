@@ -12,7 +12,27 @@ class PluginWindowManager: ObservableObject {
     /// Keep strong references to window delegates to prevent deallocation
     private var windowDelegates: [String: WindowDelegate] = [:]
 
+    /// Editors on screen. Tracked here because a minimized window does not count as visible.
+    @Published private var openEditors: Set<String> = []
+    @Published private var wasEditorShownSinceClean = false
+
+    /// Called after an editor leaves the screen, when its plugin may have been changed
+    var onEditorHidden: (() -> Void)?
+
     private init() {}
+
+    /// Whether a plugin could have been edited in its own window since the last save or open
+    var mayHaveUnsavedEdits: Bool { wasEditorShownSinceClean || !openEditors.isEmpty }
+
+    /// The show was just saved or opened. Editors still on screen can change it again.
+    func documentIsClean() {
+        wasEditorShownSinceClean = false
+    }
+
+    func editorWasShown(id: String) {
+        openEditors.insert(id)
+        wasEditorShownSinceClean = true
+    }
 
     /// Open a plugin editor window for an instrument
     func openInstrumentEditor(for channel: MacChannelStrip, channelName: String) {
@@ -24,6 +44,7 @@ class PluginWindowManager: ObservableObject {
                 existing.orderFront(nil)
             }
             existing.makeKeyAndOrderFront(nil)
+            editorWasShown(id: windowId)
             print("PluginWindowManager: Showing existing window for instrument")
             return
         }
@@ -52,6 +73,7 @@ class PluginWindowManager: ObservableObject {
                 existing.orderFront(nil)
             }
             existing.makeKeyAndOrderFront(nil)
+            editorWasShown(id: windowId)
             print("PluginWindowManager: Showing existing window for effect")
             return
         }
@@ -102,12 +124,14 @@ class PluginWindowManager: ObservableObject {
 
         windows[id] = window
         window.makeKeyAndOrderFront(nil)
+        editorWasShown(id: id)
 
         print("PluginWindowManager: Opened window '\(title)'")
     }
 
     /// Close a plugin window (called when instrument/effect changes)
     func closeWindow(id: String) {
+        openEditors.remove(id)
         guard let window = windows[id] else { return }
 
         // Remove from dictionaries BEFORE calling close()
@@ -122,12 +146,21 @@ class PluginWindowManager: ObservableObject {
     /// Hide a plugin window while retaining its controller and state for fast reopening.
     func hideWindow(id: String) {
         windows[id]?.orderOut(nil)
+
+        // Save the instrument/effect state when a plugin window goes away
+        // This captures any preset changes the user made in the plugin UI
+        // A binding can hide an editor that is not showing, which is not an edit
+        if openEditors.remove(id) != nil {
+            onEditorHidden?()
+        }
     }
 
     /// Close all windows for a channel (when channel is removed)
     func closeAllWindows(for channelId: UUID) {
         let prefix = "instrument-\(channelId)"
         let effectPrefix = "effect-\(channelId)"
+
+        openEditors = openEditors.filter { !$0.hasPrefix(prefix) && !$0.hasPrefix(effectPrefix) }
 
         // Collect windows to close first
         let idsToClose = windows.keys.filter { id in
@@ -148,13 +181,8 @@ class PluginWindowManager: ObservableObject {
     /// Called when a window is about to close by the user - hide instead of destroying
     fileprivate func windowShouldClose(id: String) -> Bool {
         // Hide the window instead of closing it, so we can reopen it later
-        if let window = windows[id] {
-            window.orderOut(nil)  // Hide instead of close
-
-            // Save the instrument/effect state when plugin window is closed
-            // This captures any preset changes the user made in the plugin UI
-            MacSessionStore.shared.onSyncAUState?()
-
+        if windows[id] != nil {
+            hideWindow(id: id)
             return false  // Prevent actual close
         }
         return true

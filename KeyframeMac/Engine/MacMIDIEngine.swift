@@ -1290,9 +1290,10 @@ final class MacMIDIEngine: ObservableObject {
 
         for action in actions {
             guard let channelIndex = sessionStore.currentSession.channels.firstIndex(where: { $0.id == action.channelId }),
-                  audioEngine.channelStrips.indices.contains(channelIndex) else { continue }
+                  let channel = audioEngine.channelStrips.first(where: { $0.id == action.channelId }) else { continue }
 
-            let channel = audioEngine.channelStrips[channelIndex]
+            // The slot a plugin occupies now, which only its id can tell
+            let slotIndex = channel.effectSlots.firstIndex { $0.id == action.pluginId }
             let value = action.isInverted ? 1 - normalizedValue : normalizedValue
 
             switch action.kind {
@@ -1306,10 +1307,9 @@ final class MacMIDIEngine: ObservableObject {
                 sessionStore.currentSession.channels[channelIndex].isMuted = muted
 
             case .pluginParameter:
-                guard let pluginId = action.pluginId,
-                      let effectIndex = sessionStore.currentSession.channels[channelIndex].effects.firstIndex(where: { $0.id == pluginId }) else { continue }
+                guard let slotIndex else { continue }
                 _ = channel.setEffectParameter(
-                    at: effectIndex,
+                    at: slotIndex,
                     keyPath: action.parameterKeyPath,
                     fallbackAddress: action.parameterAddress,
                     normalizedValue: value,
@@ -1318,20 +1318,17 @@ final class MacMIDIEngine: ObservableObject {
                 )
 
             case .pluginEnabled:
-                guard let pluginId = action.pluginId,
-                      let effectIndex = sessionStore.currentSession.channels[channelIndex].effects.firstIndex(where: { $0.id == pluginId }) else { continue }
-                let enabled = value >= 0.5
-                channel.setEffectBypassed(!enabled, at: effectIndex)
-                sessionStore.currentSession.channels[channelIndex].effects[effectIndex].isBypassed = !enabled
+                guard let slotIndex else { continue }
+                // The strip reports the change, which stores it like any other mixer edit
+                channel.setEffectBypassed(value < 0.5, at: slotIndex)
 
             case .pluginVisibility:
-                guard let pluginId = action.pluginId,
-                      let effectIndex = sessionStore.currentSession.channels[channelIndex].effects.firstIndex(where: { $0.id == pluginId }) else { continue }
+                guard let slotIndex else { continue }
                 let windowManager = PluginWindowManager.shared
                 if value >= 0.5 {
-                    windowManager.openEffectEditor(for: channel, effectIndex: effectIndex, channelName: sessionStore.currentSession.channels[channelIndex].name)
+                    windowManager.openEffectEditor(for: channel, effectIndex: slotIndex, channelName: sessionStore.currentSession.channels[channelIndex].name)
                 } else {
-                    if let windowId = channel.effectWindowId(at: effectIndex) {
+                    if let windowId = channel.effectWindowId(at: slotIndex) {
                         windowManager.hideWindow(id: windowId)
                     }
                 }

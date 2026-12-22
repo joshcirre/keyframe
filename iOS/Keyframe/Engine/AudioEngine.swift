@@ -1,6 +1,7 @@
 import AVFoundation
 import AudioToolbox
 import QuartzCore
+import Synchronization
 
 struct AudioRoutePort: Identifiable, Equatable {
     let id: String
@@ -27,6 +28,11 @@ struct AudioOutputRoute: Equatable {
         guard let current else { return true }
         guard current.id != active.id else { return false }
         return current.isBuiltIn || deviceRemoved
+    }
+
+    /// True when the built-in microphone would hear itself through the built-in speaker.
+    static func wouldFeedBack(inputs: [AVAudioSession.Port], outputs: [AVAudioSession.Port]) -> Bool {
+        inputs.contains(.builtInMic) && outputs.contains(.builtInSpeaker)
     }
 }
 
@@ -72,6 +78,10 @@ final class AudioEngine {
     private(set) var availableOutputPairs: [AudioOutputPair] = [
         AudioOutputPair(id: 0, name: "MAIN 1/2", isAvailable: true)
     ]
+
+    private var isFeedbackRoute = false
+    /// True while audio channels are kept silent because they would feed back.
+    var isInputSilenced: Bool { isFeedbackRoute && channelStrips.contains { $0.kind == .audioInput } }
 
     /// Goes up with every restore, so results from an older one can be ignored.
     @ObservationIgnored private var restoreGeneration = 0
@@ -130,7 +140,7 @@ final class AudioEngine {
 
     private var meteringTimer: Timer?
     private var cpuTimer: Timer?
-    nonisolated(unsafe) private var pendingPeakLevel: Float = -60.0  // Updated from audio thread, read by timer
+    @ObservationIgnored private let pendingPeakLevel = Atomic<UInt32>((-60 as Float).bitPattern)  // Written by audio thread
     
     // MARK: - Initialization
     
@@ -220,6 +230,7 @@ final class AudioEngine {
         guard usesAudioSession else { return }
         let session = AVAudioSession.sharedInstance()
         let route = session.currentRoute
+        silenceInputIfNeeded(inputs: route.inputs.map(\.portType), outputs: route.outputs.map(\.portType))
 
         let input = route.inputs.first
         let output = route.outputs.first
@@ -244,6 +255,12 @@ final class AudioEngine {
             let name = index == 0 ? "MAIN \(first)/\(second)" : "OUT \(first)/\(second)"
             return AudioOutputPair(id: index, name: name, isAvailable: true)
         }
+    }
+
+    /// Instruments keep playing. Only live input goes silent, until the route is safe.
+    func silenceInputIfNeeded(inputs: [AVAudioSession.Port], outputs: [AVAudioSession.Port]) {
+        isFeedbackRoute = AudioOutputRoute.wouldFeedBack(inputs: inputs, outputs: outputs)
+        channelStrips.forEach { $0.isInputSilenced = isFeedbackRoute }
     }
 
     func setPreferredAudioInput(portUID: String?) {
@@ -647,6 +664,8 @@ final class AudioEngine {
         // Ensure audio session is active for background audio
         if usesAudioSession {
             try AVAudioSession.sharedInstance().setActive(true, options: .notifyOthersOnDeactivation)
+            // Activating can change the route, and the input must be silent before it is heard
+            refreshAudioRouteInfo()
         }
         guard connectMasterToOutput() else {
             throw NSError(domain: "AudioEngine", code: 1, userInfo: [NSLocalizedDescriptionKey: "No audio output available"])
@@ -710,6 +729,7 @@ final class AudioEngine {
             guard let self, let channel, !self.isBatchingMixerChanges else { return }
             self.onChannelMixerChanged?(channel)
         }
+        channel.isInputSilenced = isFeedbackRoute
         channelStrips.append(channel)
         connectChannelToMaster(channel)
         if kind == .audioInput {
@@ -870,7 +890,7 @@ final class AudioEngine {
                 guard let self = self else { return }
 
                 // Update master level (with slower decay for 50ms interval)
-                let pending = self.pendingPeakLevel
+                let pending = Float(bitPattern: self.pendingPeakLevel.load(ordering: .relaxed))
                 self.peakLevel = max(pending, self.peakLevel - 1.0)
 
                 // Update all channel strip meters
@@ -919,7 +939,7 @@ final class AudioEngine {
 
         // Convert to dB and store for timer to read (no main thread dispatch!)
         let db = maxSample > 0 ? 20 * log10(maxSample) : -60
-        pendingPeakLevel = db
+        pendingPeakLevel.store(db.bitPattern, ordering: .relaxed)
     }
 
     private func updateDSPLoad() {

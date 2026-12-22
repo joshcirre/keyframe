@@ -290,6 +290,29 @@ final class MacMIDITests: MacEngineTestCase {
         XCTAssertEqual(try received(), [[0x90, 48, 100], [0x80, 48, 0]])
     }
 
+    // MARK: - Control Bindings
+
+    func testABindingFollowsItsPluginNotItsPosition() throws {
+        let store = makeStore()
+        let first = TestAudioUnit.plugin("First", 10), second = TestAudioUnit.plugin("Second", 10)
+        let channel = MacChannelConfiguration(effects: [first, second])
+        restore([channel])
+        store.currentSession.channels = [channel]
+        store.currentSession.channels[0].effects.reverse()
+        midiEngine.setSessionStore(store)
+        midiEngine.controlBindings = [ControlBinding(
+            name: "Second",
+            input: ControlMIDIInput(messageType: .controlChange, number: 20, channel: nil, sourceName: nil),
+            behavior: .momentary,
+            actions: [ControlAction(kind: .pluginEnabled, channelId: channel.id, pluginId: second.id, displayName: "Second")]
+        )]
+
+        send(0xB0, 20, 0)
+        drainMainQueue()
+        let strip = audioEngine.channelStrips[0]
+        XCTAssertEqual(try strip.effectSlots.map { try testUnit($0.unit).shouldBypassEffect }, [false, true])
+    }
+
     // MARK: - Sources
 
     func testFallbackOnlyWhileTheSavedSourceIsNotConnected() throws {

@@ -35,6 +35,8 @@ struct KeyframeDocument: FileDocument {
             throw CocoaError(.fileReadCorruptFile)
         }
 
+        try MacSession.requireSupportedVersion(data)
+
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
 
@@ -88,7 +90,7 @@ extension MacSessionStore {
         defer { if isScoped { url.stopAccessingSecurityScopedResource() } }
 
         let data = try Data(contentsOf: url)
-        return try JSONDecoder().decode(MacSession.self, from: data).migrated()
+        return try MacSession.read(from: data)
     }
 
     /// Make another session the current document. It starts out unedited.
@@ -279,6 +281,9 @@ final class MacShowController {
         store.onSyncAUState = { [weak self] in
             self?.syncLiveState()
         }
+        PluginWindowManager.shared.onEditorHidden = { [weak self] in
+            self?.syncLiveState()
+        }
         audioEngine.onChannelStateChanged = { [weak self] in
             self?.mixerChanged()
         }
@@ -316,7 +321,9 @@ final class MacShowController {
 
         guard !store.unreadableData.isEmpty else { return }
         let files = store.unreadableData.compactMap(\.fileURL)
-        let labels = store.unreadableData.map(\.label).joined(separator: ", ")
+        let labels = store.unreadableData
+            .map { $0.label + ($0.isFromNewerVersion ? " (made with a newer version of Keyframe)" : "") }
+            .joined(separator: ", ")
         dialogs.reportProblem(
             "Some saved sessions could not be read",
             "Keyframe could not read: \(labels). The original data has been kept and will not be overwritten."
@@ -373,6 +380,7 @@ final class MacShowController {
         // Cleared first: nothing from the old channels may reach the new session
         audioEngine.removeAllChannels()
         store.replaceSession(session, from: url)
+        PluginWindowManager.shared.documentIsClean()
         restoreShow()
     }
 
@@ -436,6 +444,7 @@ final class MacShowController {
     private func write(to url: URL) -> Bool {
         do {
             try store.saveToFile(url)
+            PluginWindowManager.shared.documentIsClean()
             return true
         } catch {
             print("MacShowController: Failed to save \(url.path): \(error)")
@@ -451,6 +460,11 @@ final class MacShowController {
     /// Returns true when it is safe to discard the current show: nothing is unsaved, the
     /// save succeeded, or the user chose to lose the changes.
     func resolveUnsavedChanges(before action: String) -> Bool {
+        // Plugins do not say when they were edited, and their saved state can differ without
+        // an edit, so an editor that was on screen counts as one. Syncing marks the document.
+        if PluginWindowManager.shared.mayHaveUnsavedEdits {
+            syncLiveState()
+        }
         guard store.isDocumentDirty else { return true }
 
         switch dialogs.confirmUnsavedChanges(action) {

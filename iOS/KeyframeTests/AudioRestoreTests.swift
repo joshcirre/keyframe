@@ -8,11 +8,22 @@ final class AudioRestoreTests: XCTestCase {
     private let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
     private var graph: AVAudioEngine!
     private var loader: TestLoader!
+    private var directory: URL!
+    private var defaults: UserDefaults!
+    private var suiteName: String!
 
     override func setUp() async throws {
+        suiteName = "AudioRestoreTests-\(UUID().uuidString)"
+        directory = FileManager.default.temporaryDirectory.appending(path: suiteName)
+        defaults = UserDefaults(suiteName: suiteName)
         graph = AVAudioEngine()
         try graph.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 512)
         loader = TestLoader()
+    }
+
+    override func tearDown() async throws {
+        defaults.removePersistentDomain(forName: suiteName)
+        try? FileManager.default.removeItem(at: directory)
     }
 
     // MARK: - Restore Order
@@ -88,28 +99,107 @@ final class AudioRestoreTests: XCTestCase {
         XCTAssertTrue(strip.effects[0].auAudioUnit.shouldBypassEffect)
     }
 
-    /// The AI generator adds plugins first and writes their configuration afterwards.
-    func testPluginsAddedWithoutAnIDAreMatchedByComponent() async {
+    // MARK: - Unreadable Presets
+
+    func testUnreadablePresetIsKeptUntilTheCurrentSoundIsAccepted() async throws {
+        let garbage = Data("not a preset".utf8)
+        var sampler = PluginConfiguration.sampler
+        sampler.presetData = garbage
+        let delay = PluginConfiguration.effect(kAudioUnitSubType_Delay, presetData: garbage)
+        let store = SessionStore(directory: directory)
+        store.currentSession.channels = [ChannelConfiguration(instrument: sampler, effects: [delay])]
+        let engine = makeEngine()
+        await restore(store.currentSession.channels, on: engine)
+        let strip = engine.channelStrips[0]
+        XCTAssertEqual(strip.unreadableSlots.map(\.id), [sampler.id, delay.id])
+        XCTAssertTrue(strip.failedSlots.isEmpty)
+
+        strip.setEffectBypassed(true, at: 0)
+        strip.captureState(into: &store.currentSession.channels[0])
+        XCTAssertEqual(store.currentSession.channels[0].instrument?.presetData, garbage)
+        XCTAssertEqual(store.currentSession.channels[0].effects[0].presetData, garbage)
+        XCTAssertTrue(store.currentSession.channels[0].effects[0].isBypassed)
+
+        store.reportUnreadablePresets(in: engine.channelStrips)
+        XCTAssertNotNil(store.recoveryMessage)
+
+        store.useCurrentSound(ofSlot: delay.id, in: strip)
+        await waitUntil { strip.unreadableSlots.map(\.id) == [sampler.id] }
+        let saved = try XCTUnwrap(store.currentSession.channels[0].effects[0].presetData)
+        XCTAssertNoThrow(try PropertyListSerialization.propertyList(from: saved, format: nil))
+        XCTAssertEqual(store.currentSession.channels[0].instrument?.presetData, garbage)
+        let recovered = try FileManager.default.contentsOfDirectory(at: directory.appending(path: "Recovery"), includingPropertiesForKeys: nil)
+        XCTAssertEqual(try recovered.map { try Data(contentsOf: $0) }, [garbage])
+    }
+
+    func testUnreadablePresetStaysProtectedWhenItCannotBeSetAside() async throws {
+        let garbage = Data("not a preset".utf8)
+        let delay = PluginConfiguration.effect(kAudioUnitSubType_Delay, presetData: garbage)
+        try Data().write(to: directory)  // A file where the folder belongs
+        let store = SessionStore(directory: directory)
+        store.currentSession.channels = [ChannelConfiguration(effects: [delay])]
+        let engine = makeEngine()
+        await restore(store.currentSession.channels, on: engine)
+
+        store.useCurrentSound(ofSlot: delay.id, in: engine.channelStrips[0])
+        await waitUntil { store.recoveryMessage != nil }
+
+        XCTAssertEqual(engine.channelStrips[0].unreadableSlots.map(\.id), [delay.id])
+        XCTAssertEqual(store.currentSession.channels[0].effects[0].presetData, garbage)
+    }
+
+    // MARK: - Adding Effects
+
+    func testEffectsAddedTogetherAreSavedInChainOrder() async throws {
+        let store = SessionStore(directory: directory)
         let engine = makeEngine()
         let strip = engine.addChannel()!
-        for subType in [kAudioUnitSubType_Reverb2, kAudioUnitSubType_Delay] {
-            await withCheckedContinuation { continuation in
-                strip.addEffect(PluginConfiguration.effect(subType).audioComponentDescription) { success, _ in
-                    XCTAssertTrue(success)
-                    continuation.resume()
-                }
+        store.currentSession.channels = [ChannelConfiguration(id: strip.id)]
+        var saved: [PluginConfiguration] { store.currentSession.channels[0].effects }
+
+        // Two of the same plugin, so matching by component would confuse them
+        let slow = PluginConfiguration.effect(kAudioUnitSubType_Delay)
+        let missing = PluginConfiguration.effect(TestLoader.missingSubType)
+        let fast = PluginConfiguration.effect(kAudioUnitSubType_Delay)
+        loader.held = [kAudioUnitSubType_Delay]
+        var finished = 0
+        func add(_ plugin: PluginConfiguration) {
+            strip.addEffect(plugin.audioComponentDescription, id: plugin.id) { success, _ in
+                XCTAssertEqual(success, plugin != missing)
+                if success { store.addEffect(plugin, to: strip) }
+                finished += 1
             }
         }
+        add(slow)
+        await waitUntil { self.loader.heldCount == 1 }
+        loader.held = []
+        add(missing)
+        add(fast)
+        await waitUntil { finished == 2 }
+        XCTAssertEqual(saved.map(\.id), [fast.id])
 
-        var channel = ChannelConfiguration(id: strip.id, effects: [
-            .effect(TestLoader.missingSubType), .effect(kAudioUnitSubType_Reverb2), .effect(kAudioUnitSubType_Delay)
-        ])
-        strip.captureState(into: &channel)
+        // A MIDI control finds its effect while the lists still differ
+        store.currentSession.controlBindings = [ControlBinding(
+            name: "Enable",
+            input: ControlMIDIInput(messageType: .controlChange, number: 20),
+            behavior: .continuous,
+            actions: [ControlAction(kind: .pluginEnabled, channelId: strip.id, pluginId: fast.id, displayName: "Enable")]
+        )]
+        let midi = MIDIEngine(defaults: defaults, sessionStore: store)
+        midi.testOutput = .init(strips: [strip]) { _, _ in }
+        midi.receive([.init(status: 0xB0, data1: 20, data2: 0)], from: nil)
+        XCTAssertEqual(strip.effectSlots.first { $0.id == fast.id }?.isBypassed, true)
+        XCTAssertEqual(strip.effectSlots.first { $0.id == slow.id }?.isBypassed, false)
+        XCTAssertEqual(saved.map(\.isBypassed), [true])
 
-        XCTAssertNil(channel.effects[0].presetData)
-        XCTAssertNotNil(channel.effects[1].presetData)
-        XCTAssertNotNil(channel.effects[2].presetData)
-        XCTAssertEqual(strip.effectSlots.map(\.id), channel.effects.dropFirst().map(\.id))
+        loader.releaseHeld()
+        await waitUntil { finished == 3 }
+        XCTAssertEqual(saved.map(\.id), [slow.id, fast.id])
+        XCTAssertEqual(strip.effectSlots.map(\.id), [slow.id, fast.id])
+
+        strip.captureState(into: &store.currentSession.channels[0])
+        XCTAssertEqual(saved.map(\.isBypassed), [false, true])
+        XCTAssertTrue(saved.allSatisfy { $0.presetData != nil })
     }
 
     // MARK: - Late and Missing Results
@@ -135,7 +225,7 @@ final class AudioRestoreTests: XCTestCase {
         let engine = makeEngine()
         let strip = engine.addChannel()!
         let reported = expectation(description: "completion called")
-        strip.loadInstrument(PluginConfiguration.sampler.audioComponentDescription) { success, _ in
+        strip.loadInstrument(PluginConfiguration.sampler.audioComponentDescription, id: UUID()) { success, _ in
             XCTAssertFalse(success)
             reported.fulfill()
         }
@@ -297,6 +387,36 @@ final class AudioRestoreTests: XCTestCase {
         XCTAssertLessThan(try render(cycles: 1).peak, 0.001)
     }
 
+    func testFeedbackRule() {
+        XCTAssertTrue(AudioOutputRoute.wouldFeedBack(inputs: [.builtInMic], outputs: [.builtInSpeaker]))
+        XCTAssertFalse(AudioOutputRoute.wouldFeedBack(inputs: [.builtInMic], outputs: [.headphones]))
+        XCTAssertFalse(AudioOutputRoute.wouldFeedBack(inputs: [.usbAudio], outputs: [.builtInSpeaker]))
+        XCTAssertFalse(AudioOutputRoute.wouldFeedBack(inputs: [.usbAudio], outputs: [.usbAudio]))
+        XCTAssertFalse(AudioOutputRoute.wouldFeedBack(inputs: [], outputs: [.builtInSpeaker]))
+    }
+
+    func testInputIsSilentWhileItWouldFeedBack() async throws {
+        try feedInput(0.5)
+        let engine = makeEngine()
+        engine.silenceInputIfNeeded(inputs: [.builtInMic], outputs: [.builtInSpeaker])
+        XCTAssertFalse(engine.isInputSilenced)  // There is nothing to silence yet
+        await restore([ChannelConfiguration(kind: .audioInput, volume: 0.8)], on: engine)
+        engine.start()
+
+        XCTAssertTrue(engine.isInputSilenced)
+        XCTAssertLessThan(try render(cycles: 8).peak, 0.001)
+        XCTAssertEqual(engine.channelStrips[0].volume, 0.8)
+        XCTAssertFalse(engine.channelStrips[0].isMuted)
+
+        engine.silenceInputIfNeeded(inputs: [.builtInMic], outputs: [.headphones])
+        XCTAssertFalse(engine.isInputSilenced)
+        XCTAssertGreaterThan(try render(cycles: 8).peak, 0.1)
+
+        engine.silenceInputIfNeeded(inputs: [.builtInMic], outputs: [.builtInSpeaker])
+        _ = try render(cycles: 8)
+        XCTAssertLessThan(try render(cycles: 1).peak, 0.001)
+    }
+
     // MARK: - Host Clock
 
     func testHostedPluginSeesAdvancingPosition() async throws {
@@ -415,6 +535,112 @@ final class AudioRestoreTests: XCTestCase {
         XCTAssertEqual(fixture.counts.broadcasts, 1)
     }
 
+    func testMediaServicesResetForgetsHeldNotesAndPedals() async {
+        let fixture = await makeCoordinator()
+        let midi = MIDIEngine.shared
+        let strip = ChannelStrip(engine: graph, index: 0, pluginLoader: { _, _ in })
+        strip.midiSourceName = nil
+        midi.testOutput = .init(strips: [strip]) { _, _ in }
+        defer { midi.testOutput = nil }
+        midi.receive([.init(status: 0x90, data1: 64, data2: 100), .init(status: 0xB0, data1: 64, data2: 127)], from: nil)
+        XCTAssertTrue(midi.hasActiveNoteState)
+        XCTAssertTrue(strip.isPedalHeld(64, by: nil))
+
+        fixture.engine.onMediaServicesReset?()
+
+        XCTAssertFalse(midi.hasActiveNoteState)
+        XCTAssertFalse(strip.isPedalHeld(64, by: nil))
+        await waitUntil { !fixture.engine.isRestoringPlugins }
+    }
+
+    func testReplacedInstrumentStartsWithPedalsUp() async {
+        let engine = makeEngine()
+        await restore([ChannelConfiguration(instrument: .sampler)], on: engine)
+        let strip = engine.channelStrips[0]
+        XCTAssertEqual(strip.movePedal(64, to: 127, from: "Keys"), 127)
+        strip.setEffectBypassed(true, at: 0)
+        XCTAssertTrue(strip.isPedalHeld(64, by: "Keys"))
+
+        await withCheckedContinuation { continuation in
+            strip.loadInstrument(PluginConfiguration.sampler.audioComponentDescription, id: UUID()) { _, _ in continuation.resume() }
+        }
+        XCTAssertFalse(strip.isPedalHeld(64, by: "Keys"))
+    }
+
+    // MARK: - Background Save
+
+    func testBackgroundSaveReadsOnePluginPerTurnAndEndsOnce() async throws {
+        let fixture = await makeBackgroundFixture()
+        fixture.store.currentSession.name = "Known already"
+        fixture.store.saveCurrentSession()
+
+        // Stands in for MIDI messages that arrive while the save is running
+        var capturedAtEachTurn: [Int] = []
+        func deliver() {
+            capturedAtEachTurn.append(fixture.captured)
+            if capturedAtEachTurn.count < 4 { DispatchQueue.main.async { deliver() } }
+        }
+        fixture.coordinator.saveForBackground()
+        deliver()
+        await waitUntil { fixture.task.ends == 1 }
+        XCTAssertEqual(capturedAtEachTurn, [0, 1, 2, 3])
+
+        XCTAssertEqual(try savedSession().name, "Known already")
+        XCTAssertTrue(try savedSession().channels[0].allPresets.allSatisfy { $0 != nil })
+        fixture.task.expire?()
+        XCTAssertEqual(fixture.task.ends, 1)
+    }
+
+    func testExpiredBackgroundSaveKeepsWhatItHas() async throws {
+        let fixture = await makeBackgroundFixture(presetData: try await delayState(wetDryMix: 12))
+        let original = fixture.store.currentSession.channels[0].allPresets
+        fixture.coordinator.saveForBackground()
+        DispatchQueue.main.async { fixture.task.expire?() }  // Straight after the first plugin
+        await waitUntil { fixture.task.ends == 1 }
+        let presets = try savedSession().channels[0].allPresets
+        XCTAssertNotEqual(presets[0], original[0])
+        XCTAssertEqual(Array(presets.dropFirst()), Array(original.dropFirst()))
+
+        // Nothing carries on afterwards
+        await nextTurn()
+        await nextTurn()
+        XCTAssertEqual(fixture.store.currentSession.channels[0].allPresets, presets)
+        XCTAssertEqual(fixture.task.ends, 1)
+    }
+
+    /// A copy made with Save As has the same channel and plugin ids as the original.
+    func testLoadingASessionStopsTheBackgroundSave() async throws {
+        let fixture = await makeBackgroundFixture()
+        let old = fixture.store.currentSession
+        let copy = Session(name: "Copy", channels: old.channels)
+        loader.held = [kAudioUnitSubType_Sampler, kAudioUnitSubType_Delay, kAudioUnitSubType_Reverb2]
+
+        fixture.coordinator.saveForBackground()
+        DispatchQueue.main.async {
+            XCTAssertEqual(fixture.captured, 1)
+            fixture.coordinator.loadSession(copy)
+        }
+        for _ in 0..<4 { await nextTurn() }
+
+        XCTAssertEqual(fixture.store.currentSession.id, copy.id)
+        XCTAssertEqual(fixture.captured, 0)
+        await waitUntil { fixture.task.ends == 1 }
+        XCTAssertEqual(try savedSession().id, copy.id)
+        loader.releaseHeld()
+        await waitUntil { !fixture.engine.isRestoringPlugins }
+    }
+
+    func testSecondBackgroundSaveReplacesTheFirst() async throws {
+        let fixture = await makeBackgroundFixture()
+        fixture.coordinator.saveForBackground()
+        await nextTurn()
+        fixture.coordinator.saveForBackground()
+        await waitUntil { fixture.task.ends == 2 }
+        XCTAssertTrue(try savedSession().channels[0].allPresets.allSatisfy { $0 != nil })
+        for _ in 0..<4 { await nextTurn() }
+        XCTAssertEqual(fixture.task.ends, 2)
+    }
+
     // MARK: - CPU Meter
 
     func testCPUMeterReleasesThreadPorts() {
@@ -501,6 +727,52 @@ final class AudioRestoreTests: XCTestCase {
         return try XCTUnwrap(tree.parameter(withAddress: AUParameterAddress(kDelayParam_WetDryMix))).value
     }
 
+    private final class FakeBackgroundTask {
+        var ends = 0
+        var expire: (() -> Void)?
+    }
+
+    @MainActor
+    private struct BackgroundFixture {
+        let coordinator: PerformanceCoordinator
+        let engine: AudioEngine
+        let store: SessionStore
+        let task: FakeBackgroundTask
+        var captured: Int { store.currentSession.channels[0].allPresets.compactMap { $0 }.count }
+    }
+
+    /// One channel with three plugins, saving to a folder of its own.
+    private func makeBackgroundFixture(presetData: Data? = nil) async -> BackgroundFixture {
+        let store = SessionStore(directory: directory)
+        var sampler = PluginConfiguration.sampler
+        sampler.presetData = presetData
+        store.currentSession = Session(channels: [ChannelConfiguration(instrument: sampler, effects: [
+            .effect(kAudioUnitSubType_Delay, presetData: presetData), .effect(kAudioUnitSubType_Reverb2, presetData: presetData)
+        ])])
+        let engine = makeEngine()
+        let coordinator = PerformanceCoordinator(audioEngine: engine, sessionStore: store)
+        let task = FakeBackgroundTask()
+        coordinator.broadcast = { _ in }
+        coordinator.beginBackgroundTask = { expire in
+            task.expire = expire
+            return { task.ends += 1 }
+        }
+        coordinator.launchIfNeeded()
+        await waitUntil { coordinator.isReady }
+        return BackgroundFixture(coordinator: coordinator, engine: engine, store: store, task: task)
+    }
+
+    private func savedSession() throws -> Session {
+        try JSONDecoder().decode(Session.self, from: Data(contentsOf: directory.appending(path: "CurrentSession.json")))
+    }
+
+    /// Returns after the work already on the main queue, as a MIDI message would arrive.
+    private func nextTurn() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+    }
+
     private final class Counts {
         var saves = 0
         var broadcasts = 0
@@ -544,6 +816,10 @@ final class AudioRestoreTests: XCTestCase {
         await waitUntil { coordinator.isReady }
         return (coordinator, engine, song, counts)
     }
+}
+
+private extension ChannelConfiguration {
+    var allPresets: [Data?] { [instrument?.presetData] + effects.map(\.presetData) }
 }
 
 // MARK: - Test Loader

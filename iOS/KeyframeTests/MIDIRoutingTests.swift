@@ -53,7 +53,8 @@ final class MIDIRoutingTests: XCTestCase {
         engine.receive([.init(status: status, data1: data1, data2: data2)], from: endpoint)
     }
 
-    /// Note-ons minus note-offs for each strip, channel and note
+    /// Note-ons minus note-offs for each strip, channel and note. That is what stays sounding on
+    /// a synth that starts a voice for every note-on.
     private var heldNotes: [[Int]: Int] {
         var held: [[Int]: Int] = [:]
         for message in sent {
@@ -65,6 +66,10 @@ final class MIDIRoutingTests: XCTestCase {
             }
         }
         return held.filter { $0.value != 0 }
+    }
+
+    private var pedals: [[UInt8]] {
+        sent.filter { $0.bytes[0] == 0xB0 && [64, 66].contains($0.bytes[1]) }.map { Array($0.bytes.dropFirst()) }
     }
 
     private func noteOns(strip: Int = 0) -> [UInt8] {
@@ -199,13 +204,46 @@ final class MIDIRoutingTests: XCTestCase {
         // C# and C both sound as C in C major
         play(engine, 0x90, 60, 100)
         play(engine, 0x90, 61, 100)
+        // The second one starts the note again, without leaving two voices
+        XCTAssertEqual(sent.map(\.bytes), [[0x90, 60, 100], [0x80, 60, 0], [0x90, 60, 100]])
         play(engine, 0x90, 61, 100)  // Duplicate must not release the C that is still held
-        XCTAssertFalse(sent.contains { $0.bytes[0] == 0x80 })
+        XCTAssertEqual(heldNotes, [[0, 0, 60]: 1])
+
+        sent = []
         play(engine, 0x80, 61)
-        XCTAssertFalse(sent.contains { $0.bytes[0] == 0x80 })
+        XCTAssertEqual(sent, [])
         play(engine, 0x80, 60)
-        XCTAssertEqual(sent.last, Sent(strip: 0, bytes: [0x80, 60, 0]))
+        XCTAssertEqual(sent, [Sent(strip: 0, bytes: [0x80, 60, 0])])
         XCTAssertFalse(engine.hasActiveNoteState)
+    }
+
+    func testEveryStartedVoiceIsReleased() async throws {
+        for mode in ChordPadPerformanceMode.allCases {
+            sent = []
+            let strips = makeStrips(1)
+            strips[0].isChordPadTarget = true
+            strips[0].isSingleNoteTarget = true
+            let engine = makeEngine(strips)
+            configureChordPad(engine, mode)
+            engine.chordPadStrumIntervalMs = 5
+            engine.currentBPM = 1  // Keeps the arp timer out of the way
+            engine.chordMapping.secondaryZoneEnabled = true
+            engine.chordMapping.secondaryButtonMap = [70: 1]
+
+            play(engine, 0x90, 48, 100, from: 1)  // Already holds the C of the chord
+            play(engine, 0x90, 36, 100, from: 2)
+            play(engine, 0x90, 70, 100, from: 2)
+            for _ in 0..<4 { engine.advanceArp(for: "Pads|0|36", velocity: 100) }
+            try await Task.sleep(for: .milliseconds(60))
+            XCTAssertTrue(heldNotes.values.allSatisfy { $0 == 1 }, "\(mode)")
+
+            play(engine, 0x80, 36, from: 2)
+            play(engine, 0x80, 70, from: 2)
+            XCTAssertEqual(heldNotes, [[0, 0, 48]: 1], "\(mode)")
+            play(engine, 0x90, 36, 100, from: 2)
+            engine.releaseAllNotes()
+            XCTAssertEqual(heldNotes, [:], "\(mode)")
+        }
     }
 
     func testNoteOffNeverReleasesAnotherSourcesNote() {
@@ -318,6 +356,78 @@ final class MIDIRoutingTests: XCTestCase {
         XCTAssertEqual(heldNotes, [:])
     }
 
+    // MARK: - Pedals
+
+    func testPedalComesUpAfterRoutingChanges() {
+        let changes: [(MIDIEngine, ChannelStrip) -> Void] = [
+            { $1.midiSourceName = "Pads" },
+            { $1.midiSourceName = "__none__" },
+            { $1.midiChannel = 5 },
+            { engine, _ in engine.chordPadSourceName = "Keys" },
+            { engine, _ in engine.isCCLearningMode = true }
+        ]
+        for (index, change) in changes.enumerated() {
+            for cc: UInt8 in [64, 66] {
+                sent = []
+                let strips = makeStrips(1)
+                let engine = makeEngine(strips)
+                play(engine, 0xB0, cc, 127)
+                change(engine, strips[0])
+                play(engine, 0xB0, cc, 0)
+                XCTAssertEqual(pedals, [[cc, 127], [cc, 0]], "change \(index)")
+
+                // It no longer belongs to this source
+                play(engine, 0xB0, cc, 90)
+                XCTAssertEqual(pedals.count, 2, "change \(index)")
+            }
+        }
+    }
+
+    func testFurthestPedalWinsAndHalfPedalValuesAreKept() {
+        let engine = makeEngine(makeStrips(1))
+        play(engine, 0xB0, 64, 50, from: 1)
+        play(engine, 0xB0, 64, 30, from: 2)   // Hidden by the other source
+        play(engine, 0xB0, 64, 90, from: 2)
+        play(engine, 0xB0, 64, 90, from: 2)
+        play(engine, 0xB0, 64, 0, from: 2)    // Falls back to the other source
+        play(engine, 0xB0, 64, 41, from: 1)
+        play(engine, 0xB0, 64, 0, from: 1)
+        XCTAssertEqual(pedals, [[64, 50], [64, 90], [64, 50], [64, 41], [64, 0]])
+
+        // Unplugging does the same
+        sent = []
+        play(engine, 0xB0, 64, 100, from: 1)
+        play(engine, 0xB0, 64, 40, from: 2)
+        engine.updateSourceNames([2: "Pads"])
+        XCTAssertEqual(pedals, [[64, 100], [64, 40]])
+    }
+
+    func testPanicForgetsPedals() {
+        let engine = makeEngine(makeStrips(1))
+        play(engine, 0xB0, 64, 127, from: 1)
+        engine.panicAllNotesOff()
+        sent = []
+        play(engine, 0xB0, 64, 60, from: 2)
+        play(engine, 0xB0, 64, 0, from: 2)
+        XCTAssertEqual(pedals, [[64, 60], [64, 0]])
+    }
+
+    func testMappedPedalIsConsumed() {
+        let strips = makeStrips(1)
+        let engine = makeEngine(strips)
+        sessionStore.currentSession.channels = [ChannelConfiguration(id: strips[0].id)]
+        sessionStore.currentSession.controlBindings = [ControlBinding(
+            name: "Pedal",
+            input: ControlMIDIInput(messageType: .controlChange, number: 64),
+            behavior: .continuous,
+            actions: [ControlAction(kind: .channelVolume, channelId: strips[0].id, displayName: "Volume")]
+        )]
+        play(engine, 0xB0, 64, 127)
+        play(engine, 0xB0, 64, 0)
+        XCTAssertEqual(sent, [])
+        XCTAssertEqual(strips[0].volume, 0)
+    }
+
     // MARK: - Triggers
 
     func testMatchedSongTriggerDoesNotSound() {
@@ -420,6 +530,7 @@ final class MIDIRoutingTests: XCTestCase {
 
         play(engine, 0x90, 36, 100, from: 2)  // C E G
         play(engine, 0x90, 70, 100, from: 2)  // C
+        sent.removeAll { $0.bytes[0] == 0x80 }  // The C was started again
         play(engine, 0x80, 70, from: 2)
         XCTAssertFalse(sent.contains { $0.bytes[0] == 0x80 }, "The chord still holds the C")
         play(engine, 0x80, 36, from: 2)

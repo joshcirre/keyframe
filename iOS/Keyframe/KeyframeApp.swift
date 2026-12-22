@@ -58,14 +58,16 @@ final class PerformanceCoordinator {
 
     @ObservationIgnored private let audioEngine: AudioEngine
     @ObservationIgnored private let midiEngine = MIDIEngine.shared
-    @ObservationIgnored private let sessionStore = SessionStore.shared
+    @ObservationIgnored private let sessionStore: SessionStore
     @ObservationIgnored private let remoteHost = KeyframeRemoteHost.shared
     @ObservationIgnored private let defaults = UserDefaults.standard
     @ObservationIgnored private var hasLaunched = false
     @ObservationIgnored private var activation = 0
+    @ObservationIgnored private var backgroundSave: BackgroundSave?
 
     // Replaced in tests to count side effects
-    @ObservationIgnored var save: () -> Void = { SessionStore.shared.saveCurrentSession() }
+    @ObservationIgnored var save: () -> Void
+    @ObservationIgnored var beginBackgroundTask = UIApplication.beginSaveTask
     @ObservationIgnored var broadcast: (Broadcast) -> Void = { broadcast in
         switch broadcast {
         case .state: KeyframeRemoteHost.shared.broadcastState()
@@ -74,8 +76,11 @@ final class PerformanceCoordinator {
         }
     }
 
-    init(audioEngine: AudioEngine) {
+    init(audioEngine: AudioEngine, sessionStore: SessionStore? = nil) {
+        let sessionStore = sessionStore ?? .shared
         self.audioEngine = audioEngine
+        self.sessionStore = sessionStore
+        save = { sessionStore.saveCurrentSession() }
         isFreeModeEnabled = defaults.bool(forKey: "performFreeModeEnabled")
         freeModeRootNote = defaults.integer(forKey: "performFreeModeRootNote")
     }
@@ -106,6 +111,8 @@ final class PerformanceCoordinator {
             self.broadcast(.masterVolume(volume))
         }
         audioEngine.onMediaServicesReset = { [weak self] in
+            // The old instruments are gone, so nothing they were holding may reach the new ones
+            self?.midiEngine.panicAllNotesOff()
             self?.activateSession(.recovery)
         }
 
@@ -158,6 +165,7 @@ final class PerformanceCoordinator {
     func activateSession(_ reason: SessionActivation) {
         activation += 1
         let current = activation
+        finishBackgroundSave()
 
         if reason == .load {
             leaveFreeMode()
@@ -186,6 +194,9 @@ final class PerformanceCoordinator {
             if reason == .load {
                 self.save()
             }
+            if reason != .recovery {
+                self.sessionStore.reportUnreadablePresets(in: self.audioEngine.channelStrips)
+            }
             self.broadcast(.state)
         }
 
@@ -195,12 +206,71 @@ final class PerformanceCoordinator {
         }
     }
 
-    /// Nothing after this is guaranteed to run once the app is in the background.
+    // MARK: - Background Save
+
+    private final class BackgroundSave {
+        let sessionID: UUID
+        var plugins: ArraySlice<(strip: ChannelStrip, slotID: UUID)>
+        var endTask: (() -> Void)?
+
+        init(sessionID: UUID, plugins: [(strip: ChannelStrip, slotID: UUID)]) {
+            self.sessionID = sessionID
+            self.plugins = plugins[...]
+        }
+
+        func end() {
+            endTask?()
+            endTask = nil
+        }
+    }
+
+    /// Music keeps playing in the background and MIDI arrives on the main queue, so read one
+    /// plugin per turn and never wait for the disk. Coming back to the front changes nothing.
     func saveForBackground() {
         guard isReady else { return }
-        sessionStore.syncPluginStateFromAudioEngine()
+        finishBackgroundSave()
+
+        let work = BackgroundSave(
+            sessionID: sessionStore.currentSession.id,
+            plugins: audioEngine.channelStrips.flatMap { strip in strip.loadedSlotIDs.map { (strip, $0) } }
+        )
+        backgroundSave = work
+        work.endTask = beginBackgroundTask { [weak self] in
+            guard let self else { return }
+            if work === self.backgroundSave {
+                self.backgroundSave = nil
+                self.save()
+            }
+            self.sessionStore.flushPendingSave()
+            work.end()
+        }
+
+        sessionStore.writePendingSave()
+        captureNextPlugin(for: work)
+    }
+
+    private func captureNextPlugin(for work: BackgroundSave) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, work === self.backgroundSave else { return }
+            guard self.sessionStore.currentSession.id == work.sessionID, let plugin = work.plugins.popFirst() else {
+                self.finishBackgroundSave()
+                return
+            }
+            // Channel ids survive a rebuild and Save As, so compare the strip itself
+            if self.audioEngine.channel(id: plugin.strip.id) === plugin.strip {
+                self.sessionStore.capturePluginState(ofSlot: plugin.slotID, from: plugin.strip)
+            }
+            self.captureNextPlugin(for: work)
+        }
+    }
+
+    /// Write whatever has been captured. Plugins not reached yet keep their last saved state.
+    private func finishBackgroundSave() {
+        guard let work = backgroundSave else { return }
+        backgroundSave = nil
         save()
-        sessionStore.flushPendingSave()
+        sessionStore.writePendingSave()
+        sessionStore.afterPendingWrites { work.end() }
     }
 
     // MARK: - Songs

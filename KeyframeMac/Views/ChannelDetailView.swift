@@ -885,9 +885,9 @@ struct PluginBrowserSheet: View {
                 }
             }
         } else {
-            channel.addEffect(configuration) { success, error in
+            channel.addEffect(configuration) { [channel] success, error in
                 if success {
-                    config.effects.append(configuration)
+                    config.insertEffect(configuration, inOrderOf: channel.effectSlots)
                 }
             }
         }

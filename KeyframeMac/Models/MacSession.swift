@@ -199,7 +199,7 @@ final class MacSessionStore: ObservableObject {
         guard let data = defaults.data(forKey: currentSessionKey) else { return }
 
         do {
-            currentSession = try JSONDecoder().decode(MacSession.self, from: data).migrated()
+            currentSession = try MacSession.read(from: data)
             // Older versions never recorded this, so assume there may be unsaved work
             isDocumentDirty = defaults.object(forKey: documentDirtyKey) as? Bool
                 ?? !currentSession.channels.isEmpty
@@ -682,6 +682,14 @@ struct MacChannelConfiguration: Identifiable, Equatable {
         self.audioInputDeviceUID = audioInputDeviceUID
         self.audioInputDisplayName = audioInputDisplayName
         self.keyboardZones = keyboardZones
+    }
+
+    /// Declare an effect that finished loading, at the position its slot has in the chain.
+    /// Effects can finish loading in a different order than they were added.
+    mutating func insertEffect(_ effect: MacPluginConfiguration, inOrderOf slots: [MacEffectSlot]) {
+        let laterIds = Set(slots.drop { $0.id != effect.id }.dropFirst().map(\.id))
+        let position = effects.firstIndex { laterIds.contains($0.id) } ?? effects.endIndex
+        effects.insert(effect, at: position)
     }
 }
 
@@ -1307,7 +1315,33 @@ extension AudioComponentDescription: Equatable {
 
 // MARK: - Migration
 
+/// Saving a session this version only partly understands would discard the rest of it
+struct MacNewerVersionError: LocalizedError {
+    var errorDescription: String? {
+        "This session was made with a newer version of Keyframe. Update Keyframe to open it."
+    }
+}
+
 extension MacSession {
+    private struct Version: Decodable {
+        var formatVersion: Int?
+    }
+
+    /// Throws when the data comes from a newer version. Checked before decoding, because a
+    /// newer format may not decode at all, and that should not be reported as damage.
+    static func requireSupportedVersion(_ data: Data) throws {
+        if let version = (try? JSONDecoder().decode(Version.self, from: data))?.formatVersion,
+           version > currentFormatVersion {
+            throw MacNewerVersionError()
+        }
+    }
+
+    /// Decode a stored session and bring it up to date
+    static func read(from data: Data) throws -> MacSession {
+        try requireSupportedVersion(data)
+        return try JSONDecoder().decode(MacSession.self, from: data).migrated()
+    }
+
     /// Bring sessions saved by older versions up to date.
     ///
     /// Older versions gave every channel a new id at each launch, so stored channel
@@ -1380,6 +1414,10 @@ extension MacSession {
             channels[index].volume = strip.volume
             channels[index].pan = strip.pan
             channels[index].isMuted = strip.isMuted
+            for slot in strip.effectSlots {
+                guard let effectIndex = channels[index].effects.firstIndex(where: { $0.id == slot.id }) else { continue }
+                channels[index].effects[effectIndex].isBypassed = slot.isBypassed
+            }
         }
     }
 

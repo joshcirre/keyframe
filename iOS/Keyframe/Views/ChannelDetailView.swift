@@ -18,6 +18,7 @@ struct ChannelDetailView: View {
     @State private var showingEffectPicker = false
     @State private var showingPluginUI = false
     @State private var pluginViewController: UIViewController?
+    @State private var openPluginID: UUID?
     @State private var isLearningFaderCC = false
     @State private var isLearningFaderNote = false
     @State private var showingDeleteConfirmation = false
@@ -85,6 +86,9 @@ struct ChannelDetailView: View {
             }
         }
         .sheet(isPresented: $showingPluginUI, onDismiss: {
+            if let openPluginID {
+                SessionStore.shared.useCurrentSound(ofSlot: openPluginID, in: channel)
+            }
             // Sync plugin preset state back to session when UI is dismissed
             SessionStore.shared.syncPluginStateFromAudioEngine()
             SessionStore.shared.saveCurrentSession()
@@ -110,7 +114,7 @@ struct ChannelDetailView: View {
                 channelId: config.id,
                 pluginId: target.plugin.id,
                 pluginName: target.plugin.name,
-                parameters: channel.getEffectParameters(at: target.effectIndex)
+                parameters: channel.effectIndex(id: target.id).map(channel.getEffectParameters) ?? []
             )
         }
         .confirmationDialog("Delete Channel", isPresented: $showingDeleteConfirmation) {
@@ -370,6 +374,19 @@ struct ChannelDetailView: View {
                 }
             }
             .foregroundStyle(TEColors.red)
+        } else if channel.unreadableSlots.contains(where: { $0.id == plugin.id }) {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12, weight: .bold))
+                Text("SAVED SOUND COULD NOT BE READ. PLAYING THE DEFAULT")
+                    .font(TEFonts.mono(9, weight: .bold))
+                    .lineLimit(3)
+                Spacer()
+                TEButton(label: "USE CURRENT SOUND", style: .secondary) {
+                    SessionStore.shared.useCurrentSound(ofSlot: plugin.id, in: channel)
+                }
+            }
+            .foregroundStyle(TEColors.red)
         }
     }
 
@@ -512,8 +529,8 @@ struct ChannelDetailView: View {
     }
     
     private func effectSlot(effect: PluginConfiguration, index: Int) -> some View {
-        // Use observable effectBypasses array for SwiftUI reactivity
-        let isBypassed = channel.effectBypasses[safe: index] ?? false
+        // Read from the observable slots for SwiftUI reactivity
+        let isBypassed = channel.effectSlots.first { $0.id == effect.id }?.isBypassed ?? false
         
         return HStack(spacing: 12) {
             // Index
@@ -539,7 +556,7 @@ struct ChannelDetailView: View {
             
             // UI button
             Button {
-                openEffectUI(at: index)
+                openEffectUI(effect.id)
             } label: {
                 Text("UI")
                     .font(TEFonts.mono(10, weight: .bold))
@@ -553,7 +570,7 @@ struct ChannelDetailView: View {
             }
 
             Button {
-                effectControlTarget = EffectControlTarget(effectIndex: index, plugin: effect)
+                effectControlTarget = EffectControlTarget(plugin: effect)
             } label: {
                 Text("CTRL")
                     .font(TEFonts.mono(9, weight: .bold))
@@ -565,11 +582,10 @@ struct ChannelDetailView: View {
             
             // Bypass toggle
             Button {
-                // Toggle using observable state
-                let currentBypass = channel.effectBypasses[safe: index] ?? false
-                channel.setEffectBypassed(!currentBypass, at: index)
-                if config.effects.indices.contains(index) {
-                    config.effects[index].isBypassed = !currentBypass
+                guard let slotIndex = channel.effectIndex(id: effect.id) else { return }
+                channel.setEffectBypassed(!isBypassed, at: slotIndex)
+                if let savedIndex = config.effects.firstIndex(where: { $0.id == effect.id }) {
+                    config.effects[savedIndex].isBypassed = !isBypassed
                 }
             } label: {
                 Rectangle()
@@ -585,10 +601,10 @@ struct ChannelDetailView: View {
             // Remove
             Button {
                 SessionStore.shared.removeControlBindings(channelId: config.id, pluginId: effect.id)
-                channel.removeEffect(at: index)
-                if index < config.effects.count {
-                    config.effects.remove(at: index)
+                if let slotIndex = channel.effectIndex(id: effect.id) {
+                    channel.removeEffect(at: slotIndex)
                 }
+                config.effects.removeAll { $0.id == effect.id }
                 SessionStore.shared.saveCurrentSession()
                 // Ensure channel connections to master are maintained
                 AudioEngine.shared.ensureChannelConnections()
@@ -1031,7 +1047,7 @@ struct ChannelDetailView: View {
         channel.addEffect(component.audioComponentDescription, id: plugin.id, name: plugin.name) { success, error in
             if success {
                 channel.effectInfos.append(pluginManager.getInfo(for: component))
-                config.effects.append(plugin)
+                SessionStore.shared.addEffect(plugin, to: channel)
             }
         }
     }
@@ -1039,15 +1055,18 @@ struct ChannelDetailView: View {
     private func openInstrumentUI() {
         channel.getInstrumentViewController { vc in
             if let vc = vc {
+                openPluginID = config.instrument?.id
                 pluginViewController = vc
                 showingPluginUI = true
             }
         }
     }
     
-    private func openEffectUI(at index: Int) {
+    private func openEffectUI(_ id: UUID) {
+        guard let index = channel.effectIndex(id: id) else { return }
         channel.getEffectViewController(at: index) { vc in
             if let vc = vc {
+                openPluginID = id
                 pluginViewController = vc
                 showingPluginUI = true
             }
@@ -1056,7 +1075,6 @@ struct ChannelDetailView: View {
 }
 
 private struct EffectControlTarget: Identifiable {
-    let effectIndex: Int
     let plugin: PluginConfiguration
     var id: UUID { plugin.id }
 }

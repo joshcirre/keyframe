@@ -26,7 +26,16 @@ final class TestAudioUnit: AUAudioUnit {
 
     override var fullState: [String: Any]? {
         get { ["sound": sound] }
-        set { sound = newValue?["sound"] as? String ?? "factory" }
+        set {
+            sound = newValue?["sound"] as? String ?? "factory"
+            shouldBypassEffect = false  // As a plugin that keeps bypass in its state would
+        }
+    }
+
+    private var isBypassed = false
+    override var shouldBypassEffect: Bool {
+        get { isBypassed }
+        set { isBypassed = newValue }
     }
 
     override var scheduleMIDIEventBlock: AUScheduleMIDIEventBlock? {
@@ -142,6 +151,7 @@ class MacEngineTestCase: XCTestCase {
         audioEngine.unloadBackingTrack()
         audioEngine.stop()
         audioEngine.removeAllChannels()
+        PluginWindowManager.shared.documentIsClean()
         audioEngine = nil
         engine = nil
         defaults.removePersistentDomain(forName: suiteName)
@@ -229,6 +239,78 @@ final class MacAudioTests: MacEngineTestCase {
         XCTAssertEqual(session.channels[0].effects.map(\.id), [missing.id, present.id])
         XCTAssertEqual(session.channels[0].effects[0].presetData, missing.presetData)
         XCTAssertEqual(try TestAudioUnit.sound(in: session.channels[0].effects[1].presetData), "edited")
+    }
+
+    func testEffectsAddedWhileAnotherLoadsAreDeclaredInChainOrder() throws {
+        var config = MacChannelConfiguration()
+        let strip = audioEngine.addChannel(id: config.id)
+        func add(_ plugin: MacPluginConfiguration, succeeds: Bool = true) -> XCTestExpectation {
+            let finished = expectation(description: plugin.name)
+            strip.addEffect(plugin) { success, _ in
+                XCTAssertEqual(success, succeeds)
+                if success { config.insertEffect(plugin, inOrderOf: strip.effectSlots) }
+                finished.fulfill()
+            }
+            return finished
+        }
+
+        // Two instances of one plugin, so only their ids tell them apart
+        let slow = TestAudioUnit.plugin("Slow", 10, sound: "slow")
+        let fast = TestAudioUnit.plugin("Fast", 10, sound: "fast")
+        loader.held = [10]
+        loader.unavailable = [11]
+        let slowAdded = add(slow)
+        loader.held = []
+        wait(for: [add(fast), add(TestAudioUnit.plugin("Broken", 11), succeeds: false)], timeout: 10)
+        XCTAssertEqual(config.effects.map(\.id), [fast.id])
+
+        loader.releaseHeld()
+        wait(for: [slowAdded], timeout: 10)
+        XCTAssertEqual(strip.effectSlots.map(\.id), [slow.id, fast.id])
+        XCTAssertEqual(config.effects, [slow, fast])
+    }
+
+    // MARK: - Bypass
+
+    func testBypassIsRestoredAfterStateAndSurvivesAMissingPlugin() throws {
+        loader.unavailable = [11]
+        var session = MacSession()
+        session.channels = [MacChannelConfiguration(effects: [
+            TestAudioUnit.plugin("Present", 10, sound: "saved"),
+            TestAudioUnit.plugin("Missing", 11),
+        ])]
+        session.channels[0].effects[0].isBypassed = true
+        session.channels[0].effects[1].isBypassed = true
+        restore(session.channels)
+
+        let strip = audioEngine.channelStrips[0]
+        XCTAssertTrue(try testUnit(strip.effectSlots[0].unit).shouldBypassEffect)
+        session.captureLiveState(from: audioEngine.channelStrips)
+        XCTAssertEqual(session.channels[0].effects.map(\.isBypassed), [true, true])
+
+        strip.setEffectBypassed(false, at: 0)
+        strip.setEffectBypassed(false, at: 1)
+        XCTAssertFalse(try testUnit(strip.effectSlots[0].unit).shouldBypassEffect)
+        session.captureLiveState(from: audioEngine.channelStrips)
+        XCTAssertEqual(session.channels[0].effects.map(\.isBypassed), [false, false])
+    }
+
+    func testASongsBypassIsHeardButNotSavedOnTheChannel() throws {
+        var session = MacSession()
+        session.channels = [MacChannelConfiguration(effects: [TestAudioUnit.plugin("Verb", 10)])]
+        restore(session.channels)
+        let strip = audioEngine.channelStrips[0]
+        let unit = try testUnit(strip.effectSlots[0].unit)
+
+        audioEngine.applyChannelStates([MacChannelPresetState(channelId: strip.id, effectBypasses: [true, true])])
+        XCTAssertTrue(unit.shouldBypassEffect)
+        XCTAssertTrue(strip.isEffectBypassed(at: 0))
+        session.captureLiveState(from: audioEngine.channelStrips)
+        XCTAssertFalse(session.channels[0].effects[0].isBypassed)
+
+        // The user's own change wins over what the song recalled
+        strip.setEffectBypassed(false, at: 0)
+        XCTAssertFalse(unit.shouldBypassEffect)
     }
 
     // MARK: - Unavailable Plugins

@@ -12,6 +12,7 @@ struct KeyframeMacApp: App {
     @StateObject private var pluginManager = MacPluginManager.shared
     @StateObject private var appearanceManager = AppearanceManager.shared
     @StateObject private var discovery = KeyframeDiscovery.shared
+    @StateObject private var pluginWindows = PluginWindowManager.shared
 
     // App delegate for handling app termination
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
@@ -286,7 +287,7 @@ struct KeyframeMacApp: App {
                     MacShowController.shared.save()
                 }
                 .keyboardShortcut("s", modifiers: .command)
-                .disabled(!sessionStore.isDocumentDirty && sessionStore.currentFileURL != nil)
+                .disabled(!sessionStore.isDocumentDirty && !pluginWindows.mayHaveUnsavedEdits && sessionStore.currentFileURL != nil)
 
                 Button("Save As...") {
                     MacShowController.shared.saveAs()

@@ -1,5 +1,6 @@
 import AVFoundation
 import AudioToolbox
+import Synchronization
 import UIKit
 
 // MARK: - Plugin Slots
@@ -34,7 +35,7 @@ enum PluginSlotStatus: Equatable {
 /// a missing plugin keeps its place in the chain and its saved state.
 struct PluginSlot: Identifiable {
     /// Matches `PluginConfiguration.id`.
-    fileprivate(set) var id: UUID
+    let id: UUID
     let name: String
     let componentDescription: AudioComponentDescription
     fileprivate(set) var status: PluginSlotStatus = .waiting
@@ -43,10 +44,10 @@ struct PluginSlot: Identifiable {
 
     /// Saved preset waiting to be applied once the plugin loads.
     fileprivate var pendingState: Data?
+    /// The saved preset could not be read, so it must not be replaced by the live state.
+    fileprivate(set) var keepsSavedState = false
     /// Identifies the newest load attempt so older results can be ignored.
     fileprivate var attempt = 0
-    /// False when the plugin was added without a configuration id.
-    fileprivate var hasConfigurationID = true
 
     var isFailed: Bool {
         if case .failed = status { return true }
@@ -61,11 +62,10 @@ struct PluginSlot: Identifiable {
         pendingState = config.presetData
     }
 
-    fileprivate init(id: UUID?, name: String, componentDescription: AudioComponentDescription) {
-        self.id = id ?? UUID()
+    fileprivate init(id: UUID, name: String, componentDescription: AudioComponentDescription) {
+        self.id = id
         self.name = name
         self.componentDescription = componentDescription
-        hasConfigurationID = id != nil
     }
 }
 
@@ -87,7 +87,14 @@ final class ChannelStrip: Identifiable {
     private weak var engine: AVAudioEngine?
     private let mixer = AVAudioMixerNode()
 
-    private(set) var instrumentSlot: PluginSlot?
+    private(set) var instrumentSlot: PluginSlot? {
+        didSet {
+            // A new instrument starts with its pedals up
+            if oldValue?.audioUnit !== instrumentSlot?.audioUnit {
+                pedals.removeAll()
+            }
+        }
+    }
 
     /// Insert effects (up to 4) in configured order, including any that failed to load.
     /// Effect indices everywhere refer to this list, which lines up with the saved configuration.
@@ -109,9 +116,20 @@ final class ChannelStrip: Identifiable {
         ([instrumentSlot].compactMap { $0 } + effectSlots).filter(\.isFailed)
     }
 
+    /// Plugins playing their default sound because their saved one could not be read.
+    var unreadableSlots: [PluginSlot] {
+        ([instrumentSlot].compactMap { $0 } + effectSlots).filter(\.keepsSavedState)
+    }
+
     /// Where live hardware input arrives for audio channels. AudioEngine connects the
     /// hardware node to every channel's input mixer, so channels never touch it themselves.
     @ObservationIgnored private(set) var inputMixer: AVAudioMixerNode?
+
+    /// Set by AudioEngine while live input would feed back. Kept apart from volume and mute,
+    /// which belong to the performer and are saved.
+    @ObservationIgnored var isInputSilenced = false {
+        didSet { inputMixer?.outputVolume = isInputSilenced ? 0 : 1 }
+    }
 
     @ObservationIgnored private let pluginLoader: PluginLoader
     @ObservationIgnored private let pluginLoadTimeout: TimeInterval
@@ -195,7 +213,7 @@ final class ChannelStrip: Identifiable {
 
     var peakLevel: Float = -60.0
     @ObservationIgnored private var meterTap: Bool = false
-    @ObservationIgnored nonisolated(unsafe) var pendingPeakLevel: Float = -60.0  // Written by audio thread, read by AudioEngine
+    @ObservationIgnored private let pendingPeakLevel = Atomic<UInt32>((-60 as Float).bitPattern)  // Written by audio thread
 
     // MARK: - State
 
@@ -246,7 +264,7 @@ final class ChannelStrip: Identifiable {
 
     /// Called by AudioEngine's consolidated metering timer
     func updateMeterFromEngine() {
-        let pending = pendingPeakLevel
+        let pending = Float(bitPattern: pendingPeakLevel.load(ordering: .relaxed))
         let newLevel = max(pending, peakLevel - 2.0)
         // Guard against NaN propagation
         peakLevel = newLevel.isFinite ? newLevel : -60
@@ -277,7 +295,7 @@ final class ChannelStrip: Identifiable {
         } else {
             db = -60
         }
-        pendingPeakLevel = db.isFinite ? db : -60
+        pendingPeakLevel.store((db.isFinite ? db : -60).bitPattern, ordering: .relaxed)
     }
     
     // MARK: - Configuration
@@ -363,7 +381,8 @@ final class ChannelStrip: Identifiable {
         case .success(let audioUnit):
             engine.attach(audioUnit)
             applyMusicalContext(to: audioUnit.auAudioUnit)
-            if let state = deserializeAUState(current.pendingState) {
+            let state = deserializeAUState(current.pendingState)
+            if let state {
                 audioUnit.auAudioUnit.fullState = state
             }
             if current.isBypassed {
@@ -371,6 +390,7 @@ final class ChannelStrip: Identifiable {
             }
             updateSlot(id) {
                 $0.audioUnit = audioUnit
+                $0.keepsSavedState = current.pendingState != nil && state == nil
                 $0.pendingState = nil
                 $0.status = .loaded
             }
@@ -436,7 +456,7 @@ final class ChannelStrip: Identifiable {
     /// until the new one is ready, and stays if the new one fails.
     func loadInstrument(
         _ description: AudioComponentDescription,
-        id: UUID? = nil,
+        id: UUID,
         name: String = "Instrument",
         completion: @escaping (Bool, Error?) -> Void
     ) {
@@ -501,6 +521,7 @@ final class ChannelStrip: Identifiable {
         if inputMixer == nil {
             let node = AVAudioMixerNode()
             engine.attach(node)
+            node.outputVolume = isInputSilenced ? 0 : 1
             inputMixer = node
         }
 
@@ -526,7 +547,7 @@ final class ChannelStrip: Identifiable {
     /// Add an effect to the insert chain
     func addEffect(
         _ description: AudioComponentDescription,
-        id: UUID? = nil,
+        id: UUID,
         name: String = "Effect",
         completion: @escaping (Bool, Error?) -> Void
     ) {
@@ -568,6 +589,19 @@ final class ChannelStrip: Identifiable {
             print("ChannelStrip \(index): Added effect (\(effectSlots.count) total)")
             completion(true, nil)
         }
+    }
+
+    /// Where an effect is in the chain. The saved configuration can be missing an effect that
+    /// is still loading, so an index into one list must not be used on the other.
+    func effectIndex(id: UUID) -> Int? {
+        effectSlots.firstIndex { $0.id == id }
+    }
+
+    /// Put saved effects in chain order. Effects can finish loading in another order than
+    /// they were added. Anything without a slot goes last.
+    func sortEffects(in config: inout ChannelConfiguration) {
+        let ordered = effectSlots.compactMap { slot in config.effects.first { $0.id == slot.id } }
+        config.effects = ordered + config.effects.filter { effectIndex(id: $0.id) == nil }
     }
 
     /// Remove an effect at index
@@ -816,6 +850,34 @@ final class ChannelStrip: Identifiable {
         }
     }
     
+    // MARK: - Pedals
+
+    /// Last value of each pedal from each MIDI source. An empty entry means the instrument was
+    /// told the pedal is up. This lives on the strip so that it goes away with the strip or
+    /// its instrument: a stale value would hold sustain down for good.
+    @ObservationIgnored private var pedals: [UInt8: [String?: UInt8]] = [:]
+
+    func isPedalHeld(_ cc: UInt8, by sourceName: String?) -> Bool {
+        pedals[cc]?[sourceName] != nil
+    }
+
+    func pedalsHeld(by sourceName: String?) -> [UInt8] {
+        pedals.keys.filter { isPedalHeld($0, by: sourceName) }.sorted()
+    }
+
+    /// Record a pedal movement. Returns what the instrument should now be sent, which is the
+    /// furthest any source holds the pedal down, or nil when that has not changed.
+    func movePedal(_ cc: UInt8, to value: UInt8, from sourceName: String?) -> UInt8? {
+        let previous = pedals[cc].map { $0.values.max() ?? 0 }
+        pedals[cc, default: [:]][sourceName] = value > 0 ? value : nil
+        let current = pedals[cc]?.values.max() ?? 0
+        return current == previous ? nil : current
+    }
+
+    func forgetPedals() {
+        pedals.removeAll()
+    }
+
     // MARK: - CC Parameter Mapping
 
     /// Rebuild the CC-to-parameter cache from saved mappings.
@@ -1086,43 +1148,35 @@ final class ChannelStrip: Identifiable {
         }
     }
     
+    var loadedSlotIDs: [UUID] {
+        ([instrumentSlot].compactMap { $0 } + effectSlots).filter { $0.audioUnit != nil }.map(\.id)
+    }
+
     /// Copy live plugin state into the matching entries of a saved channel. Plugins that are
     /// not loaded keep whatever was saved for them.
     func captureState(into config: inout ChannelConfiguration) {
-        adoptConfigurationIDs(from: config)
-
-        if let slot = instrumentSlot, let audioUnit = slot.audioUnit, config.instrument?.id == slot.id,
-           let data = serializeAUState(audioUnit.auAudioUnit.fullState) {
-            config.instrument?.presetData = data
+        for id in loadedSlotIDs {
+            captureState(ofSlot: id, into: &config)
         }
+    }
 
-        for slot in effectSlots {
-            guard let audioUnit = slot.audioUnit,
-                  let index = config.effects.firstIndex(where: { $0.id == slot.id }) else { continue }
-            if let data = serializeAUState(audioUnit.auAudioUnit.fullState) {
-                config.effects[index].presetData = data
-            }
+    /// Copy the live state of one plugin. This can be slow, because the plugin decides how
+    /// much work it is.
+    func captureState(ofSlot id: UUID, into config: inout ChannelConfiguration) {
+        guard let slot = slot(id), let audioUnit = slot.audioUnit else { return }
+        let data = slot.keepsSavedState ? nil : serializeAUState(audioUnit.auAudioUnit.fullState)
+
+        if config.instrument?.id == id {
+            if let data { config.instrument?.presetData = data }
+        } else if let index = config.effects.firstIndex(where: { $0.id == id }) {
+            if let data { config.effects[index].presetData = data }
             config.effects[index].isBypassed = slot.isBypassed
         }
     }
 
-    /// Plugins added before their configuration existed (the AI generator does this) take the
-    /// id of the first unclaimed configuration entry for the same component.
-    private func adoptConfigurationIDs(from config: ChannelConfiguration) {
-        if let slot = instrumentSlot, !slot.hasConfigurationID, let saved = config.instrument,
-           saved.audioComponentDescription.isSameComponent(as: slot.componentDescription) {
-            instrumentSlot?.id = saved.id
-            instrumentSlot?.hasConfigurationID = true
-        }
-
-        for index in effectSlots.indices where !effectSlots[index].hasConfigurationID {
-            let claimed = Set(effectSlots.map(\.id))
-            guard let saved = config.effects.first(where: {
-                !claimed.contains($0.id) && $0.audioComponentDescription.isSameComponent(as: effectSlots[index].componentDescription)
-            }) else { continue }
-            effectSlots[index].id = saved.id
-            effectSlots[index].hasConfigurationID = true
-        }
+    /// The unreadable preset is safe elsewhere, so the current sound may be saved again.
+    func stopKeepingSavedState(ofSlot id: UUID) {
+        updateSlot(id) { $0.keepsSavedState = false }
     }
 
     // MARK: - Cleanup
@@ -1230,15 +1284,6 @@ extension AudioComponentDescription: Equatable {
         lhs.componentManufacturer == rhs.componentManufacturer &&
         lhs.componentFlags == rhs.componentFlags &&
         lhs.componentFlagsMask == rhs.componentFlagsMask
-    }
-}
-
-extension AudioComponentDescription {
-    /// Compares identity only. The flags differ between a scan result and a saved configuration.
-    func isSameComponent(as other: AudioComponentDescription) -> Bool {
-        componentType == other.componentType &&
-        componentSubType == other.componentSubType &&
-        componentManufacturer == other.componentManufacturer
     }
 }
 

@@ -171,6 +171,23 @@ final class SessionFileStore: @unchecked Sendable {
         try fileManager.moveItem(at: url, to: recoveryURL(named: prefix + url.lastPathComponent))
     }
 
+    /// Keep data that is about to be replaced and that nothing here can read.
+    func keepForRecovery(_ data: Data, named name: String, completion: @escaping @Sendable (Error?) -> Void) {
+        queue.async { [self] in
+            do {
+                try writeToRecovery(data, named: name)
+                completion(nil)
+            } catch {
+                completion(error)
+            }
+        }
+    }
+
+    private func writeToRecovery(_ data: Data, named name: String) throws {
+        try fileManager.createDirectory(at: recoveryDirectory, withIntermediateDirectories: true)
+        try data.write(to: recoveryURL(named: name), options: .atomic)
+    }
+
     /// Throws rather than letting a write destroy an unreadable file that is still in place.
     private func releaseProtection(of url: URL) throws {
         guard protectedFiles.contains(url) else { return }
@@ -204,6 +221,10 @@ final class SessionFileStore: @unchecked Sendable {
 
     func waitForPendingWrites() {
         queue.sync {}
+    }
+
+    func afterPendingWrites(_ completion: @escaping @Sendable () -> Void) {
+        queue.async(execute: completion)
     }
 
     private func write(_ session: Session, to slot: Slot) throws {
@@ -248,8 +269,7 @@ final class SessionFileStore: @unchecked Sendable {
 
         func preserve(_ data: Data, named name: String) {
             do {
-                try fileManager.createDirectory(at: recoveryDirectory, withIntermediateDirectories: true)
-                try data.write(to: recoveryURL(named: name), options: .atomic)
+                try writeToRecovery(data, named: name)
             } catch {
                 succeeded = false
             }

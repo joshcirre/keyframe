@@ -549,11 +549,20 @@ final class SessionStore {
         storedSessions = Dictionary(contents.saved.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         recoveryMessage = contents.problems.isEmpty ? nil : contents.problems.joined(separator: "\n")
 
-        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willTerminateNotification] {
-            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.flushPendingSave() }
-            }
+        let center = NotificationCenter.default
+        center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.writePendingSaveInBackground() }
         }
+        center.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.flushPendingSave() }
+        }
+    }
+
+    /// Music can still be playing, so this must not wait for the disk on the main queue.
+    private func writePendingSaveInBackground() {
+        let endTask = UIApplication.beginSaveTask { [weak self] in self?.flushPendingSave() }
+        writePendingSave()
+        afterPendingWrites { endTask() }
     }
 
     /// Schedules a save. Calls made while one is already scheduled share it, so a fader
@@ -571,10 +580,22 @@ final class SessionStore {
 
     /// Writes any scheduled save and waits until everything is on disk.
     func flushPendingSave() {
+        writePendingSave()
+        fileStore.waitForPendingWrites()
+    }
+
+    /// Starts any scheduled save now, without waiting for it.
+    func writePendingSave() {
         if pendingSave != nil {
             writeCurrentSession()
         }
-        fileStore.waitForPendingWrites()
+    }
+
+    /// Calls back on the main queue once every write requested so far has finished.
+    func afterPendingWrites(_ completion: @escaping @MainActor () -> Void) {
+        fileStore.afterPendingWrites {
+            DispatchQueue.main.async { completion() }
+        }
     }
 
     private func writeCurrentSession() {
@@ -641,6 +662,52 @@ final class SessionStore {
         }
 
         print("SessionStore: Synced plugin state from \(strips.count) channel strips")
+    }
+
+    /// Copy the state of one live plugin into the session.
+    func capturePluginState(ofSlot id: UUID, from strip: ChannelStrip) {
+        guard let index = currentSession.channels.firstIndex(where: { $0.id == strip.id }) else { return }
+        strip.captureState(ofSlot: id, into: &currentSession.channels[index])
+    }
+
+    /// Save an effect that finished loading, in the place it has in the chain.
+    func addEffect(_ plugin: PluginConfiguration, to strip: ChannelStrip) {
+        guard let index = currentSession.channels.firstIndex(where: { $0.id == strip.id }) else { return }
+        currentSession.channels[index].effects.append(plugin)
+        strip.sortEffects(in: &currentSession.channels[index])
+        saveCurrentSession()
+    }
+
+    // MARK: - Unreadable Presets
+
+    /// Tell the performer which plugins are not playing their saved sound.
+    func reportUnreadablePresets(in strips: [ChannelStrip]) {
+        let names = strips.flatMap(\.unreadableSlots).map { "\"\($0.name)\"" }
+        guard !names.isEmpty else { return }
+        let message = "The saved sound of \(names.formatted()) could not be read, so the default sound is playing. "
+            + "The unreadable data was kept. To replace it, edit the plugin or choose Use Current Sound in the channel's settings."
+        recoveryMessage = [recoveryMessage, message].compactMap { $0 }.joined(separator: "\n")
+    }
+
+    /// The performer accepts what an unreadable plugin sounds like now. The old preset moves to
+    /// the recovery folder first, and stays protected if that fails.
+    func useCurrentSound(ofSlot id: UUID, in strip: ChannelStrip) {
+        guard strip.unreadableSlots.contains(where: { $0.id == id }),
+              let config = currentSession.channels.first(where: { $0.id == strip.id }),
+              let plugin = ([config.instrument].compactMap { $0 } + config.effects).first(where: { $0.id == id }) else { return }
+
+        fileStore.keepForRecovery(plugin.presetData ?? Data(), named: "Preset-\(id.uuidString)") { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let error {
+                    self.recoveryMessage = "The current sound of \"\(plugin.name)\" was not saved, because its old data could not be set aside: \(error.localizedDescription)"
+                    return
+                }
+                strip.stopKeepingSavedState(ofSlot: id)
+                self.capturePluginState(ofSlot: id, from: strip)
+                self.saveCurrentSession()
+            }
+        }
     }
     
     func saveSessions() {
@@ -766,5 +833,25 @@ final class SessionStore {
             currentSession.channels[index] = channel
             saveCurrentSession()
         }
+    }
+}
+
+// MARK: - Background Time
+
+extension UIApplication {
+    /// Ask for time to finish saving after the app leaves the screen. Call the result when
+    /// done. The task ends once, however often that is called and even if time runs out first.
+    static func beginSaveTask(onExpiration: @escaping () -> Void) -> () -> Void {
+        var identifier = UIBackgroundTaskIdentifier.invalid
+        let end = {
+            guard identifier != .invalid else { return }
+            shared.endBackgroundTask(identifier)
+            identifier = .invalid
+        }
+        identifier = shared.beginBackgroundTask(withName: "Save session") {
+            onExpiration()
+            end()
+        }
+        return end
     }
 }

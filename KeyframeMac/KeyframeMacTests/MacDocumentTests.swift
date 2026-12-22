@@ -15,6 +15,7 @@ final class MacDocumentTests: MacEngineTestCase {
     private var openURL: URL?
     private var questions: [String] = []
     private var problems: [String] = []
+    private var messages: [String] = []
 
     override func tearDownWithError() throws {
         controller = nil
@@ -33,7 +34,10 @@ final class MacDocumentTests: MacEngineTestCase {
             },
             chooseSaveURL: { [unowned self] _ in saveURL },
             chooseOpenURL: { [unowned self] in openURL },
-            reportProblem: { [unowned self] title, _, _ in problems.append(title) }
+            reportProblem: { [unowned self] title, message, _ in
+                problems.append(title)
+                messages.append(message)
+            }
         ))
         controller.restoreAtLaunch()
     }
@@ -170,6 +174,68 @@ final class MacDocumentTests: MacEngineTestCase {
         XCTAssertEqual(try Data(contentsOf: XCTUnwrap(store.unreadableData.first?.fileURL)), data)
     }
 
+    // MARK: - Newer Versions
+
+    /// A show as a later version could write it, including a field this one cannot decode
+    private func newer(_ session: MacSession, isDecodable: Bool = true) throws -> Data {
+        try json(session) { object in
+            object["formatVersion"] = MacSession.currentFormatVersion + 1
+            object["future"] = "kept"
+            if !isDecodable { object["channels"] = ["format": "changed"] }
+        }
+    }
+
+    func testAFileFromANewerVersionIsRefusedAndLeftAlone() throws {
+        launch()
+        store.addChannel(MacChannelConfiguration(name: "Keys"))
+        unsavedChoice = .discard
+        let id = store.currentSession.id
+
+        for isDecodable in [true, false] {
+            let data = try newer(session("Future"), isDecodable: isDecodable)
+            let url = directory.appending(path: "Future.keyframe")
+            try data.write(to: url)
+            controller.openRecentShow(url)
+
+            XCTAssertTrue(try XCTUnwrap(messages.last).contains("made with a newer version of Keyframe"))
+            XCTAssertEqual(store.currentSession.id, id)
+            XCTAssertNil(store.currentFileURL)
+            XCTAssertTrue(store.isDocumentDirty)
+            XCTAssertEqual(try Data(contentsOf: url), data)
+        }
+        XCTAssertEqual(problems.count, 2)
+    }
+
+    func testAStoredSessionFromANewerVersionIsKeptAndReported() throws {
+        let data = try newer(session("Future", channels: [MacChannelConfiguration()]))
+        defaults.set(data, forKey: currentKey)
+        launch()
+        XCTAssertEqual(defaults.data(forKey: currentKey), data)
+        store.saveCurrentSession()
+
+        XCTAssertTrue(store.currentSession.channels.isEmpty)
+        XCTAssertTrue(try XCTUnwrap(messages.first).contains("made with a newer version of Keyframe"))
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(store.unreadableData.first?.fileURL)), data)
+    }
+
+    func testANewerSavedSessionIsKeptWithoutHidingTheOthers() throws {
+        let good = session("Now")
+        for isDecodable in [true, false] {
+            let data = try JSONSerialization.data(withJSONObject: [
+                JSONSerialization.jsonObject(with: newer(session("Future"), isDecodable: isDecodable)),
+                JSONSerialization.jsonObject(with: JSONEncoder().encode(good)),
+            ])
+            defaults.set(data, forKey: savedKey)
+
+            let store = makeStore()
+            XCTAssertEqual(store.savedSessions.map(\.id), [good.id])
+            store.saveSessions()
+            let kept = try XCTUnwrap(store.unreadableData.first)
+            XCTAssertTrue(kept.isFromNewerVersion)
+            XCTAssertEqual(try Data(contentsOf: XCTUnwrap(kept.fileURL)), data)
+        }
+    }
+
     // MARK: - Migration
 
     func testOldChannelReferencesAreRepairedOnlyFromTheirIndex() throws {
@@ -298,6 +364,66 @@ final class MacDocumentTests: MacEngineTestCase {
         XCTAssertEqual(saved.effects, channel.effects)
     }
 
+    // MARK: - Plugin Editors
+
+    // Marked as shown without a window, which would appear on the screen running the tests
+
+    func testEditsInAnOpenEditorAreNotDiscardedSilently() throws {
+        let channel = MacChannelConfiguration(instrument: TestAudioUnit.instrument(sound: "saved"))
+        let url = try write(session("Show", channels: [channel]), to: "Show.keyframe")
+        launch()
+        controller.openRecentShow(url)
+        drainMainQueue(for: 0.3)
+        XCTAssertTrue(controller.resolveUnsavedChanges(before: "quit"))
+        XCTAssertEqual(questions, [], "No editor was opened")
+
+        PluginWindowManager.shared.editorWasShown(id: "instrument-\(channel.id)")
+        let unit = try testUnit(audioEngine.channelStrips[0].instrument)
+        unit.sound = "edited"
+        unsavedChoice = .save
+        XCTAssertTrue(controller.resolveUnsavedChanges(before: "quit"))
+        XCTAssertEqual(questions.count, 1)
+        XCTAssertEqual(try TestAudioUnit.sound(in: MacSessionStore.readSession(from: url).channels[0].instrument?.presetData), "edited")
+        XCTAssertFalse(store.isDocumentDirty)
+
+        // Still open after that save
+        unit.sound = "edited again"
+        unsavedChoice = .cancel
+        XCTAssertFalse(controller.resolveUnsavedChanges(before: "quit"))
+        XCTAssertEqual(questions.count, 2)
+        XCTAssertEqual(try TestAudioUnit.sound(in: store.currentSession.channels[0].instrument?.presetData), "edited again")
+
+        // Replacing the show closes its editors
+        unsavedChoice = .discard
+        controller.openRecentShow(url)
+        XCTAssertEqual(questions.count, 3)
+        XCTAssertTrue(controller.resolveUnsavedChanges(before: "quit"))
+        XCTAssertEqual(questions.count, 3)
+    }
+
+    func testHidingAnEditorKeepsItsEdits() throws {
+        let channel = MacChannelConfiguration(instrument: TestAudioUnit.instrument(sound: "saved"))
+        let url = try write(session("Show", channels: [channel]), to: "Show.keyframe")
+        launch()
+        controller.openRecentShow(url)
+        drainMainQueue(for: 0.3)
+        let id = "instrument-\(channel.id)"
+
+        PluginWindowManager.shared.hideWindow(id: id)
+        XCTAssertFalse(store.isDocumentDirty, "It was not showing")
+
+        PluginWindowManager.shared.editorWasShown(id: id)
+        try testUnit(audioEngine.channelStrips[0].instrument).sound = "edited"
+        PluginWindowManager.shared.hideWindow(id: id)
+        XCTAssertTrue(store.isDocumentDirty)
+        XCTAssertEqual(try TestAudioUnit.sound(in: store.currentSession.channels[0].instrument?.presetData), "edited")
+
+        // Saved while hidden: nothing can have changed since
+        XCTAssertTrue(controller.save())
+        XCTAssertTrue(controller.resolveUnsavedChanges(before: "quit"))
+        XCTAssertEqual(questions, [])
+    }
+
     // MARK: - Opening
 
     func testAFileThatCannotBeReadLeavesTheShowAlone() throws {
@@ -373,5 +499,23 @@ final class MacDocumentTests: MacEngineTestCase {
         audioEngine.channelStrips[0].volume = 0.2
         XCTAssertEqual(store.currentSession.channels.map(\.volume), [1, 0.2])
         XCTAssertTrue(store.isDocumentDirty)
+    }
+
+    func testBypassingAnEffectIsAnEditThatIsSaved() throws {
+        let channel = MacChannelConfiguration(effects: [TestAudioUnit.plugin("Verb", 10, sound: "saved")])
+        let url = try write(session("Show", channels: [channel]), to: "Show.keyframe")
+        launch()
+        controller.openRecentShow(url)
+        drainMainQueue(for: 0.3)
+        XCTAssertFalse(store.isDocumentDirty)
+
+        audioEngine.channelStrips[0].setEffectBypassed(true, at: 0)
+        XCTAssertTrue(store.isDocumentDirty)
+        XCTAssertTrue(store.currentSession.channels[0].effects[0].isBypassed)
+        XCTAssertTrue(controller.save())
+
+        controller.openRecentShow(url)
+        drainMainQueue(for: 0.3)
+        XCTAssertTrue(try testUnit(audioEngine.channelStrips[0].effectSlots[0].unit).shouldBypassEffect)
     }
 }

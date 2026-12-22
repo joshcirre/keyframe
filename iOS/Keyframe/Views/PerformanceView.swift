@@ -38,6 +38,8 @@ enum ViewMode: String, CaseIterable {
 private struct MIDIPluginPresentation: Identifiable {
     let id = UUID()
     let viewController: UIViewController
+    let channel: ChannelStrip
+    let pluginId: UUID
 }
 
 // MARK: - Main Performance View
@@ -183,6 +185,9 @@ struct PerformanceView: View {
             sessionStore.saveCurrentSession()
         }) { presentation in
             PluginUIHostView(viewController: presentation.viewController)
+                .onDisappear {
+                    sessionStore.useCurrentSound(ofSlot: presentation.pluginId, in: presentation.channel)
+                }
         }
     }
     
@@ -556,11 +561,11 @@ struct PerformanceView: View {
                 return
             }
             guard let channel = audioEngine?.channel(id: channelId),
-                  let effectIndex = channel.effectSlots.firstIndex(where: { $0.id == pluginId }) else { return }
+                  let effectIndex = channel.effectIndex(id: pluginId) else { return }
 
             channel.getEffectViewController(at: effectIndex) { viewController in
                 if let viewController {
-                    midiPluginPresentation = MIDIPluginPresentation(viewController: viewController)
+                    midiPluginPresentation = MIDIPluginPresentation(viewController: viewController, channel: channel, pluginId: pluginId)
                 }
             }
         }
@@ -810,7 +815,8 @@ struct PerformChannelStrip: View {
 
 // MARK: - Plugin Warning
 
-/// Shown on a strip when one of its plugins failed to load. Tap to try again.
+/// Shown on a strip when one of its plugins failed to load. Tap to try again. Also says when
+/// a plugin loaded without its saved sound, which the channel's settings can resolve.
 struct PluginWarningButton: View {
     var channel: ChannelStrip
 
@@ -843,6 +849,18 @@ struct PluginWarningButton: View {
                 .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
             }
             .accessibilityLabel("\(failed.map(\.name).joined(separator: ", ")) failed to load. Retry")
+        } else if let unreadable = channel.unreadableSlots.first {
+            VStack(spacing: 2) {
+                Text(unreadable.name.uppercased())
+                    .font(TEFonts.mono(8, weight: .bold))
+                Text("DEFAULT SOUND")
+                    .font(TEFonts.mono(8, weight: .bold))
+            }
+            .lineLimit(2)
+            .multilineTextAlignment(.center)
+            .foregroundStyle(TEColors.red)
+            .frame(minHeight: 44)
+            .accessibilityLabel("The saved sound of \(unreadable.name) could not be read")
         } else if channel.isLoading {
             Text("LOADING")
                 .font(TEFonts.mono(9, weight: .bold))
@@ -854,13 +872,14 @@ struct PluginWarningButton: View {
 
 // MARK: - Engine Stopped Banner
 
-/// Says why there is no sound and brings it back with one tap.
+/// Says why there is no sound and brings it back with one tap. Also says when live input is
+/// being kept silent, which only a change of route can fix.
 struct EngineStoppedBanner: View {
     var audioEngine: AudioEngine
 
     private var message: String? {
         switch audioEngine.status {
-        case .running, .restarting: return nil
+        case .running, .restarting: return audioEngine.isInputSilenced ? "AUDIO INPUT OFF TO PREVENT FEEDBACK" : nil
         case .stopped: return "AUDIO ENGINE IS OFF"
         case .interrupted: return "AUDIO INTERRUPTED"
         case .outputLost(let name): return "\(name.uppercased()) DISCONNECTED"
@@ -872,13 +891,17 @@ struct EngineStoppedBanner: View {
         if case .outputLost = audioEngine.status {
             return "RECONNECT IT, OR RESUME ON \(audioEngine.currentOutputName.uppercased())"
         }
-        return "NO SOUND IS PLAYING"
+        return isInputNotice ? "CONNECT HEADPHONES OR AN INTERFACE" : "NO SOUND IS PLAYING"
+    }
+
+    private var isInputNotice: Bool {
+        audioEngine.status == .running || audioEngine.status == .restarting
     }
 
     var body: some View {
         if let message {
             HStack(spacing: 12) {
-                Image(systemName: "speaker.slash.fill")
+                Image(systemName: isInputNotice ? "mic.slash.fill" : "speaker.slash.fill")
                     .font(.system(size: 16, weight: .bold))
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -892,21 +915,23 @@ struct EngineStoppedBanner: View {
 
                 Spacer()
 
-                Button {
-                    audioEngine.start()
-                } label: {
-                    Text(audioEngine.status == .stopped ? "START" : "RESUME")
-                        .font(TEFonts.mono(14, weight: .bold))
-                        .foregroundStyle(TEColors.red)
-                        .frame(width: 110, height: 44)
-                        .background(TEColors.warmWhite)
-                        .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
+                if !isInputNotice {
+                    Button {
+                        audioEngine.start()
+                    } label: {
+                        Text(audioEngine.status == .stopped ? "START" : "RESUME")
+                            .font(TEFonts.mono(14, weight: .bold))
+                            .foregroundStyle(TEColors.red)
+                            .frame(width: 110, height: 44)
+                            .background(TEColors.warmWhite)
+                            .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
+                    }
                 }
             }
             .foregroundStyle(.white)
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
-            .background(TEColors.red)
+            .background(isInputNotice ? TEColors.orange : TEColors.red)
         }
     }
 }

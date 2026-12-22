@@ -7,6 +7,7 @@ import Foundation
 struct UnreadableSessionData {
     let label: String
     let reason: String
+    let isFromNewerVersion: Bool
 
     /// The copy on disk. When it could not be written, `defaultsKey` holds the bytes instead.
     let fileURL: URL?
@@ -30,6 +31,7 @@ struct SessionRecovery {
     /// failing on the same data at every launch keeps a single copy.
     func setAside(_ data: Data, label: String, error: Error) -> UnreadableSessionData {
         let digest = SHA256.hash(data: data).prefix(6).map { String(format: "%02x", $0) }.joined()
+        let isFromNewerVersion = error is MacNewerVersionError
         let fileURL = directory.appending(path: "\(label) \(digest).keyframe")
 
         do {
@@ -38,7 +40,7 @@ struct SessionRecovery {
                 try data.write(to: fileURL, options: .withoutOverwriting)
             }
             if try Data(contentsOf: fileURL) == data {
-                return UnreadableSessionData(label: label, reason: "\(error)", fileURL: fileURL, defaultsKey: nil)
+                return UnreadableSessionData(label: label, reason: "\(error)", isFromNewerVersion: isFromNewerVersion, fileURL: fileURL, defaultsKey: nil)
             }
         } catch {
             print("SessionRecovery: Failed to write \(fileURL.path): \(error)")
@@ -46,21 +48,31 @@ struct SessionRecovery {
 
         let key = "mac.unreadable.\(label).\(digest)"
         defaults.set(data, forKey: key)
-        return UnreadableSessionData(label: label, reason: "\(error)", fileURL: nil, defaultsKey: key)
+        return UnreadableSessionData(label: label, reason: "\(error)", isFromNewerVersion: isFromNewerVersion, fileURL: nil, defaultsKey: key)
     }
 
-    /// Decode every session that can be decoded. The error is set when any could not.
+    /// Decode every session that this version can read. The error is set when any could not be.
     static func decodeSessions(from data: Data) -> (sessions: [MacSession], error: Error?) {
         do {
-            return (try JSONDecoder().decode([MacSession].self, from: data), nil)
+            let sessions = try JSONDecoder().decode([MacSession].self, from: data)
+            let readable = sessions.filter { $0.formatVersion <= MacSession.currentFormatVersion }
+            return (readable, readable.count < sessions.count ? MacNewerVersionError() : nil)
         } catch {
+            var error = error
             guard let elements = try? JSONSerialization.jsonObject(with: data) as? [Any] else {
                 return ([], error)
             }
             let sessions = elements.compactMap { element -> MacSession? in
                 guard JSONSerialization.isValidJSONObject(element),
                       let elementData = try? JSONSerialization.data(withJSONObject: element) else { return nil }
-                return try? JSONDecoder().decode(MacSession.self, from: elementData)
+                do {
+                    return try MacSession.read(from: elementData)
+                } catch let newerVersion as MacNewerVersionError {
+                    error = newerVersion
+                    return nil
+                } catch {
+                    return nil
+                }
             }
             return (sessions, error)
         }

@@ -658,23 +658,9 @@ final class MIDIEngine {
     /// Song-trigger notes that are still held. They never sounded, so their Note-Off is dropped.
     @ObservationIgnored private var consumedNotes: Set<String> = []
 
-    private struct HeldPedal: Hashable {
-        let sourceName: String?
-        let channelId: UUID
-        let cc: UInt8
-    }
-
-    /// Sustain and sostenuto pedals each source is holding down on each instrument
-    @ObservationIgnored private var heldPedals: Set<HeldPedal> = []
-
-    private func trackPedal(cc: UInt8, value: UInt8, sourceName: String?, strip: ChannelStrip) {
-        guard Self.pedalCCs.contains(cc) else { return }
-
-        let pedal = HeldPedal(sourceName: sourceName, channelId: strip.id, cc: cc)
-        if value > 0 {
-            heldPedals.insert(pedal)
-        } else {
-            heldPedals.remove(pedal)
+    private func movePedal(_ cc: UInt8, to value: UInt8, from sourceName: String?, on strip: ChannelStrip) {
+        if let output = strip.movePedal(cc, to: value, from: sourceName) {
+            sendCC(cc, value: output, to: strip)
         }
     }
 
@@ -685,11 +671,9 @@ final class MIDIEngine {
         }
         consumedNotes = consumedNotes.filter { !$0.hasPrefix("\(sourceName)|") }
 
-        for pedal in heldPedals where pedal.sourceName == sourceName {
-            heldPedals.remove(pedal)
-            let isHeldByAnotherSource = heldPedals.contains { $0.channelId == pedal.channelId && $0.cc == pedal.cc }
-            if !isHeldByAnotherSource, let strip = channelStrips.first(where: { $0.id == pedal.channelId }) {
-                sendCC(pedal.cc, value: 0, to: strip)
+        for strip in channelStrips {
+            for cc in strip.pedalsHeld(by: sourceName) {
+                movePedal(cc, to: 0, from: sourceName, on: strip)
             }
         }
     }
@@ -1613,6 +1597,14 @@ final class MIDIEngine {
 
     private func processCC(cc: UInt8, value: UInt8, channel: UInt8, sourceName: String?) {
         let midiChannel = Int(channel) + 1
+        let isPedal = Self.pedalCCs.contains(cc)
+
+        // A pedal that was held before its routing or mapping changed must still come up
+        if isPedal && value == 0 {
+            for strip in channelStrips where strip.isPedalHeld(cc, by: sourceName) {
+                movePedal(cc, to: 0, from: sourceName, on: strip)
+            }
+        }
 
         if isControlBindingLearning {
             let input = ControlMIDIInput(messageType: .controlChange, number: Int(cc), channel: midiChannel, sourceName: sourceName)
@@ -1838,11 +1830,15 @@ final class MIDIEngine {
 
         let targetChannels = channelStrips.filter { strip in
             channelAcceptsMIDI(strip, sourceName: sourceName, midiChannel: midiChannel)
+                || (isPedal && strip.isPedalHeld(cc, by: sourceName))
         }
 
         for targetChannel in targetChannels {
-            sendCC(cc, value: value, to: targetChannel)
-            trackPedal(cc: cc, value: value, sourceName: sourceName, strip: targetChannel)
+            if isPedal {
+                movePedal(cc, to: value, from: sourceName, on: targetChannel)
+            } else {
+                sendCC(cc, value: value, to: targetChannel)
+            }
         }
 
         let src = sourceName ?? "?"
@@ -1914,9 +1910,8 @@ final class MIDIEngine {
 
         for action in actions {
             guard let channelIndex = sessionStore.currentSession.channels.firstIndex(where: { $0.id == action.channelId }),
-                  channelStrips.indices.contains(channelIndex) else { continue }
+                  let channel = channelStrips.first(where: { $0.id == action.channelId }) else { continue }
 
-            let channel = channelStrips[channelIndex]
             let value = action.isInverted ? 1 - normalizedValue : normalizedValue
 
             switch action.kind {
@@ -1931,7 +1926,7 @@ final class MIDIEngine {
 
             case .pluginParameter:
                 guard let pluginId = action.pluginId,
-                      let effectIndex = sessionStore.currentSession.channels[channelIndex].effects.firstIndex(where: { $0.id == pluginId }) else { continue }
+                      let effectIndex = channel.effectIndex(id: pluginId) else { continue }
                 _ = channel.setEffectParameter(
                     at: effectIndex,
                     keyPath: action.parameterKeyPath,
@@ -1943,10 +1938,11 @@ final class MIDIEngine {
 
             case .pluginEnabled:
                 guard let pluginId = action.pluginId,
-                      let effectIndex = sessionStore.currentSession.channels[channelIndex].effects.firstIndex(where: { $0.id == pluginId }) else { continue }
+                      let effectIndex = channel.effectIndex(id: pluginId),
+                      let savedIndex = sessionStore.currentSession.channels[channelIndex].effects.firstIndex(where: { $0.id == pluginId }) else { continue }
                 let enabled = value >= 0.5
                 channel.setEffectBypassed(!enabled, at: effectIndex)
-                sessionStore.currentSession.channels[channelIndex].effects[effectIndex].isBypassed = !enabled
+                sessionStore.currentSession.channels[channelIndex].effects[savedIndex].isBypassed = !enabled
 
             case .pluginVisibility:
                 guard let pluginId = action.pluginId else { continue }
@@ -2059,7 +2055,12 @@ final class MIDIEngine {
         appendTrackedChordNote(sourceKey: sourceKey, channelId: targetChannel.id, note: note, midiChannel: midiChannel)
 
         let key = outputNoteKey(channelId: targetChannel.id, note: note, midiChannel: midiChannel)
-        outputNoteRefCount[key, default: 0] += 1
+        let holders = outputNoteRefCount[key, default: 0]
+        outputNoteRefCount[key] = holders + 1
+        if holders > 0 {
+            // Many synths start another voice for each Note-On, and only one Note-Off will follow
+            sendNoteOff(note, channel: midiChannel, to: targetChannel)
+        }
         sendNoteOn(note, velocity: velocity, channel: midiChannel, to: targetChannel)
     }
 
@@ -2266,7 +2267,7 @@ final class MIDIEngine {
     func panicAllNotesOff() {
         releaseAllNotes()
         consumedNotes.removeAll()
-        heldPedals.removeAll()
+        channelStrips.forEach { $0.forgetPedals() }
 
         // Sent raw, so that a plugin parameter mapped to one of these CCs keeps its value
         for strip in channelStrips where isPlayable(strip) {
@@ -2287,17 +2288,9 @@ final class MIDIEngine {
             cancelPendingChordPlayback(for: sourceKey)
         }
 
-        // Explicit note-offs first, for synths that ignore the channel mode messages below
-        for perChannel in activeNotes.values {
-            for (channelId, stacks) in perChannel {
-                guard let strip = channelStrips.first(where: { $0.id == channelId }) else { continue }
-                for pair in stacks.joined() {
-                    sendNoteOff(pair.note, channel: pair.channel, to: strip)
-                }
-            }
+        for sourceKey in activeNotes.keys {
+            releaseTrackedNotes(for: sourceKey)
         }
-
-        activeNotes.removeAll()
         outputNoteRefCount.removeAll()
     }
 

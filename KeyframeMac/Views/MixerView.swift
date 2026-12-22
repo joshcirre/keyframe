@@ -1019,7 +1019,7 @@ struct PluginBrowserView: View {
             let effect = MacPluginConfiguration(plugin)
             channel.addEffect(effect) { [channel] success, error in
                 guard success else { return }
-                configBinding.wrappedValue.effects.append(effect)
+                configBinding.wrappedValue.insertEffect(effect, inOrderOf: channel.effectSlots)
 
                 // Auto-open the effect editor window
                 if let effectIndex = channel.effectSlots.firstIndex(where: { $0.id == effect.id }) {
