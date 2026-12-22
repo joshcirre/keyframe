@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		0F6F5A14349558269A78D0AB /* RemoteModeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6061 /* RemoteModeView.swift */; };
 		1E333A432CE090242B81C698 /* AUv3HostManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6043 /* AUv3HostManager.swift */; };
+		204FD2886186209DAB2BB172 /* SetlistReceiverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A7475742499B4B96B6C709E /* SetlistReceiverTests.swift */; };
 		2AFF574B9B9930468F7ADB17 /* HostTransportClock.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AE5DADE06A8C2ED5BE19404 /* HostTransportClock.swift */; };
 		2EEFA46DFF244A0DC16E9FD4 /* AppearanceToggleButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6073 /* AppearanceToggleButton.swift */; };
 		393EFBEC99EED5CEBC582A4C /* ChannelDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6031 /* ChannelDetailView.swift */; };
@@ -20,17 +21,20 @@
 		507F6F5CB60C96F1DE613D4D /* Constants.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6024 /* Constants.swift */; };
 		51E4E39F70A7197E54A66DB1 /* HostTransportClock.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AE5DADE06A8C2ED5BE19404 /* HostTransportClock.swift */; };
 		522CA16B043BF3238601E48B /* PerformanceSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6034 /* PerformanceSettingsView.swift */; };
+		5279AEE59B9CE1A71D618C1B /* SetlistReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC4C528C96658E877B5AC9CF /* SetlistReceiver.swift */; };
 		554984C90D6AE9F3841C98AA /* ChordMapView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6005 /* ChordMapView.swift */; };
 		5B1C60495297E80A8FF5E9DC /* ExternalMIDIMessageEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6036 /* ExternalMIDIMessageEditorView.swift */; };
 		6DCCCACED369753FBD100270 /* PersistenceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78E90EC24458D0BF39EDC579 /* PersistenceTests.swift */; };
 		6F62B68A231C9A36C2E4222C /* SessionFileStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 547F6E431F4A3DC2FEA4B3B2 /* SessionFileStore.swift */; };
 		722F212C9B27E58F647A3D3B /* KeyframeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6001 /* KeyframeApp.swift */; };
+		776D790E4A48317F8837235F /* SetlistConverter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3500A6E818F9E85618D5078F /* SetlistConverter.swift */; };
 		77FD8DE47FE5245C80B762F0 /* ExternalMIDIMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6051 /* ExternalMIDIMessage.swift */; };
 		79981064E639621E21DE2772 /* ModeSelectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6062 /* ModeSelectionView.swift */; };
 		7ED1D83577E52812D8A69325 /* KeyframeRemoteHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6063 /* KeyframeRemoteHost.swift */; };
 		8073B000DC82309441977635 /* ChannelStrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6041 /* ChannelStrip.swift */; };
 		80AD2493619894A815425E1C /* AudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6040 /* AudioEngine.swift */; };
 		813FC7B65A835B1F3472E6C2 /* MIDIEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6042 /* MIDIEngine.swift */; };
+		831838F1EFAD57A897119123 /* KeyframeKit in Frameworks */ = {isa = PBXBuildFile; productRef = 7A74A74C099169BE1F4E5FBB /* KeyframeKit */; };
 		8A1B2C3D4E5F6001 /* KeyframeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6001 /* KeyframeApp.swift */; };
 		8A1B2C3D4E5F6005 /* ChordMapView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6005 /* ChordMapView.swift */; };
 		8A1B2C3D4E5F600B /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F600B /* Assets.xcassets */; };
@@ -63,8 +67,11 @@
 		8A1B2C3D4E5F6071 /* AIPresetGeneratorService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6071 /* AIPresetGeneratorService.swift */; };
 		8A1B2C3D4E5F6072 /* AIPresetGeneratorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6072 /* AIPresetGeneratorView.swift */; };
 		8A1B2C3D4E5F6073 /* AppearanceToggleButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6073 /* AppearanceToggleButton.swift */; };
+		8BE8E9488B8084DDD552429C /* KeyframeKit in Frameworks */ = {isa = PBXBuildFile; productRef = C9F45C8C8A47B8D49947BF47 /* KeyframeKit */; };
 		9122ACDBB579CE23A5D7BA13 /* MIDIRoutingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61D7C33F48D6868035EFBF20 /* MIDIRoutingTests.swift */; };
 		928244F2582282B312ECA2C3 /* ChordEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6021 /* ChordEngine.swift */; };
+		935FD2BDCD840C79E1DD1BE0 /* SetlistConverterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D76EF4D0EB4C362DC9090721 /* SetlistConverterTests.swift */; };
+		9C88114A2FDD3B17DCAD0D70 /* MacSyncSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = D52CB608A159E38DB849ECBB /* MacSyncSection.swift */; };
 		9CFFBDD5E277D675A7FCBFA8 /* PluginCatalogService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6070 /* PluginCatalogService.swift */; };
 		A688852BB479BA6EAF1946CF /* Session.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6050 /* Session.swift */; };
 		B2688EA5548D22E1B6A93FF8 /* AudioRestoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7DF2971A92679AECBC03152 /* AudioRestoreTests.swift */; };
@@ -76,11 +83,19 @@
 		D2595E91902BFF337CF32E46 /* AIPresetGeneratorService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6071 /* AIPresetGeneratorService.swift */; };
 		D7A2BC27FD86F224D4268E4F /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 67887432FD0B205EE1B73A67 /* Foundation.framework */; };
 		D7F87E74FE4AF70C5E6355BB /* MIDIPreset.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6026 /* MIDIPreset.swift */; };
+		DE07B60C3559BFD3E82EA401 /* MacSyncSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = D52CB608A159E38DB849ECBB /* MacSyncSection.swift */; };
 		E2CB06F0D5841FDE734B5AC0 /* AppearanceManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6052 /* AppearanceManager.swift */; };
+		E57D4387F01A6A26FB56B7B2 /* MacSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3007AACBB9BC9E1EEFADAAFD /* MacSync.swift */; };
+		E5BF44667C5A39E9503146EA /* MacSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3007AACBB9BC9E1EEFADAAFD /* MacSync.swift */; };
+		EEFF21030F37A241D760A41A /* SetlistReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC4C528C96658E877B5AC9CF /* SetlistReceiver.swift */; };
 		F199E8FC67925AC70054FC37 /* SmokeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4BBFC54D608A38668AE0870C /* SmokeTests.swift */; };
+		F628CD49199644C7EEBDDDE0 /* SetlistConverter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3500A6E818F9E85618D5078F /* SetlistConverter.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		3007AACBB9BC9E1EEFADAAFD /* MacSync.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MacSync.swift; sourceTree = "<group>"; };
+		3500A6E818F9E85618D5078F /* SetlistConverter.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SetlistConverter.swift; sourceTree = "<group>"; };
+		3A7475742499B4B96B6C709E /* SetlistReceiverTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SetlistReceiverTests.swift; sourceTree = "<group>"; };
 		4BBFC54D608A38668AE0870C /* SmokeTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SmokeTests.swift; sourceTree = "<group>"; };
 		547F6E431F4A3DC2FEA4B3B2 /* SessionFileStore.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SessionFileStore.swift; sourceTree = "<group>"; };
 		55ACE33E4E0E3AAA8F331E02 /* KeyframeTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = KeyframeTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -122,8 +137,11 @@
 		9A1B2C3D4E5F6071 /* AIPresetGeneratorService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIPresetGeneratorService.swift; sourceTree = "<group>"; };
 		9A1B2C3D4E5F6072 /* AIPresetGeneratorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIPresetGeneratorView.swift; sourceTree = "<group>"; };
 		9A1B2C3D4E5F6073 /* AppearanceToggleButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceToggleButton.swift; sourceTree = "<group>"; };
+		BC4C528C96658E877B5AC9CF /* SetlistReceiver.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SetlistReceiver.swift; sourceTree = "<group>"; };
 		C7DF2971A92679AECBC03152 /* AudioRestoreTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AudioRestoreTests.swift; sourceTree = "<group>"; };
 		CA1B2C3D4E5F6000 /* Keyframe.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Keyframe.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		D52CB608A159E38DB849ECBB /* MacSyncSection.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MacSyncSection.swift; sourceTree = "<group>"; };
+		D76EF4D0EB4C362DC9090721 /* SetlistConverterTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SetlistConverterTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -132,6 +150,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				D7A2BC27FD86F224D4268E4F /* Foundation.framework in Frameworks */,
+				831838F1EFAD57A897119123 /* KeyframeKit in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -139,6 +158,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				8BE8E9488B8084DDD552429C /* KeyframeKit in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -168,6 +188,8 @@
 				78E90EC24458D0BF39EDC579 /* PersistenceTests.swift */,
 				61D7C33F48D6868035EFBF20 /* MIDIRoutingTests.swift */,
 				C7DF2971A92679AECBC03152 /* AudioRestoreTests.swift */,
+				D76EF4D0EB4C362DC9090721 /* SetlistConverterTests.swift */,
+				3A7475742499B4B96B6C709E /* SetlistReceiverTests.swift */,
 			);
 			name = KeyframeTests;
 			path = KeyframeTests;
@@ -216,6 +238,7 @@
 				9A1B2C3D4E5F6061 /* RemoteModeView.swift */,
 				9A1B2C3D4E5F6062 /* ModeSelectionView.swift */,
 				9A1B2C3D4E5F6073 /* AppearanceToggleButton.swift */,
+				D52CB608A159E38DB849ECBB /* MacSyncSection.swift */,
 			);
 			path = Views;
 			sourceTree = "<group>";
@@ -227,6 +250,7 @@
 				9A1B2C3D4E5F6051 /* ExternalMIDIMessage.swift */,
 				9A1B2C3D4E5F6050 /* Session.swift */,
 				547F6E431F4A3DC2FEA4B3B2 /* SessionFileStore.swift */,
+				3500A6E818F9E85618D5078F /* SetlistConverter.swift */,
 			);
 			path = Models;
 			sourceTree = "<group>";
@@ -236,6 +260,8 @@
 			children = (
 				9A1B2C3D4E5F6071 /* AIPresetGeneratorService.swift */,
 				9A1B2C3D4E5F6070 /* PluginCatalogService.swift */,
+				BC4C528C96658E877B5AC9CF /* SetlistReceiver.swift */,
+				3007AACBB9BC9E1EEFADAAFD /* MacSync.swift */,
 			);
 			path = Services;
 			sourceTree = "<group>";
@@ -299,6 +325,9 @@
 			dependencies = (
 			);
 			name = KeyframeTests;
+			packageProductDependencies = (
+				7A74A74C099169BE1F4E5FBB /* KeyframeKit */,
+			);
 			productName = KeyframeTests;
 			productReference = 55ACE33E4E0E3AAA8F331E02 /* KeyframeTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
@@ -316,6 +345,9 @@
 			dependencies = (
 			);
 			name = Keyframe;
+			packageProductDependencies = (
+				C9F45C8C8A47B8D49947BF47 /* KeyframeKit */,
+			);
 			productName = Keyframe;
 			productReference = CA1B2C3D4E5F6000 /* Keyframe.app */;
 			productType = "com.apple.product-type.application";
@@ -344,6 +376,9 @@
 				Base,
 			);
 			mainGroup = GA1B2C3D4E5F6000;
+			packageReferences = (
+				0F0DBDFEDF61D3F2FF21E69D /* XCLocalSwiftPackageReference "KeyframeKit" */,
+			);
 			productRefGroup = GA4B2C3D4E5F6001 /* Products */;
 			projectDirPath = "";
 			projectRoot = "";
@@ -414,6 +449,12 @@
 				6DCCCACED369753FBD100270 /* PersistenceTests.swift in Sources */,
 				9122ACDBB579CE23A5D7BA13 /* MIDIRoutingTests.swift in Sources */,
 				B2688EA5548D22E1B6A93FF8 /* AudioRestoreTests.swift in Sources */,
+				F628CD49199644C7EEBDDDE0 /* SetlistConverter.swift in Sources */,
+				5279AEE59B9CE1A71D618C1B /* SetlistReceiver.swift in Sources */,
+				E5BF44667C5A39E9503146EA /* MacSync.swift in Sources */,
+				DE07B60C3559BFD3E82EA401 /* MacSyncSection.swift in Sources */,
+				935FD2BDCD840C79E1DD1BE0 /* SetlistConverterTests.swift in Sources */,
+				204FD2886186209DAB2BB172 /* SetlistReceiverTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -453,6 +494,10 @@
 				8A1B2C3D4E5F6073 /* AppearanceToggleButton.swift in Sources */,
 				C007085062C50CCACCC35A0C /* SessionFileStore.swift in Sources */,
 				2AFF574B9B9930468F7ADB17 /* HostTransportClock.swift in Sources */,
+				776D790E4A48317F8837235F /* SetlistConverter.swift in Sources */,
+				EEFF21030F37A241D760A41A /* SetlistReceiver.swift in Sources */,
+				E57D4387F01A6A26FB56B7B2 /* MacSync.swift in Sources */,
+				9C88114A2FDD3B17DCAD0D70 /* MacSyncSection.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -712,6 +757,24 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		0F0DBDFEDF61D3F2FF21E69D /* XCLocalSwiftPackageReference "KeyframeKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../KeyframeKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		7A74A74C099169BE1F4E5FBB /* KeyframeKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = KeyframeKit;
+		};
+		C9F45C8C8A47B8D49947BF47 /* KeyframeKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = KeyframeKit;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = EA1B2C3D4E5F6001 /* Project object */;
 }

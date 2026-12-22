@@ -49,6 +49,7 @@ struct PerformanceSettingsView: View {
                         pluginsSection
                         appearanceSection
                         sessionSection
+                        MacSyncSection(onOpen: loadSession)
                         aboutSection
                     }
                     .padding(20)

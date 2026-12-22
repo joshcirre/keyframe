@@ -1,0 +1,215 @@
+import Foundation
+import KeyframeKit
+
+/// Saves setlists from a Mac as sessions. It never touches the open session or the audio.
+@Observable
+@MainActor
+final class SetlistReceiver {
+
+    enum Route: String, Codable {
+        case cloud = "ICLOUD"
+        case nearby = "NEARBY"
+    }
+
+    struct Received: Codable, Identifiable {
+        var receipt: SetlistReceipt
+        var sessionID: UUID
+        /// Differs from the session's own date once the performer saved a change to it.
+        var sessionModifiedAt: Date
+        var problems: [String]
+
+        var id: UUID { sessionID }
+    }
+
+    private struct State: Codable {
+        /// The last one for a setlist is its receipt. Earlier ones are sessions that were kept.
+        var received: [Received] = []
+        /// When each Mac sent the newest package seen here.
+        var packageDates: [UUID: Date] = [:]
+        var lastSync: Date?
+        var lastRoute: Route?
+    }
+
+    /// Names of new sessions the performer has not been shown in the settings yet.
+    var arrivals: [String] = []
+
+    var lastSync: Date? { state.lastSync }
+    var lastRoute: Route? { state.lastRoute }
+
+    /// Newest first, without sessions that were deleted.
+    var received: [Received] {
+        let sessionIDs = Set(store.savedSessions.map(\.id))
+        return state.received.reversed().filter { sessionIDs.contains($0.sessionID) }
+    }
+
+    /// A deleted session has none, because this iPad can no longer play it.
+    var receipts: [SetlistReceipt] {
+        let sessionIDs = Set(store.savedSessions.map(\.id))
+        return latest.values.filter { sessionIDs.contains($0.sessionID) }.map(\.receipt)
+            .sorted { $0.receivedAt < $1.receivedAt }
+    }
+
+    private var latest: [UUID: Received] {
+        Dictionary(state.received.map { ($0.receipt.setlistID, $0) }, uniquingKeysWith: { $1 })
+    }
+
+    private var state: State
+    @ObservationIgnored private let store: SessionStore
+    @ObservationIgnored private let directory: URL
+    /// MIDI arrives on the main queue, so everything slow happens here.
+    @ObservationIgnored private let queue = DispatchQueue(label: "com.keyframe.setlist-receiver", qos: .utility)
+    @ObservationIgnored private var lastImport: Task<Void, Never>?
+
+    private var stateFile: URL { directory.appending(path: "Received.json") }
+
+    init(directory: URL, store: SessionStore) {
+        self.directory = directory
+        self.store = store
+        let data = try? Data(contentsOf: directory.appending(path: "Received.json"))
+        state = data.flatMap { try? JSONDecoder().decode(State.self, from: $0) } ?? State()
+    }
+
+    /// Packages are taken in one at a time. Throws if a setlist could not be saved.
+    /// - Parameter plugins: Only called when there is something new.
+    func receive(
+        _ package: SetlistPackage,
+        over route: Route,
+        now: Date = Date(),
+        plugins: @escaping @MainActor () async -> [DeviceInventory.Plugin]
+    ) async throws {
+        let previous = lastImport
+        let work = Task {
+            await previous?.value
+            try await self.importSetlists(of: package, over: route, now: now, plugins: plugins)
+        }
+        lastImport = Task { _ = await work.result }
+        try await work.value
+    }
+
+    private func importSetlists(
+        of package: SetlistPackage,
+        over route: Route,
+        now: Date,
+        plugins: @MainActor () async -> [DeviceInventory.Plugin]
+    ) async throws {
+        // iCloud can still have an older version of what already came from nearby
+        guard package.sentAt >= state.packageDates[package.macID] ?? .distantPast else { return }
+
+        // An incomplete one is tried again: the missing plugin may be installed now
+        let known = latest.filter { $0.value.problems.isEmpty }.mapValues(\.receipt.revision)
+        // One day extra, for a show that ends after midnight
+        let firstDay = now.addingTimeInterval(-86400).formatted(Date.ISO8601FormatStyle(timeZone: .current).year().month().day())
+        let changed = try await queue.run {
+            try package.setlists
+                .filter { ($0.date ?? firstDay) >= firstDay }
+                .map { (setlist: $0, revision: try $0.revision(songs: package.songs)) }
+                .filter { known[$0.setlist.id] != $0.revision }
+        }
+
+        var failures: [String] = []
+        if !changed.isEmpty {
+            let plugins = await plugins()
+            for (setlist, revision) in changed {
+                do {
+                    try await save(setlist, revision: revision, from: package, plugins: plugins, now: now)
+                } catch {
+                    failures.append("\"\(setlist.name)\" could not be saved: \(error.localizedDescription)")
+                }
+            }
+        }
+
+        // A Mac with a clock that is ahead must not block what it sends after that is fixed
+        state.packageDates[package.macID] = min(package.sentAt, now)
+        if failures.isEmpty {
+            state.lastSync = now
+            state.lastRoute = route
+        }
+        do {
+            try await saveState()
+        } catch {
+            failures.append("The list of received setlists could not be saved: \(error.localizedDescription)")
+        }
+        guard failures.isEmpty else { throw LibraryError(failures.joined(separator: "\n")) }
+    }
+
+    private func save(
+        _ setlist: LibrarySetlist,
+        revision: String,
+        from package: SetlistPackage,
+        plugins: [DeviceInventory.Plugin],
+        now: Date
+    ) async throws {
+        let template = store.currentSession
+        let file = packageFile(setlistID: setlist.id, revision: revision)
+        let result = try await queue.run {
+            // Chords, fades and notes are not in the session, so keep them for when they can be used
+            let songIDs = Set(setlist.items.map(\.songID))
+            var source = package
+            source.setlists = [setlist]
+            source.songs.removeAll { !songIDs.contains($0.id) }
+            try Self.write(source, to: file)
+
+            return SetlistConverter.convert(setlist, songs: package.songs, template: template, plugins: plugins)
+        }
+
+        // Nothing may wait between this choice and the import, or the performer could open the old session
+        let previous = latest[setlist.id]
+        if let previous, previous.receipt.revision == revision, previous.problems == result.problems { return }
+        let replaced = previous.flatMap { previous in
+            store.savedSessions.first {
+                $0.id == previous.sessionID && $0.modifiedAt == previous.sessionModifiedAt && $0.id != store.currentSession.id
+            }
+        }
+        let otherNames = store.savedSessions.filter { $0.id != replaced?.id }.map(\.name) + [store.currentSession.name]
+        let session = Session(
+            id: replaced?.id ?? UUID(),
+            name: result.session.name.unique(among: otherNames),
+            channels: result.session.channels,
+            masterVolume: result.session.masterVolume,
+            songs: result.session.songs,
+            activeSongId: result.session.activeSongId,
+            controlBindings: result.session.controlBindings ?? []
+        )
+        try await store.importSession(session)
+
+        if let previous, replaced != nil {
+            state.received.removeAll { $0.sessionID == previous.sessionID }
+            let oldFile = packageFile(setlistID: setlist.id, revision: previous.receipt.revision)
+            if oldFile != file { queue.async { try? FileManager.default.removeItem(at: oldFile) } }
+        }
+        state.received.append(Received(
+            receipt: SetlistReceipt(setlistID: setlist.id, revision: revision, receivedAt: now, sessionName: session.name, problems: result.problems),
+            sessionID: session.id,
+            sessionModifiedAt: session.modifiedAt,
+            problems: result.problems
+        ))
+        arrivals.removeAll { $0 == session.name }
+        arrivals.append(session.name)
+        try await saveState()
+    }
+
+    // MARK: - Files
+
+    private func packageFile(setlistID: UUID, revision: String) -> URL {
+        directory.appending(path: "Packages/\(setlistID.uuidString)-\(revision).json")
+    }
+
+    private func saveState() async throws {
+        let state = state, file = stateFile
+        try await queue.run { try Self.write(state, to: file) }
+    }
+
+    nonisolated private static func write(_ item: some Encodable, to file: URL) throws {
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(item).write(to: file, options: .atomic)
+    }
+}
+
+extension DispatchQueue {
+    /// For work that blocks, which the threads of Swift concurrency must not do.
+    func run<Value>(_ work: @escaping () throws -> Value) async throws -> Value {
+        try await withCheckedThrowingContinuation { continuation in
+            async { continuation.resume(with: Result(catching: work)) }
+        }
+    }
+}

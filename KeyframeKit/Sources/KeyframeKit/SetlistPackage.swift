@@ -27,12 +27,15 @@ public struct SetlistReceipt: Codable, Equatable, Sendable {
     public var receivedAt: Date
     /// What the performer should open.
     public var sessionName: String
+    /// What the iPad could not set up, such as a plugin that was missing when it arrived.
+    public var problems: [String]?
 
-    public init(setlistID: UUID, revision: String, receivedAt: Date, sessionName: String) {
+    public init(setlistID: UUID, revision: String, receivedAt: Date, sessionName: String, problems: [String]? = nil) {
         self.setlistID = setlistID
         self.revision = revision
         self.receivedAt = receivedAt
         self.sessionName = sessionName
+        self.problems = problems
     }
 }
 
@@ -152,7 +155,13 @@ public struct CloudFolder: Sendable {
         guard FileManager.default.fileExists(atPath: url.path) else { return .init() }
 
         var contents = Library.Contents<Item>()
-        for file in try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) where file.pathExtension == "json" {
+        for entry in try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil) {
+            var file = entry
+            if entry.pathExtension == "icloud" {
+                // An iPad can list a file that is only in iCloud as ".name.json.icloud"
+                file = url.appending(path: String(entry.deletingPathExtension().lastPathComponent.dropFirst()))
+            }
+            guard file.pathExtension == "json" else { continue }
             do {
                 // Coordinating downloads the file first if it is only in iCloud
                 let data = try coordinate { coordinator, error in

@@ -48,9 +48,6 @@ public struct Readiness: Codable, Equatable {
         }
 
         let ready = reports.filter(\.problems.isEmpty).count
-        self.problems = problems
-        self.songs = reports
-
         let receipt = device?.receipts?.first { $0.setlistID == setlist.id }
         if let receipt {
             delivery = receipt.revision == (try? setlist.revision(songs: songs)) ? .upToDate : .outdated
@@ -58,6 +55,9 @@ public struct Readiness: Codable, Equatable {
             delivery = .notReceived
         }
         sessionName = receipt?.sessionName
+        if delivery == .upToDate { problems += (receipt?.problems ?? []).map { "On the iPad: \($0)" } }
+        self.problems = problems
+        self.songs = reports
         isReady = problems.isEmpty && ready == reports.count && delivery == .upToDate
         summary = "\(ready) of \(reports.count) songs ready. iPad: \(delivery.rawValue)."
     }

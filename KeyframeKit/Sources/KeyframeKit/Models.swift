@@ -138,6 +138,55 @@ public struct DeviceInventory: Codable, Equatable, Identifiable, Sendable {
             self.manufacturer = manufacturer
             self.kind = kind
         }
+
+        /// The Audio Unit codes that make up an id.
+        public struct Codes: Equatable, Sendable {
+            public var type: UInt32
+            public var subtype: UInt32
+            public var manufacturer: UInt32
+
+            public init(type: UInt32, subtype: UInt32, manufacturer: UInt32) {
+                self.type = type
+                self.subtype = subtype
+                self.manufacturer = manufacturer
+            }
+
+            public init?(id: String) {
+                let codes = id.split(separator: "/", omittingEmptySubsequences: false).map(Self.code)
+                guard codes.count == 3, let type = codes[0], let subtype = codes[1], let manufacturer = codes[2] else { return nil }
+                self.init(type: type, subtype: subtype, manufacturer: manufacturer)
+            }
+
+            public var id: String {
+                [type, subtype, manufacturer].map(Self.text).joined(separator: "/")
+            }
+
+            /// A code is any four bytes. The ones that are not plain text, or that an id uses
+            /// itself, are written as in a web address, such as %2F.
+            private static func text(_ code: UInt32) -> String {
+                withUnsafeBytes(of: code.bigEndian) { bytes in
+                    bytes.map { byte in
+                        (0x20...0x7E).contains(byte) && byte != UInt8(ascii: "/") && byte != UInt8(ascii: "%")
+                            ? String(UnicodeScalar(byte)) : String(format: "%%%02X", byte)
+                    }.joined()
+                }
+            }
+
+            private static func code(_ text: Substring) -> UInt32? {
+                var bytes: [UInt8] = []
+                var rest = text.utf8
+                while let byte = rest.popFirst() {
+                    guard byte == UInt8(ascii: "%") else {
+                        bytes.append(byte)
+                        continue
+                    }
+                    guard rest.count >= 2, let escaped = UInt8(String(decoding: rest.prefix(2), as: UTF8.self), radix: 16) else { return nil }
+                    bytes.append(escaped)
+                    rest = rest.dropFirst(2)
+                }
+                return bytes.count == 4 ? bytes.reduce(0) { $0 << 8 | UInt32($1) } : nil
+            }
+        }
     }
 
     public enum Kind: String, Codable, CaseIterable, Sendable {

@@ -41,6 +41,19 @@ final class LibraryTests: XCTestCase {
                    "elements": [{"element": "Pad", "level": 0.5}, {"element": "Guitar", "level": 1}]}]}
     """
 
+    func testPluginCodesRoundTrip() {
+        typealias Codes = DeviceInventory.Plugin.Codes
+        XCTAssertEqual(Codes(type: 0x61756D75, subtype: 0x646C7320, manufacturer: 0x6170706C).id, "aumu/dls /appl")
+        // "a/b%", bytes that are not text, and zero
+        for code: UInt32 in [0x612F6225, 0xA9E92000, 0xFFFFFFFF, 0, 0x20202020, 0x7F7E1F20] {
+            let codes = Codes(type: 0x61756D75, subtype: code, manufacturer: code)
+            XCTAssertEqual(Codes(id: codes.id), codes, codes.id)
+        }
+        for id in ["", "aumu", "aumu/pad1", "aumu/pad/Test", "aumu/pad1/Test/", "aumu/pad%/Test", "aumu/pad%4/Test", "aumu/pad%ZZ/Test"] {
+            XCTAssertNil(Codes(id: id), id)
+        }
+    }
+
     func testChordsAndKeys() throws {
         for name in ["G", "F#m7", "Bbmaj7", "C/E", "Dsus4", "E7#9", "Am7b5", "G6/9", "A2", "Eb/Bb", "Csus2/G", "C#dim", "Fadd9"] {
             XCTAssertEqual(try Chord(name).name, name)
@@ -111,6 +124,14 @@ final class LibraryTests: XCTestCase {
         device.receipts = [SetlistReceipt(setlistID: saved.id, revision: try saved.revision(songs: library.songs().items), receivedAt: Date(), sessionName: "Sunday")]
         try library.save(device)
         XCTAssertEqual(try call("check_setlist", #"{"setlist": "Sunday"}"#)["isReady"] as? Bool, true)
+
+        device.receipts?[0].problems = ["Pad is missing."]
+        try library.save(device)
+        report = try call("check_setlist", #"{"setlist": "Sunday"}"#)
+        XCTAssertEqual(report["isReady"] as? Bool, false)
+        XCTAssertEqual(report["problems"] as? [String], ["On the iPad: Pad is missing."])
+        device.receipts?[0].problems = []
+        try library.save(device)
 
         // Saving without a change is not a new version, but a change in a song is
         try call("save_song", #"{"song": "Holy Forever", "bpm": 72}"#)

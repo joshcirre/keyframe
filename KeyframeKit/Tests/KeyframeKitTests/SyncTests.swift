@@ -164,6 +164,17 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(try library.devices().items.map(\.name), ["Stage iPad"])
     }
 
+    /// Without the download it cannot be read, but it must not be missed without a word.
+    func testCloudFileThatIsNotDownloadedIsNotSkipped() throws {
+        let cloud = CloudFolder(directory: folder.appending(path: "Cloud"))
+        try cloud.send(library.package(macName: "Studio"))
+        try Data().write(to: cloud.directory.appending(path: "Macs/.OTHER.json.icloud"))
+        let contents = try cloud.packages()
+        XCTAssertEqual(contents.items.count, 1)
+        XCTAssertEqual(contents.problems.count, 1)
+        XCTAssertTrue(contents.problems.first?.hasPrefix("Macs/OTHER.json") == true)
+    }
+
     func testNothingIsSentWhenPartOfTheLibraryIsUnreadable() throws {
         try Data("oops".utf8).write(to: library.directory.appending(path: "Songs/broken.json"))
         XCTAssertThrowsError(try library.package(macName: "Studio"))

@@ -42,9 +42,10 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_keyframe._tcp</string>
+		<string>_keyframe-sync._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Keyframe uses the local network to connect with Mac and iPad hosts for remote control of synths, presets, and mixer settings.</string>
+	<string>Keyframe uses the local network to connect with Mac and iPad hosts for remote control of synths, presets, and mixer settings, and to receive setlists from your Mac.</string>
 	<key>NSUbiquitousContainers</key>
 	<dict>
 		<key>iCloud.com.keyframe.mki</key>
