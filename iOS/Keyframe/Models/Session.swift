@@ -634,35 +634,12 @@ final class SessionStore {
     /// Call this before saving to ensure instrument/effect presets are persisted.
     func syncPluginStateFromAudioEngine() {
         let strips = AudioEngine.shared.channelStrips
-        
-        for (index, strip) in strips.enumerated() {
-            guard index < currentSession.channels.count else { continue }
-            
-            // Update instrument preset data
-            if var instrument = currentSession.channels[index].instrument,
-               let liveInstrument = strip.instrument {
-                // Serialize the live plugin state
-                if let state = liveInstrument.auAudioUnit.fullState,
-                   let data = try? PropertyListSerialization.data(fromPropertyList: state, format: .binary, options: 0) {
-                    instrument.presetData = data
-                    currentSession.channels[index].instrument = instrument
-                }
-            }
-            
-            // Update effect preset data
-            for (effectIndex, effect) in strip.effects.enumerated() {
-                guard effectIndex < currentSession.channels[index].effects.count else { continue }
-                
-                if let state = effect.auAudioUnit.fullState,
-                   let data = try? PropertyListSerialization.data(fromPropertyList: state, format: .binary, options: 0) {
-                    currentSession.channels[index].effects[effectIndex].presetData = data
-                }
-                
-                // Also sync bypass state
-                currentSession.channels[index].effects[effectIndex].isBypassed = effect.auAudioUnit.shouldBypassEffect
-            }
+
+        for strip in strips {
+            guard let index = currentSession.channels.firstIndex(where: { $0.id == strip.id }) else { continue }
+            strip.captureState(into: &currentSession.channels[index])
         }
-        
+
         print("SessionStore: Synced plugin state from \(strips.count) channel strips")
     }
     
