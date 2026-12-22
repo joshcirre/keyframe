@@ -97,9 +97,12 @@ final class SyncTests: XCTestCase {
         listener.start(queue: .global())
         defer { listener.cancel() }
         for _ in 0..<200 where (listener.port?.rawValue ?? 0) == 0 { try await Task.sleep(for: .milliseconds(10)) }
-        let connection = NWConnection(to: .hostPort(host: "127.0.0.1", port: try XCTUnwrap(listener.port)), using: .nearby(keys: [("test", PairingCode().key)]))
-        await assertThrows("did not answer in time") {
-            try await connection.limited(to: 0.3) { try await connection.open(on: .global()) }
+        // Many times, because states that arrive together once finished a connection twice
+        for _ in 0..<40 {
+            let connection = NWConnection(to: .hostPort(host: "127.0.0.1", port: try XCTUnwrap(listener.port)), using: .nearby(keys: [("test", PairingCode().key)]))
+            await assertThrows("did not answer in time") {
+                try await connection.limited(to: 0.03) { try await connection.open(on: .global()) }
+            }
         }
     }
 

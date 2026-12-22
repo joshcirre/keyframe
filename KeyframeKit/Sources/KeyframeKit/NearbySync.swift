@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Network
+import os
 
 /// One question and one answer per connection.
 struct NearbyRequest: Codable {
@@ -59,6 +60,8 @@ extension NWConnection {
 
     /// Resumes when the connection is encrypted and usable. A wrong key ends here.
     func open(on queue: DispatchQueue) async throws {
+        // More states can already be on their way when the first result arrives
+        let isDone = OSAllocatedUnfairLock(initialState: false)
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             stateUpdateHandler = { [weak self] state in
                 let result: Result<Void, Error>
@@ -72,8 +75,11 @@ extension NWConnection {
                 case .cancelled: result = .failure(LibraryError("The connection was closed."))
                 default: return
                 }
-                self?.stateUpdateHandler = nil
-                continuation.resume(with: result)
+                let isFirst = isDone.withLock { done in
+                    defer { done = true }
+                    return !done
+                }
+                if isFirst { continuation.resume(with: result) }
             }
             start(queue: queue)
         }
