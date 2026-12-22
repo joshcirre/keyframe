@@ -1,0 +1,325 @@
+import CryptoKit
+import Network
+import os
+import XCTest
+@testable import KeyframeKit
+
+/// Real encrypted connections, over loopback.
+@MainActor
+final class SyncTests: XCTestCase {
+    private var folder: URL!
+    private var library: Library!
+    private let ipadID = UUID()
+
+    override func setUp() async throws {
+        folder = FileManager.default.temporaryDirectory.appending(path: "KeyframeSync-\(UUID().uuidString)")
+        library = Library(directory: folder.appending(path: "Library"))
+        let song = LibrarySong(title: "Way Maker", bpm: 68)
+        try library.save(song)
+        try library.save(LibrarySetlist(name: "Sunday", items: [SetlistItem(songID: song.id)]))
+    }
+
+    override func tearDown() async throws {
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    private var macPairings: PairingStore { .standard(for: library) }
+    private var ipadPairings: PairingStore { PairingStore(file: folder.appending(path: "iPad.json")) }
+    private var client: NearbyClient { NearbyClient(library: library, pairings: macPairings, macName: "Studio") }
+
+    private func inventory(at date: Date = Date()) -> DeviceInventory {
+        DeviceInventory(id: ipadID, name: "Stage iPad", publishedAt: date, plugins: [], channels: [])
+    }
+
+    private func makeHost(_ received: @escaping (SetlistPackage) -> Void = { _ in }) -> NearbyHost {
+        let answer = inventory()
+        return NearbyHost(deviceID: ipadID, deviceName: "Stage iPad", pairings: ipadPairings) { package in
+            received(package)
+            return answer
+        }
+    }
+
+    private func endpoint(of host: NearbyHost) async throws -> NWEndpoint {
+        for _ in 0..<200 where (host.port?.rawValue ?? 0) == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        return .hostPort(host: "127.0.0.1", port: try XCTUnwrap(host.port))
+    }
+
+    private func assertThrows(_ text: String, line: UInt = #line, _ body: () async throws -> Void) async {
+        do {
+            try await body()
+            XCTFail("Did not throw", line: line)
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains(text), error.localizedDescription, line: line)
+        }
+    }
+
+    func testPairThenSync() async throws {
+        var packages: [SetlistPackage] = []
+        let host = makeHost { packages.append($0) }
+        var paired: [String?] = []
+        host.onPairingEnded = { paired.append($0) }
+        host.start()
+        defer { host.stop() }
+        XCTAssertNil(host.port, "Nothing can connect before pairing")
+
+        let code = host.beginPairing()
+        let name = try await client.pair(code: PairingCode(code.text.lowercased()), with: endpoint(of: host))
+        XCTAssertEqual(name, "Stage iPad")
+        XCTAssertEqual(paired, ["Studio"])
+        XCTAssertEqual(try macPairings.all().first?.secret, try ipadPairings.all().first?.secret)
+
+        try await client.sync(with: endpoint(of: host), pairing: macPairings.all()[0])
+        XCTAssertEqual(packages.map { $0.setlists.map(\.name) }, [["Sunday"]])
+        XCTAssertEqual(packages.first?.macID, try library.macID())
+        XCTAssertEqual(try library.devices().items.map(\.name), ["Stage iPad"])
+
+        // The code works once
+        await assertThrows("did not accept") { _ = try await client.pair(code: code, with: endpoint(of: host)) }
+
+        try host.forget(library.macID())
+        XCTAssertNil(host.port)
+    }
+
+    /// Needs local network access, so it only runs when asked. It does not connect: the Mac
+    /// firewall ignores connections to unsigned programs, such as this test, except on loopback.
+    func testDiscovery() async throws {
+        try XCTSkipIf(ProcessInfo.processInfo.environment["KEYFRAME_TEST_DISCOVERY"] == nil)
+        let host = makeHost()
+        host.start()
+        defer { host.stop() }
+        _ = host.beginPairing()
+        let id = ipadID
+        let found = try await NearbyClient.browse(for: 8) { $0.deviceID == id && $0.isPairing }
+        XCTAssertTrue(found.contains { $0.deviceID == id && $0.isPairing })
+    }
+
+    func testSilentHostTimesOut() async throws {
+        let listener = try NWListener(using: .tcp)
+        listener.newConnectionHandler = { $0.start(queue: .global()) }  // Never speaks TLS
+        listener.start(queue: .global())
+        defer { listener.cancel() }
+        for _ in 0..<200 where (listener.port?.rawValue ?? 0) == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        // Many times, because states that arrive together once finished a connection twice
+        for _ in 0..<40 {
+            let connection = NWConnection(to: .hostPort(host: "127.0.0.1", port: try XCTUnwrap(listener.port)), using: .nearby(keys: [("test", PairingCode().key)]))
+            await assertThrows("did not answer in time") {
+                try await connection.limited(to: 0.03) { try await connection.open(on: .global()) }
+            }
+        }
+    }
+
+    func testWrongCodeAndUnknownMacAreRefused() async throws {
+        var count = 0
+        let host = makeHost { _ in count += 1 }
+        host.start()
+        defer { host.stop() }
+        _ = host.beginPairing()
+        await assertThrows("did not accept") { _ = try await client.pair(code: PairingCode(), with: endpoint(of: host)) }
+
+        let stranger = Pairing(deviceID: ipadID, name: "Stage iPad", secret: Data(repeating: 7, count: 32))
+        await assertThrows("Pair them again") { try await client.sync(with: endpoint(of: host), pairing: stranger) }
+        XCTAssertEqual(count, 0)
+        XCTAssertEqual(try ipadPairings.all(), [])
+    }
+
+    /// Sends a request that is signed with another key than the connection uses, or late.
+    private func send(_ request: NearbyRequest, signedWith key: SymmetricKey, over connection: NWConnection) async throws -> NearbyResponse {
+        try await connection.limited(to: 5) {
+            try await connection.sendRequest(request, key: key)
+            return try await connection.receiveMessage()
+        }
+    }
+
+    func testAPairedMacCanOnlySpeakForItself() async throws {
+        var count = 0
+        let host = makeHost { _ in count += 1 }
+        host.start()
+        defer { host.stop() }
+        _ = try await client.pair(code: host.beginPairing(), with: endpoint(of: host))
+        let macID = try library.macID(), key = try macPairings.all()[0].key
+        let other = Pairing(deviceID: UUID(), name: "Other", secret: Data(repeating: 3, count: 32))
+        try ipadPairings.add(other)
+        _ = host.beginPairing()
+
+        func connect() async throws -> NWConnection {
+            let connection = NWConnection(to: try await endpoint(of: host), using: .nearby(keys: [(macID.uuidString, key)]))
+            try await connection.open(on: .global())
+            return connection
+        }
+        let package = try library.package(macName: "Studio")
+        var stolen = package
+        stolen.macID = other.deviceID
+
+        // Adding a Mac without the code, speaking for another Mac, and sending its setlists
+        let requests = [
+            NearbyRequest(macID: UUID(), macName: "Rogue", newSecret: Data(repeating: 1, count: 32)),
+            NearbyRequest(macID: other.deviceID, macName: "Rogue", package: stolen),
+            NearbyRequest(macID: macID, macName: "Rogue", package: stolen)
+        ]
+        for request in requests {
+            let response = try await send(request, signedWith: key, over: connect())
+            XCTAssertNotNil(response.problem)
+        }
+        XCTAssertEqual(try ipadPairings.all().count, 2)
+
+        // Forgotten while it was connected
+        let connection = try await connect()
+        try host.forget(macID)
+        let response = try await send(NearbyRequest(macID: macID, macName: "Studio", package: package), signedWith: key, over: connection)
+        XCTAssertNotNil(response.problem)
+        XCTAssertEqual(count, 0)
+    }
+
+    /// MIDI arrives on the main thread of the iPad, so a request must not be read there.
+    func testRequestsAreReadOffTheMainThread() async throws {
+        let key = PairingCode().key
+        let listener = try NWListener(using: .nearby(keys: [("test", key)]))
+        defer { listener.cancel() }
+        let accepted = AsyncStream<NWConnection> { continuation in
+            listener.newConnectionHandler = { continuation.yield($0) }
+        }
+        listener.start(queue: .global())
+        for _ in 0..<200 where (listener.port?.rawValue ?? 0) == 0 { try await Task.sleep(for: .milliseconds(10)) }
+
+        let client = NWConnection(to: .hostPort(host: "127.0.0.1", port: try XCTUnwrap(listener.port)), using: .nearby(keys: [("test", key)]))
+        defer { client.cancel() }
+        async let opened: Void = client.open(on: .global())
+        var incoming = accepted.makeAsyncIterator()
+        let next = await incoming.next()
+        let server = try XCTUnwrap(next)
+        defer { server.cancel() }
+        try await server.open(on: .global())
+        try await opened
+        try await client.sendRequest(NearbyRequest(macID: UUID(), macName: "Studio"), key: key)
+
+        let wasOnMain = OSAllocatedUnfairLock(initialState: true)
+        // This test is on the main actor, as the host is. The key is asked for after decoding.
+        _ = try await server.receiveRequest { @Sendable _ in
+            wasOnMain.withLock { $0 = pthread_main_np() != 0 }
+            return key
+        }
+        XCTAssertFalse(wasOnMain.withLock { $0 })
+    }
+
+    func testConnectionsThatSayNothingAreLimited() async throws {
+        let host = makeHost()
+        host.start()
+        defer { host.stop() }
+        _ = try await client.pair(code: host.beginPairing(), with: endpoint(of: host))
+        let pairing = try macPairings.all()[0], endpoint = try await endpoint(of: host)
+
+        let closed = OSAllocatedUnfairLock(initialState: 0)
+        let silent = (0..<30).map { _ in NWConnection(to: endpoint, using: .tcp) }
+        for connection in silent {
+            connection.start(queue: .global())
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, _ in closed.withLock { $0 += 1 } }
+        }
+        for _ in 0..<200 where closed.withLock({ $0 }) < 22 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(closed.withLock { $0 }, 22)
+
+        for connection in silent { connection.cancel() }
+        try await Task.sleep(for: .milliseconds(200))
+        try await client.sync(with: endpoint, pairing: pairing)
+    }
+
+    /// Without the iPad's clock: nearby is always the newest.
+    func testNearbyReportReplacesOneFromTheFuture() async throws {
+        var future = inventory(at: Date(timeIntervalSinceNow: 5000))
+        future.name = "Old"
+        try library.save(future)
+        let host = makeHost()
+        host.start()
+        defer { host.stop() }
+        _ = try await client.pair(code: host.beginPairing(), with: endpoint(of: host))
+        try await client.sync(with: endpoint(of: host), pairing: macPairings.all()[0])
+        XCTAssertEqual(try library.devices().items.map(\.name), ["Stage iPad"])
+    }
+
+    /// An iPad gets them over two routes, so the date alone has to tell which is newer.
+    func testEveryPackageIsLaterThanTheOneBefore() throws {
+        let file = library.directory.appending(path: "Mac.json")
+        let id = try library.macID()
+        // The clock was an hour ahead and has been set right
+        let ahead = Date(timeIntervalSinceNow: 3600)
+        let text = "{\"formatVersion\": 1, \"id\": \"\(id)\", \"lastSentAt\": \"\(ahead.formatted(.iso8601))\"}"
+        try Data(text.utf8).write(to: file)
+        var last = ahead - 1
+        for _ in 0..<20 {
+            let package: SetlistPackage = try Library.decode(Library.encode(library.package(macName: "Studio")))
+            XCTAssertGreaterThan(package.sentAt, last)
+            XCTAssertEqual(package.macID, id)
+            last = package.sentAt
+        }
+    }
+
+    func testReportsInTheSameSecondAreToldApart() throws {
+        let date = Date(timeIntervalSince1970: 1_800_000_000.2)
+        try library.receive(inventory(at: date))
+        var newer = inventory(at: date + 0.5)
+        newer.name = "Newer"
+        try library.receive(newer)
+        XCTAssertEqual(try library.devices().items.map(\.name), ["Newer"])
+        let plain: DeviceInventory = try Library.decode(Data(#"{"formatVersion":1,"id":"\#(ipadID)","name":"A","publishedAt":"2027-01-03T09:00:00Z","plugins":[],"channels":[]}"#.utf8))
+        XCTAssertEqual(plain.publishedAt.timeIntervalSince1970, 1_798_966_800)
+    }
+
+    func testCodeRunsOut() async throws {
+        let host = makeHost()
+        var ended = 0
+        host.onPairingEnded = { if $0 == nil { ended += 1 } }
+        host.start()
+        defer { host.stop() }
+        _ = host.beginPairing(for: 0.05)
+        for _ in 0..<100 where ended == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(ended, 1)
+        XCTAssertNil(host.port)
+    }
+
+    func testCodes() throws {
+        let code = PairingCode()
+        XCTAssertEqual(try PairingCode(" \(code.text.lowercased()) "), code)
+        XCTAssertNotEqual(PairingCode(), code)
+        for text in ["", "ABCD", code.text + "A", "ABCD-EFGH-JKLM-NPQ0"] { XCTAssertThrowsError(try PairingCode(text)) }
+    }
+
+    func testSecretsAreOnlyReadableByTheOwner() throws {
+        try macPairings.add(Pairing(deviceID: ipadID, name: "A", secret: Data(count: 32)))
+        try macPairings.add(Pairing(deviceID: ipadID, name: "B", secret: Data(count: 32)))
+        XCTAssertEqual(try macPairings.all().map(\.name), ["B"])
+        let file = folder.appending(path: "Library-Pairings.json")
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int, 0o600)
+    }
+
+    func testCloudFolder() throws {
+        let cloud = CloudFolder(directory: folder.appending(path: "Cloud"))
+        XCTAssertEqual(try cloud.packages().items, [])
+        try cloud.send(library.package(macName: "Studio"))
+        try cloud.send(library.package(macName: "Studio 2"))
+        XCTAssertEqual(try cloud.packages().items.map(\.macName), ["Studio 2"])
+        XCTAssertEqual(try cloud.packages().items.first?.songs.map(\.title), ["Way Maker"])
+
+        try cloud.publish(inventory())
+        try library.receive(XCTUnwrap(cloud.devices().items.first))
+        // An older report that arrives late changes nothing
+        var old = inventory(at: Date(timeIntervalSinceNow: -1000))
+        old.name = "Old"
+        try library.receive(old)
+        XCTAssertEqual(try library.devices().items.map(\.name), ["Stage iPad"])
+    }
+
+    /// Without the download it cannot be read, but it must not be missed without a word.
+    func testCloudFileThatIsNotDownloadedIsNotSkipped() throws {
+        let cloud = CloudFolder(directory: folder.appending(path: "Cloud"))
+        try cloud.send(library.package(macName: "Studio"))
+        try Data().write(to: cloud.directory.appending(path: "Macs/.OTHER.json.icloud"))
+        let contents = try cloud.packages()
+        XCTAssertEqual(contents.items.count, 1)
+        XCTAssertEqual(contents.problems.count, 1)
+        XCTAssertTrue(contents.problems.first?.hasPrefix("Macs/OTHER.json") == true)
+    }
+
+    func testNothingIsSentWhenPartOfTheLibraryIsUnreadable() throws {
+        try Data("oops".utf8).write(to: library.directory.appending(path: "Songs/broken.json"))
+        XCTAssertThrowsError(try library.package(macName: "Studio"))
+    }
+}

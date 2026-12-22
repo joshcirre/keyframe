@@ -733,6 +733,32 @@ final class SessionStore {
         }
     }
     
+    /// Adds a saved session, or replaces the one with the same id, without opening it. When it
+    /// cannot be written this throws and takes it back out. Unlike other saves it does not set
+    /// `recoveryMessage`, because that alert would cover the controls when nobody asked to save.
+    func importSession(_ session: Session) async throws {
+        let previous = savedSessions.first { $0.id == session.id }
+        // Before the first wait, so that nobody can open the old version from here on
+        replaceSavedSession(id: session.id, with: session)
+
+        let error = await withCheckedContinuation { continuation in
+            fileStore.save(session, to: .saved(session.id)) { continuation.resume(returning: $0) }
+        }
+        guard let error else { return }
+        // The performer may have saved over it or deleted it while it was being written
+        if savedSessions.contains(session) {
+            replaceSavedSession(id: session.id, with: previous)
+        }
+        throw error
+    }
+
+    private func replaceSavedSession(id: UUID, with session: Session?) {
+        let index = savedSessions.firstIndex { $0.id == id } ?? savedSessions.endIndex
+        let range = index..<min(index + 1, savedSessions.endIndex)
+        savedSessions.replaceSubrange(range, with: [session].compactMap { $0 })
+        storedSessions[id] = session
+    }
+
     func saveSessionAs(_ name: String) {
         // Sync plugin state before saving
         syncPluginStateFromAudioEngine()

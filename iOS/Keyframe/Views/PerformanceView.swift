@@ -132,11 +132,16 @@ struct PerformanceView: View {
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = wasIdleTimerDisabled
             remoteHost.stopAdvertising()
+            MacSync.shared.stop()
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
-            case .background: coordinator.saveForBackground()
-            case .active: audioEngine.recoverIfNeeded()
+            case .background:
+                coordinator.saveForBackground()
+                MacSync.shared.stop()
+            case .active:
+                audioEngine.recoverIfNeeded()
+                MacSync.shared.start()
             default: break
             }
         }
@@ -571,6 +576,7 @@ struct PerformanceView: View {
         }
         coordinator.launchIfNeeded()
         remoteHost.startAdvertising()
+        MacSync.shared.start()
     }
 
     private func addChannel(kind: ChannelKind) {
@@ -1669,6 +1675,8 @@ struct PerformanceStatusBar: View {
                     .foregroundStyle(TEColors.darkGray)
             }
 
+            SetlistNotice()
+
             Spacer()
 
             // DSP Load
@@ -1739,6 +1747,8 @@ struct MinimalStatusBar: View {
                     .font(TEFonts.mono(9, weight: .medium))
                     .foregroundStyle(TEColors.darkGray)
             }
+
+            SetlistNotice()
 
             Spacer()
 

@@ -1,8 +1,9 @@
+#if os(macOS)
 import Foundation
 
 /// Everything an agent can do. The command line and the MCP server both run these.
 public struct Tool {
-    public enum Effect { case reads, writes, deletes }
+    public enum Effect { case reads, writes, deletes, syncs }
 
     public let name: String
     public let summary: String
@@ -16,7 +17,18 @@ public struct Tool {
     public func call(_ arguments: JSONObject, in library: Library) throws -> String {
         try schema.check(arguments)
         // null means the same as leaving a field out, except when it clears a saved value
-        let result = effect == .reads ? try run(library, arguments) : try library.locked { try run(library, arguments) }
+        CloudFolder.standard?.collectDevices(for: library)
+        let result: Any
+        switch effect {
+        case .reads, .syncs: result = try run(library, arguments)
+        case .writes, .deletes:
+            result = try library.locked {
+                let result = try run(library, arguments)
+                // Still locked, so that another process cannot send an older version after this one
+                CloudFolder.standard?.sendSetlists(of: library)
+                return result
+            }
+        }
         let data = try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         return String(decoding: data, as: UTF8.self)
     }
@@ -41,10 +53,10 @@ private let songFields: [Schema.Field] = [
     .optional("links", .array(.string("A link"), "Where the details came from, such as the song in Planning Center")),
     .optional("elements", .array(.object([
         .required("name", .string("Unique in this song, such as Warm pad")),
-        .optional("plugin", .string("Plugin id from list_plugins. Give a plugin or a channel.")),
+        .optional("plugin", .string("Plugin id from list_plugins. Give a plugin or a channel, not both.")),
         .optional("channel", .string("Name of an existing iPad channel from get_ipad, to reuse its sound")),
         .optional("bloomPart", .choice(BloomPart.allCases.map(\.rawValue), "The part Bloom plays on it. Leave out if the performer plays it."))
-    ], ""), "The sounds this song uses. Replaces the whole list.")),
+    ], ""), "The sounds this song uses. Replaces the whole list. In a song with elements, every instrument channel that none of them uses is silent, so also list what the performer plays, such as their piano. Audio inputs stay on.")),
     .optional("sections", .array(.object([
         .required("name", .string("Such as Verse 1")),
         .optional("chords", .array(.string("One chord, such as G, F#m7 or C/E"), "The progression, in order. A chord held for two bars can be listed twice.")),
@@ -71,6 +83,8 @@ extension Tool {
                 "folder": library.directory.path,
                 "songs": songs.items.count,
                 "setlists": setlists.items.count,
+                "icloud": CloudFolder.standard == nil ? "not set up" : "on",
+                "pairedIPads": try PairingStore.standard(for: library).all().map(\.name),
                 "ipads": devices.items.map { ["name": $0.name, "publishedAt": $0.publishedAt.formatted(.iso8601), "plugins": $0.plugins.count] },
                 "problems": songs.problems + setlists.problems + devices.problems
             ]
@@ -188,7 +202,7 @@ extension Tool {
             return ["deleted": setlist.name]
         },
 
-        Tool(name: "check_setlist", summary: "Checks every song in a setlist against the iPad: missing plugins, channels, keys, tempos and Bloom chords. It checks the plan in this library. It does not prove that the iPad has received it.", effect: .reads, fields: [
+        Tool(name: "check_setlist", summary: "Checks every song in a setlist against the iPad: missing plugins, channels, keys, tempos and Bloom chords. It also says whether the iPad has received the latest version, and which session to open there.", effect: .reads, fields: [
             .required("setlist", setlistReference),
             .optional("ipad", .string("iPad id or name. Defaults to the one that sent its plugins last."))
         ]) { library, arguments in
@@ -218,10 +232,86 @@ extension Tool {
                 "id": device.id.uuidString,
                 "name": device.name,
                 "publishedAt": device.publishedAt.formatted(.iso8601),
-                "channels": device.channels.map { ["name": $0.name, "plugins": $0.plugins.map { ["id": $0, "name": names[$0] ?? "Not installed"] }] as JSONObject }
+                "receivedSetlists": (device.receipts ?? []).filter { $0.isDeleted != true }.map { ["setlist": $0.setlistID.uuidString, "session": $0.sessionName, "receivedAt": $0.receivedAt.formatted(.iso8601)] },
+                "channels": device.channels.map { ["name": $0.name, "kind": $0.kind?.rawValue ?? "unknown", "plugins": $0.plugins.map { ["id": $0, "name": names[$0] ?? "Not installed"] }] as JSONObject }
             ]
+        },
+
+        Tool(name: "sync_ipad", summary: "Sends every setlist and gets the plugin list, over iCloud and to paired iPads nearby. For nearby, Keyframe must be open on the iPad.", effect: .syncs, fields: []) { library, _ in
+            var result: JSONObject = [:]
+            // Fails here if a file cannot be read, because then nothing can be sent either way
+            _ = try library.locked { try library.package(macName: macName) }
+
+            let pairings = PairingStore.standard(for: library)
+            if try pairings.all().isEmpty {
+                result["nearby"] = "No iPad is paired. Use pair_ipad."
+            } else {
+                do {
+                    let names = try waitFor { try await NearbyClient(library: library, pairings: pairings, macName: macName).sync() }
+                    result["nearby"] = names.isEmpty ? "No paired iPad was found. Open Keyframe on it, near this Mac." : "Synced with \(names.joined(separator: ", "))."
+                } catch {
+                    result["nearby"] = "Failed: \(error.localizedDescription)"
+                }
+            }
+
+            // Last, because it can be slow or fail without internet
+            if let cloud = CloudFolder.standard {
+                do {
+                    try library.locked { try cloud.send(library.package(macName: macName)) }
+                    let devices = try cloud.devices()
+                    for device in devices.items { try library.receive(device) }
+                    result["icloud"] = "Setlists are in iCloud. The iPad gets them the next time Keyframe is open with internet."
+                    if !devices.problems.isEmpty { result["icloudProblems"] = devices.problems }
+                } catch {
+                    result["icloud"] = "Failed: \(error.localizedDescription)"
+                }
+            } else {
+                result["icloud"] = "Not set up. Open Keyframe on an iPad with the same Apple account, with iCloud Drive on."
+            }
+            return result
+        },
+
+        Tool(name: "pair_ipad", summary: "Pairs an iPad nearby, so that it accepts setlists from this Mac. Ask the person for the code that Keyframe shows on the iPad.", effect: .syncs, fields: [
+            .required("code", .string("The code on the iPad, such as ABCD-EFGH-JKLM-NPQR"))
+        ]) { library, arguments in
+            let code = try PairingCode(arguments["code"] as? String ?? "")
+            let client = NearbyClient(library: library, pairings: .standard(for: library), macName: macName)
+            return ["paired": try waitFor { try await client.pair(code: code) }]
         }
     ]
+}
+
+private var macName: String {
+    #if os(macOS)
+    Host.current().localizedName ?? "Mac"
+    #else
+    "Mac"
+    #endif
+}
+
+extension CloudFolder {
+    /// iCloud is a convenience here: a problem with it must not fail the tool that was called.
+    /// sync_ipad reports problems.
+    fileprivate func collectDevices(for library: Library) {
+        for device in (try? devices().items) ?? [] { try? library.receive(device) }
+    }
+
+    fileprivate func sendSetlists(of library: Library) {
+        guard let package = try? library.package(macName: macName) else { return }
+        try? send(package)
+    }
+}
+
+/// Tools run one at a time on a thread of their own, so waiting here blocks nothing else.
+private func waitFor<Value: Sendable>(_ body: @escaping @Sendable () async throws -> Value) throws -> Value {
+    let done = DispatchSemaphore(value: 0)
+    nonisolated(unsafe) var result: Result<Value, Error>?
+    Task.detached {
+        do { result = .success(try await body()) } catch { result = .failure(error) }
+        done.signal()
+    }
+    done.wait()
+    return try result!.get()
 }
 
 // MARK: - Helpers
@@ -310,3 +400,4 @@ private func describe(_ setlist: LibrarySetlist, in library: Library) throws -> 
     }
     return result
 }
+#endif

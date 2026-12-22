@@ -61,11 +61,22 @@ public struct Library: Sendable {
         return contents
     }
 
+    /// With fractions, so that the newer of two changes in the same second can be told.
+    private static let dateStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+
     private struct Header: Decodable { let formatVersion: Int }
 
     static func decode<Item: Decodable>(_ data: Data) throws -> Item {
         let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            let text = try container.decode(String.self)
+            // Whole seconds are valid too, for files that were written by hand
+            guard let date = (try? dateStyle.parse(text)) ?? (try? Date.ISO8601FormatStyle().parse(text)) else {
+                throw DecodingError.dataCorruptedError(in: container, debugDescription: "\"\(text)\" is not a date and time.")
+            }
+            return date
+        }
         guard try decoder.decode(Header.self, from: data).formatVersion <= libraryFormatVersion else {
             throw LibraryError("made with a newer version of Keyframe")
         }
@@ -74,7 +85,10 @@ public struct Library: Sendable {
 
     static func encode(_ item: some Encodable) throws -> Data {
         let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
+        encoder.dateEncodingStrategy = .custom { date, encoder in
+            var container = encoder.singleValueContainer()
+            try container.encode(date.formatted(dateStyle))
+        }
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         return try encoder.encode(item)
     }

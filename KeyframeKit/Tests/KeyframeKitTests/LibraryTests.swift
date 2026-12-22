@@ -5,6 +5,7 @@ final class LibraryTests: XCTestCase {
     private var library: Library!
 
     override func setUp() {
+        setenv("KEYFRAME_ICLOUD", "", 1)  // Never the real one
         library = Library(directory: FileManager.default.temporaryDirectory.appending(path: "KeyframeKit-\(UUID().uuidString)"))
     }
 
@@ -35,10 +36,23 @@ final class LibraryTests: XCTestCase {
 
     private let song = """
     {"title": "Holy Forever", "key": "Bb", "bpm": 72,
-     "elements": [{"name": "Pad", "plugin": "aumu/pad1/Test", "bloomPart": "pad"}, {"name": "Guitar", "channel": "guitar"}],
+     "elements": [{"name": "Pad", "plugin": "aumu/pad1/Test"}, {"name": "Guitar", "channel": "guitar"}],
      "sections": [{"name": "Verse", "chords": ["Bb", "Gm7", "Eb/G"], "bars": 8, "fadeSeconds": 4,
                    "elements": [{"element": "Pad", "level": 0.5}, {"element": "Guitar", "level": 1}]}]}
     """
+
+    func testPluginCodesRoundTrip() {
+        typealias Codes = DeviceInventory.Plugin.Codes
+        XCTAssertEqual(Codes(type: 0x61756D75, subtype: 0x646C7320, manufacturer: 0x6170706C).id, "aumu/dls /appl")
+        // "a/b%", bytes that are not text, and zero
+        for code: UInt32 in [0x612F6225, 0xA9E92000, 0xFFFFFFFF, 0, 0x20202020, 0x7F7E1F20] {
+            let codes = Codes(type: 0x61756D75, subtype: code, manufacturer: code)
+            XCTAssertEqual(Codes(id: codes.id), codes, codes.id)
+        }
+        for id in ["", "aumu", "aumu/pad1", "aumu/pad/Test", "aumu/pad1/Test/", "aumu/pad%/Test", "aumu/pad%4/Test", "aumu/pad%ZZ/Test"] {
+            XCTAssertNil(Codes(id: id), id)
+        }
+    }
 
     func testChordsAndKeys() throws {
         for name in ["G", "F#m7", "Bbmaj7", "C/E", "Dsus4", "E7#9", "Am7b5", "G6/9", "A2", "Eb/Bb", "Csus2/G", "C#dim", "Fadd9"] {
@@ -96,13 +110,87 @@ final class LibraryTests: XCTestCase {
 
         try publishIPad()
         report = try call("check_setlist", #"{"setlist": "Sunday"}"#)
-        XCTAssertEqual(report["summary"] as? String, "1 of 2 songs ready")
+        XCTAssertEqual(report["summary"] as? String, "1 of 2 songs ready. iPad: not received.")
         let problems = "\((report["songs"] as! [JSONObject])[1]["problems"]!)"
         for text in ["No key", "No BPM", "not on Stage iPad"] { XCTAssertTrue(problems.contains(text), problems) }
 
         try call("save_setlist", #"{"setlist": "Sunday", "songs": [{"song": "Holy Forever"}]}"#)
+        report = try call("check_setlist", #"{"setlist": "Sunday"}"#)
+        XCTAssertEqual(report["isReady"] as? Bool, false)
+        XCTAssertEqual(report["delivery"] as? String, "not received")
+
+        let saved = try library.setlists().items[0]
+        var device = try library.devices().items[0]
+        device.receipts = [SetlistReceipt(setlistID: saved.id, revision: try saved.revision(songs: library.songs().items), receivedAt: Date(), sessionName: "Sunday")]
+        try library.save(device)
         XCTAssertEqual(try call("check_setlist", #"{"setlist": "Sunday"}"#)["isReady"] as? Bool, true)
+
+        device.receipts?[0].problems = ["Pad is missing."]
+        try library.save(device)
+        report = try call("check_setlist", #"{"setlist": "Sunday"}"#)
+        XCTAssertEqual(report["isReady"] as? Bool, false)
+        XCTAssertEqual(report["problems"] as? [String], ["On the iPad: Pad is missing."])
+        device.receipts?[0].problems = []
+        device.receipts?[0].removedPresets = 2
+        try library.save(device)
+        report = try call("check_setlist", #"{"setlist": "Sunday"}"#)
+        XCTAssertEqual(report["isReady"] as? Bool, true)
+        XCTAssertEqual((report["warnings"] as? [String])?.count, 1)
+
+        device.receipts?[0].isDeleted = true
+        try library.save(device)
+        report = try call("check_setlist", #"{"setlist": "Sunday"}"#)
+        XCTAssertEqual(report["isReady"] as? Bool, false)
+        XCTAssertEqual(report["delivery"] as? String, "was deleted there")
+        device.receipts?[0].isDeleted = nil
+        try library.save(device)
+
+        // Saving without a change is not a new version, but a change in a song is
+        try call("save_song", #"{"song": "Holy Forever", "bpm": 72}"#)
+        XCTAssertEqual(try call("check_setlist", #"{"setlist": "Sunday"}"#)["isReady"] as? Bool, true)
+        try call("save_song", #"{"song": "Holy Forever", "bpm": 73}"#)
+        XCTAssertEqual(try call("check_setlist", #"{"setlist": "Sunday"}"#)["delivery"] as? String, "has an older version")
         XCTAssertEqual(try call("get_setlist", #"{"setlist": "Sunday"}"#)["date"] as? String, "2027-01-03")
+    }
+
+    func testChannelsAreCheckedForTheirSound() throws {
+        let pad = DeviceInventory.Plugin(id: "aumu/pad1/Test", name: "Dreamy Pad", manufacturer: "Test", kind: .instrument)
+        let hall = DeviceInventory.Plugin(id: "aufx/hall/Test", name: "Hall", manufacturer: "Test", kind: .effect)
+        let device = DeviceInventory(id: UUID(), name: "iPad", publishedAt: Date(), plugins: [pad, hall], channels: [
+            .init(id: UUID(), name: "Keys", plugins: ["aumu/keys/Test"], kind: .instrument),
+            .init(id: UUID(), name: "Pad", plugins: [pad.id, hall.id], kind: .instrument),
+            .init(id: UUID(), name: "Empty", plugins: [], kind: .instrument),
+            .init(id: UUID(), name: "Only hall", plugins: [hall.id], kind: .instrument),
+            .init(id: UUID(), name: "Guitar", plugins: [], kind: .audioInput)
+        ])
+        func report(_ elements: [Element]?) -> Readiness.SongReport {
+            var song = LibrarySong(title: "Song", bpm: 70)
+            song.key = try? MusicalKey("G")
+            song.elements = elements
+            return Readiness(LibrarySetlist(name: "Sunday", items: [SetlistItem(songID: song.id)]), songs: [song], device: device).songs[0]
+        }
+        XCTAssertEqual(report([Element(name: "A", plugin: pad.id, channel: "pad"), Element(name: "B", channel: "Guitar")]).problems, [])
+        XCTAssertTrue(report([Element(name: "A", plugin: pad.id, channel: "Keys")]).problems.first?.contains("not on that channel") == true)
+        for name in ["Empty", "Only hall"] {
+            XCTAssertTrue(report([Element(name: "A", channel: name)]).problems.first?.contains("no instrument") == true, name)
+        }
+        XCTAssertTrue(report([Element(name: "A", plugin: pad.id)]).warnings.contains { $0.hasSuffix("uses: Keys, Empty, Only hall.") })
+        XCTAssertFalse(report(nil).warnings.contains { $0.contains("Silent") })
+        XCTAssertTrue(report([Element(name: "A", plugin: pad.id, bloomPart: .pad)]).problems.first?.contains("Bloom") == true)
+    }
+
+    /// The channels in a report are the open ones, which may not be those of the setlist.
+    func testTheReceiptCountsOnceASetlistHasArrived() throws {
+        try call("save_song", #"{"title": "Song", "key": "G", "bpm": 70, "elements": [{"name": "Piano", "channel": "Keys"}]}"#)
+        try call("save_setlist", #"{"name": "Sunday", "songs": [{"song": "Song"}]}"#)
+        try publishIPad()
+        XCTAssertEqual(try call("check_setlist", #"{"setlist": "Sunday"}"#)["isReady"] as? Bool, false)
+
+        let setlist = try library.setlists().items[0]
+        var device = try library.devices().items[0]
+        device.receipts = [SetlistReceipt(setlistID: setlist.id, revision: try setlist.revision(songs: library.songs().items), receivedAt: Date(), sessionName: "Sunday")]
+        try library.save(device)
+        XCTAssertEqual(try call("check_setlist", #"{"setlist": "Sunday"}"#)["isReady"] as? Bool, true)
     }
 
     func testOldPluginListIsNotTrusted() throws {

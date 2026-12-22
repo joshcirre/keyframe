@@ -1,0 +1,226 @@
+import AVFoundation
+import KeyframeKit
+import UIKit
+
+/// Gets setlists from Macs, over iCloud and nearby, and tells them what this iPad has.
+/// Nothing here may interrupt a performance, so problems are only shown in the settings.
+@Observable
+@MainActor
+final class MacSync {
+
+    static let shared = MacSync(store: .shared)
+
+    struct PairingOffer: Equatable {
+        let code: String
+        let expires: Date
+    }
+
+    let receiver: SetlistReceiver
+    /// Nil until it is known.
+    private(set) var isCloudOn: Bool?
+    private(set) var pairedMacs: [Pairing] = []
+    private(set) var offer: PairingOffer?
+    private(set) var problem: String?
+
+    @ObservationIgnored private let store: SessionStore
+    @ObservationIgnored private let deviceID: UUID
+    @ObservationIgnored private let pairings: PairingStore
+    @ObservationIgnored private var host: NearbyHost!
+    @ObservationIgnored private var isRunning = false
+    @ObservationIgnored private var pluginScan: Task<[DeviceInventory.Plugin], Never>?
+    @ObservationIgnored private var lastRefresh = Date.distantPast
+    @ObservationIgnored private var isRefreshing = false
+    /// Its own queue, because reading waits for downloads.
+    @ObservationIgnored private let cloudQueue = DispatchQueue(label: "com.keyframe.icloud", qos: .utility)
+
+    private init(store: SessionStore) {
+        self.store = store
+        let directory = URL.applicationSupportDirectory.appending(path: "MacSync", directoryHint: .isDirectory)
+        receiver = SetlistReceiver(directory: directory, store: store)
+        pairings = PairingStore(file: directory.appending(path: "Pairings.json"))
+
+        let key = "macSyncDeviceID"
+        deviceID = UserDefaults.standard.string(forKey: key).flatMap(UUID.init) ?? UUID()
+        UserDefaults.standard.set(deviceID.uuidString, forKey: key)
+
+        host = NearbyHost(deviceID: deviceID, deviceName: UIDevice.current.name, pairings: pairings) { [weak self] package in
+            guard let self else { throw CancellationError() }
+            return try await self.receiveNearby(package)
+        }
+        host.onPairingEnded = { [weak self] _ in
+            self?.offer = nil
+            self?.loadPairings()
+        }
+        host.onProblem = { [weak self] in self?.problem = "Nearby: \($0)" }
+        loadPairings()
+
+        NotificationCenter.default.addObserver(
+            forName: AVAudioUnitComponentManager.registrationsChangedNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pluginScan = nil }
+        }
+    }
+
+    // MARK: - Running
+
+    /// Called whenever the performance screen appears or becomes active.
+    func start() {
+        if !isRunning {
+            isRunning = true
+            host.start()
+        }
+        refresh()
+    }
+
+    func stop() {
+        isRunning = false
+        host.stop()
+        offer = nil
+    }
+
+    /// Syncs with iCloud, unless that was just done.
+    func refresh() {
+        guard !isRefreshing, abs(lastRefresh.timeIntervalSinceNow) > 20 else { return }
+        isRefreshing = true
+        Task {
+            await syncWithCloud()
+            lastRefresh = Date()
+            isRefreshing = false
+        }
+    }
+
+    // MARK: - Pairing
+
+    func beginPairing() {
+        let seconds = 300.0
+        offer = PairingOffer(code: host.beginPairing(for: seconds).text, expires: Date(timeIntervalSinceNow: seconds))
+    }
+
+    func cancelPairing() {
+        host.cancelPairing()
+    }
+
+    func forget(_ mac: Pairing) {
+        do {
+            try host.forget(mac.deviceID)
+        } catch {
+            problem = error.localizedDescription
+        }
+        loadPairings()
+    }
+
+    private func loadPairings() {
+        do {
+            pairedMacs = try pairings.all()
+        } catch {
+            problem = "The paired Macs could not be read: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Exchange
+
+    private func receiveNearby(_ package: SetlistPackage) async throws -> DeviceInventory {
+        do {
+            try await receiver.receive(package, over: .nearby, plugins: installedPlugins)
+            problem = nil
+        } catch {
+            // The Mac shows it too
+            problem = error.localizedDescription
+            throw error
+        }
+        Task {
+            if let cloud = await cloudFolder() { try? await publish(to: cloud) }
+        }
+        return await inventory()
+    }
+
+    private func syncWithCloud() async {
+        let cloud = await cloudFolder()
+        isCloudOn = cloud != nil
+        guard let cloud else { return }
+
+        var problems: [String] = []
+        do {
+            let contents = try await cloudQueue.run { try cloud.packages() }
+            problems = contents.problems
+            for package in contents.items {
+                do {
+                    try await receiver.receive(package, over: .cloud, plugins: installedPlugins)
+                } catch {
+                    problems.append(error.localizedDescription)
+                }
+            }
+            try await publish(to: cloud)
+        } catch {
+            problems.append(error.localizedDescription)
+        }
+        problem = problems.isEmpty ? nil : "iCloud: " + problems.joined(separator: "\n")
+    }
+
+    private func cloudFolder() async -> CloudFolder? {
+        try? await cloudQueue.run {
+            FileManager.default.url(forUbiquityContainerIdentifier: "iCloud.com.keyframe.mki")
+                .map { CloudFolder(directory: $0.appending(path: "Documents", directoryHint: .isDirectory)) }
+        }
+    }
+
+    private func publish(to cloud: CloudFolder) async throws {
+        let inventory = await inventory()
+        try await cloudQueue.run { try cloud.publish(inventory) }
+    }
+
+    // MARK: - Inventory
+
+    private func inventory() async -> DeviceInventory {
+        let plugins = await installedPlugins()
+        let receipts = await receiver.checkedReceipts(plugins: plugins)
+        // Always later than the one before, also after the clock was set back
+        let key = "macSyncLastPublished"
+        let publishedAt = Date().after(UserDefaults.standard.object(forKey: key) as? Date)
+        UserDefaults.standard.set(publishedAt, forKey: key)
+        return DeviceInventory(
+            id: deviceID,
+            name: UIDevice.current.name,
+            publishedAt: publishedAt,
+            plugins: plugins,
+            channels: store.currentSession.channels.map { channel in
+                .init(
+                    id: channel.id, name: channel.name,
+                    plugins: ([channel.instrument].compactMap { $0 } + channel.effects).map(\.inventoryID),
+                    kind: channel.kind == .instrument ? .instrument : .audioInput
+                )
+            },
+            receipts: receipts
+        )
+    }
+
+    private func installedPlugins() async -> [DeviceInventory.Plugin] {
+        let scan = pluginScan ?? Task.detached(priority: .utility) { DeviceInventory.Plugin.installed() }
+        pluginScan = scan
+        return await scan.value
+    }
+}
+
+extension DeviceInventory.Plugin {
+    /// Slow, so not for the main thread.
+    static func installed() -> [Self] {
+        let kinds: [(OSType, DeviceInventory.Kind)] = [
+            (kAudioUnitType_MusicDevice, .instrument),
+            (kAudioUnitType_Effect, .effect),
+            (kAudioUnitType_MusicEffect, .effect),
+            (kAudioUnitType_MIDIProcessor, .midi)
+        ]
+        return kinds.flatMap { type, kind in
+            let any = AudioComponentDescription(
+                componentType: type, componentSubType: 0, componentManufacturer: 0, componentFlags: 0, componentFlagsMask: 0
+            )
+            return AVAudioUnitComponentManager.shared().components(matching: any).map { component in
+                let description = component.audioComponentDescription
+                let codes = Codes(
+                    type: description.componentType, subtype: description.componentSubType, manufacturer: description.componentManufacturer
+                )
+                return Self(id: codes.id, name: component.name, manufacturer: component.manufacturerName, kind: kind)
+            }
+        }
+    }
+}

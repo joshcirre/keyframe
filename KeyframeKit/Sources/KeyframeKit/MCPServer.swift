@@ -1,3 +1,4 @@
+#if os(macOS)
 import Foundation
 
 /// Answers Model Context Protocol messages, one JSON object per line.
@@ -8,7 +9,7 @@ public struct MCPServer {
     private static let instructions = """
     Keyframe is a live-performance app. This library holds the songs and setlists that are prepared for the \
     iPad. Typical order: get_ipad and list_plugins to see which sounds exist, save_song for each song, \
-    save_setlist, then check_setlist and fix what it reports. If the setlist lives elsewhere, such as in \
+    save_setlist, sync_ipad, then check_setlist and fix what it reports. If the setlist lives elsewhere, such as in \
     Planning Center, read it with that service's tools and save it here.
     """
 
@@ -78,3 +79,4 @@ public struct MCPServer {
         return try? JSONSerialization.data(withJSONObject: message, options: [.withoutEscapingSlashes])
     }
 }
+#endif
