@@ -8,8 +8,8 @@ struct NearbyRequest: Codable {
     var formatVersion = libraryFormatVersion
     var macID: UUID
     var macName: String
-    /// Set to pair. It replaces the code for every later connection.
-    var newSecret: Data?
+    /// Set to pair.
+    var publicKey: Data?
     /// Set to sync.
     var package: SetlistPackage?
 }
@@ -19,7 +19,17 @@ struct NearbyResponse: Codable {
     var deviceID: UUID
     var deviceName: String
     var inventory: DeviceInventory?
+    /// The answer to a request to pair.
+    var publicKey: Data?
     var problem: String?
+}
+
+/// Follows a request to pair, back and forth.
+struct PairingMessage: Codable {
+    var formatVersion = libraryFormatVersion
+    var commitment: Data?
+    var nonce: Data?
+    var proof: Data?
 }
 
 // MARK: - Messages
@@ -64,6 +74,12 @@ extension NWConnection {
 
     func receiveMessage<Message: Decodable>() async throws -> Message {
         try Library.decode(try await receiveBody())
+    }
+
+    func receivePairing(_ part: KeyPath<PairingMessage, Data?>) async throws -> Data {
+        let message: PairingMessage = try await receiveMessage()
+        guard let data = message[keyPath: part] else { throw LibraryError("The pairing message is not valid.") }
+        return data
     }
 
     private func receiveBody() async throws -> Data {
@@ -147,6 +163,8 @@ public final class NearbyHost {
     private var listener: NWListener?
     private var code: PairingCode?
     private var codeTimeout: Task<Void, Never>?
+    private var isPairing = false
+    private var wrongCodes = 0
     private var isRunning = false
     /// Connections that have not shown a key yet. Anyone nearby can make these.
     private var openingCount = 0
@@ -154,6 +172,8 @@ public final class NearbyHost {
 
     /// Called when a Mac was paired or the code ran out.
     public var onPairingEnded: ((_ macName: String?) -> Void)?
+    /// Called with a new code to show, because a code works for one try.
+    public var onNewCode: ((PairingCode) -> Void)?
     public var onProblem: ((String) -> Void)?
 
     /// Only for tests, which connect without browsing.
@@ -183,10 +203,11 @@ public final class NearbyHost {
     public func beginPairing(for seconds: Double = 300) -> PairingCode {
         let code = PairingCode()
         self.code = code
+        wrongCodes = 0
         codeTimeout?.cancel()
         codeTimeout = Task { [weak self] in
             try? await Task.sleep(for: .seconds(seconds))
-            guard !Task.isCancelled, let self, self.code == code else { return }
+            guard !Task.isCancelled, let self else { return }
             self.cancelPairing()
         }
         restart()
@@ -218,7 +239,7 @@ public final class NearbyHost {
         guard isRunning else { return }
         do {
             var keys = try pairings.all().map { ($0.deviceID.uuidString, $0.key) }
-            if let code { keys.append((NWParameters.pairingIdentity, code.key)) }
+            if code != nil { keys.append((NWParameters.pairingIdentity, NWParameters.pairingKey)) }
             // Nobody could connect, so do not announce this iPad
             guard !keys.isEmpty else { return }
 
@@ -253,7 +274,11 @@ public final class NearbyHost {
                 try await open(connection)
                 let response: NearbyResponse
                 do {
-                    response = await respond(to: try await connection.receiveRequest(key: key))
+                    let request = try await connection.receiveRequest(key: key)
+                    if let publicKey = request.publicKey {
+                        return try await pair(with: .init(id: request.macID, name: request.macName, publicKey: publicKey), over: connection)
+                    }
+                    response = await respond(to: request)
                 } catch let error as LibraryError {
                     response = NearbyResponse(deviceID: deviceID, deviceName: deviceName, problem: error.localizedDescription)
                 }
@@ -279,23 +304,69 @@ public final class NearbyHost {
     /// Looked up when the request is there, because the Mac may have been forgotten or the code
     /// may have run out after it connected.
     nonisolated private func key(for request: NearbyRequest) async throws -> SymmetricKey? {
-        if request.newSecret != nil { return await code?.key }
+        if request.publicKey != nil { return NWParameters.pairingKey }
         return try pairings.all().first { $0.deviceID == request.macID }?.key
+    }
+
+    private func pair(with mac: PairingExchange.Party, over connection: NWConnection) async throws {
+        var response = NearbyResponse(deviceID: deviceID, deviceName: deviceName)
+        guard let code, !isPairing else {
+            response.problem = isPairing ? "Another Mac is being paired." : "The pairing code is no longer valid."
+            return try await connection.sendMessage(response)
+        }
+        isPairing = true
+        // Nobody can hold up the real Mac for long
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(10))
+            connection.cancel()
+        }
+        var isPaired = false
+        defer {
+            timeout.cancel()
+            isPairing = false
+            if !isPaired { replaceCode() }
+        }
+
+        let privateKey = Curve25519.KeyAgreement.PrivateKey()
+        let publicKey = privateKey.publicKey.rawRepresentation
+        let exchange = try PairingExchange(code: code, privateKey: privateKey, mac: mac, iPad: .init(id: deviceID, name: deviceName, publicKey: publicKey))
+        response.publicKey = publicKey
+        try await connection.sendMessage(response)
+
+        for round in 0..<PairingCode.length {
+            let commitment = try await connection.receivePairing(\.commitment)
+            try await connection.sendMessage(PairingMessage(commitment: exchange.commitment(round, by: .iPad)))
+            let nonce = try await connection.receivePairing(\.nonce)
+            // Closing is the answer. The Mac knows what it means.
+            guard exchange.check(round, by: .mac, commitment: commitment, nonce: nonce) else { throw LibraryError("Wrong code") }
+            try await connection.sendMessage(PairingMessage(nonce: exchange.nonce(round)))
+        }
+        guard exchange.check(proof: try await connection.receivePairing(\.proof), by: .mac) else { throw LibraryError("Wrong code") }
+        // Canceled or run out in the meantime
+        guard self.code != nil else { return }
+
+        try pairings.add(Pairing(deviceID: mac.id, name: mac.name, secret: exchange.secret.withUnsafeBytes { Data($0) }))
+        isPaired = true
+        endPairing()
+        onPairingEnded?(mac.name)
+        // A listener that is replaced keeps its open connections
+        restart()
+        try await connection.sendMessage(PairingMessage(proof: exchange.proof(by: .iPad)))
+        _ = try? await connection.receivePairing(\.proof)
+    }
+
+    private func replaceCode() {
+        guard code != nil else { return }
+        wrongCodes += 1
+        guard wrongCodes < 5 else { return cancelPairing() }
+        let new = PairingCode()
+        code = new
+        onNewCode?(new)
     }
 
     private func respond(to request: NearbyRequest) async -> NearbyResponse {
         var response = NearbyResponse(deviceID: deviceID, deviceName: deviceName)
         do {
-            if let secret = request.newSecret {
-                // Another Mac may have used it while this request was checked
-                guard code != nil else { throw LibraryError("The pairing code is no longer valid.") }
-                guard secret.count == 32 else { throw LibraryError("The pairing request is not valid.") }
-                try pairings.add(Pairing(deviceID: request.macID, name: request.macName, secret: secret))
-                endPairing()
-                onPairingEnded?(request.macName)
-                // After the answer is on its way: a cancelled listener keeps open connections
-                restart()
-            }
             if let package = request.package {
                 guard package.macID == request.macID else { throw LibraryError("The setlists are from another Mac.") }
                 response.inventory = try await answer(package)
@@ -331,11 +402,35 @@ public struct NearbyClient: Sendable {
     }
 
     func pair(code: PairingCode, with endpoint: NWEndpoint) async throws -> String {
-        let secret = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
-        let request = NearbyRequest(macID: try library.macID(), macName: macName, newSecret: secret)
-        let response = try await exchange(request, with: endpoint, identity: NWParameters.pairingIdentity, key: code.key)
-        try pairings.add(Pairing(deviceID: response.deviceID, name: response.deviceName, secret: secret))
-        return response.deviceName
+        let privateKey = Curve25519.KeyAgreement.PrivateKey()
+        let mac = PairingExchange.Party(id: try library.macID(), name: macName, publicKey: privateKey.publicKey.rawRepresentation)
+        let request = NearbyRequest(macID: mac.id, macName: mac.name, publicKey: mac.publicKey)
+        return try await exchange(request, with: endpoint, identity: NWParameters.pairingIdentity, key: NWParameters.pairingKey) { response, connection in
+            let iPad = PairingExchange.Party(id: response.deviceID, name: response.deviceName, publicKey: response.publicKey ?? Data())
+            do {
+                let secret = try await prove(.init(code: code, privateKey: privateKey, mac: mac, iPad: iPad), over: connection)
+                try pairings.add(Pairing(deviceID: iPad.id, name: iPad.name, secret: secret))
+                return iPad.name
+            } catch is WrongCode {
+                throw LibraryError("The iPad did not accept that code. A code works for one try, so use the new one that is on the iPad now.")
+            }
+        }
+    }
+
+    private struct WrongCode: Error {}
+
+    private func prove(_ exchange: PairingExchange, over connection: NWConnection) async throws -> Data {
+        for round in 0..<PairingCode.length {
+            try await connection.sendMessage(PairingMessage(commitment: exchange.commitment(round, by: .mac)))
+            let commitment = try await connection.receivePairing(\.commitment)
+            try await connection.sendMessage(PairingMessage(nonce: exchange.nonce(round)))
+            // The iPad closes the connection when the character is wrong
+            guard let nonce = try? await connection.receivePairing(\.nonce),
+                  exchange.check(round, by: .iPad, commitment: commitment, nonce: nonce) else { throw WrongCode() }
+        }
+        try await connection.sendMessage(PairingMessage(proof: exchange.proof(by: .mac)))
+        guard exchange.check(proof: try await connection.receivePairing(\.proof), by: .iPad) else { throw WrongCode() }
+        return exchange.secret.withUnsafeBytes { Data($0) }
     }
 
     /// Syncs with every paired iPad that is nearby. Returns their names.
@@ -356,7 +451,7 @@ public struct NearbyClient: Sendable {
 
     func sync(with endpoint: NWEndpoint, pairing: Pairing) async throws {
         let request = NearbyRequest(macID: try library.macID(), macName: macName, package: try library.locked { try library.package(macName: macName) })
-        let response = try await exchange(request, with: endpoint, identity: request.macID.uuidString, key: pairing.key)
+        let response = try await exchange(request, with: endpoint, identity: request.macID.uuidString, key: pairing.key) { response, _ in response }
         guard let inventory = response.inventory, inventory.id == pairing.deviceID else {
             throw LibraryError("\(pairing.name) sent an unexpected answer.")
         }
@@ -364,19 +459,22 @@ public struct NearbyClient: Sendable {
         try library.save(inventory)
     }
 
-    private func exchange(_ request: NearbyRequest, with endpoint: NWEndpoint, identity: String, key: SymmetricKey) async throws -> NearbyResponse {
+    private func exchange<Result>(
+        _ request: NearbyRequest, with endpoint: NWEndpoint, identity: String, key: SymmetricKey,
+        then finish: (NearbyResponse, NWConnection) async throws -> Result
+    ) async throws -> Result {
         let connection = NWConnection(to: endpoint, using: .nearby(keys: [(identity, key)]))
-        let isPairing = request.newSecret != nil
+        let isPairing = request.publicKey != nil
         return try await connection.limited(to: 20) {
             do {
                 try await connection.open(on: DispatchQueue(label: "keyframe.nearby.client"))
             } catch NWError.tls {
-                throw LibraryError(isPairing ? "The iPad did not accept that code." : "The iPad no longer knows this Mac. Pair them again.")
+                throw LibraryError(isPairing ? "The iPad is no longer waiting to be paired." : "The iPad no longer knows this Mac. Pair them again.")
             }
             try await connection.sendRequest(request, key: key)
             let response: NearbyResponse = try await connection.receiveMessage()
             if let problem = response.problem { throw LibraryError("\(response.deviceName): \(problem)") }
-            return response
+            return try await finish(response, connection)
         }
     }
 

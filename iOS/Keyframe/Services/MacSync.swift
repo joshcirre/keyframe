@@ -13,6 +13,8 @@ final class MacSync {
     struct PairingOffer: Equatable {
         let code: String
         let expires: Date
+        /// The code before it was tried and was wrong.
+        var isReplacement = false
     }
 
     let receiver: SetlistReceiver
@@ -51,6 +53,10 @@ final class MacSync {
             self?.offer = nil
             self?.loadPairings()
         }
+        host.onNewCode = { [weak self] code in
+            guard let self, let offer = self.offer else { return }
+            self.offer = PairingOffer(code: code.text, expires: offer.expires, isReplacement: true)
+        }
         host.onProblem = { [weak self] in self?.problem = "Nearby: \($0)" }
         loadPairings()
 
@@ -63,7 +69,7 @@ final class MacSync {
 
     // MARK: - Running
 
-    /// Called whenever the performance screen appears or becomes active.
+    /// Called whenever the app becomes active.
     func start() {
         if !isRunning {
             isRunning = true

@@ -13,10 +13,19 @@ class AppDelegate: NSObject, UIApplicationDelegate {
 #endif
 struct KeyframeApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
             ModeSelectionView()
+        }
+        // On every screen, so a setlist also arrives before anyone taps Play
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            switch phase {
+            case .active: MacSync.shared.start()
+            case .background: MacSync.shared.stop()
+            default: break
+            }
         }
     }
 }

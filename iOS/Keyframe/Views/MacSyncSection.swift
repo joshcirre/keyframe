@@ -8,6 +8,7 @@ struct MacSyncSection: View {
     @State private var sync = MacSync.shared
     @State private var sessionStore = SessionStore.shared
     @State private var sessionToOpen: Session?
+    @State private var copiedCode: String?
 
     var body: some View {
         TESettingsSection(title: "MAC SYNC") {
@@ -91,14 +92,16 @@ struct MacSyncSection: View {
     private var pairing: some View {
         if let offer = sync.offer {
             VStack(spacing: 12) {
-                note("Give this code to Keyframe on your Mac. Keep it on screen until the Mac is paired.")
+                if offer.isReplacement {
+                    note("That did not work. Use this new code.", color: TEColors.red)
+                } else {
+                    note("Give this code to Keyframe on your Mac, or to your agent there. Keep it on screen until the Mac is paired.")
+                }
 
                 Text(offer.code)
-                    .font(TEFonts.mono(34, weight: .black))
+                    .font(TEFonts.mono(56, weight: .black))
                     .foregroundStyle(TEColors.orange)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.4)
-                    .textSelection(.enabled)
+                    .tracking(8)
                     .accessibilityLabel(offer.code.map(String.init).joined(separator: " "))
 
                 HStack(spacing: 0) {
@@ -108,7 +111,13 @@ struct MacSyncSection: View {
                 .font(TEFonts.mono(10, weight: .medium))
                 .foregroundStyle(TEColors.midGray)
 
-                button("CANCEL") { sync.cancelPairing() }
+                HStack(spacing: 8) {
+                    button(copiedCode == offer.code ? "COPIED" : "COPY CODE") {
+                        UIPasteboard.general.string = offer.code
+                        copiedCode = offer.code
+                    }
+                    button("CANCEL") { sync.cancelPairing() }
+                }
             }
             .padding(12)
             .background(Rectangle().fill(TEColors.cream))

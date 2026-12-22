@@ -11,7 +11,6 @@
 		1E333A432CE090242B81C698 /* AUv3HostManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6043 /* AUv3HostManager.swift */; };
 		204FD2886186209DAB2BB172 /* SetlistReceiverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A7475742499B4B96B6C709E /* SetlistReceiverTests.swift */; };
 		2AFF574B9B9930468F7ADB17 /* HostTransportClock.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AE5DADE06A8C2ED5BE19404 /* HostTransportClock.swift */; };
-		2EEFA46DFF244A0DC16E9FD4 /* AppearanceToggleButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6073 /* AppearanceToggleButton.swift */; };
 		393EFBEC99EED5CEBC582A4C /* ChannelDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6031 /* ChannelDetailView.swift */; };
 		3A27183E430ADD281E7392DB /* ScaleEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6020 /* ScaleEngine.swift */; };
 		499E264EE9A6CDCB1B7D6C70 /* PluginBrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6032 /* PluginBrowserView.swift */; };
@@ -58,7 +57,7 @@
 		8A1B2C3D4E5F6043 /* AUv3HostManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6043 /* AUv3HostManager.swift */; };
 		8A1B2C3D4E5F6050 /* Session.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6050 /* Session.swift */; };
 		8A1B2C3D4E5F6051 /* ExternalMIDIMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6051 /* ExternalMIDIMessage.swift */; };
-		8A1B2C3D4E5F6052 /* AppearanceManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6052 /* AppearanceManager.swift */; };
+		8A1B2C3D4E5F6052 /* OrientationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6052 /* OrientationManager.swift */; };
 		8A1B2C3D4E5F6060 /* KeyframeRemote.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6060 /* KeyframeRemote.swift */; };
 		8A1B2C3D4E5F6061 /* RemoteModeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6061 /* RemoteModeView.swift */; };
 		8A1B2C3D4E5F6062 /* ModeSelectionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6062 /* ModeSelectionView.swift */; };
@@ -66,7 +65,6 @@
 		8A1B2C3D4E5F6070 /* PluginCatalogService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6070 /* PluginCatalogService.swift */; };
 		8A1B2C3D4E5F6071 /* AIPresetGeneratorService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6071 /* AIPresetGeneratorService.swift */; };
 		8A1B2C3D4E5F6072 /* AIPresetGeneratorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6072 /* AIPresetGeneratorView.swift */; };
-		8A1B2C3D4E5F6073 /* AppearanceToggleButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6073 /* AppearanceToggleButton.swift */; };
 		8BE8E9488B8084DDD552429C /* KeyframeKit in Frameworks */ = {isa = PBXBuildFile; productRef = C9F45C8C8A47B8D49947BF47 /* KeyframeKit */; };
 		9122ACDBB579CE23A5D7BA13 /* MIDIRoutingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61D7C33F48D6868035EFBF20 /* MIDIRoutingTests.swift */; };
 		928244F2582282B312ECA2C3 /* ChordEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6021 /* ChordEngine.swift */; };
@@ -84,7 +82,7 @@
 		D7A2BC27FD86F224D4268E4F /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 67887432FD0B205EE1B73A67 /* Foundation.framework */; };
 		D7F87E74FE4AF70C5E6355BB /* MIDIPreset.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6026 /* MIDIPreset.swift */; };
 		DE07B60C3559BFD3E82EA401 /* MacSyncSection.swift in Sources */ = {isa = PBXBuildFile; fileRef = D52CB608A159E38DB849ECBB /* MacSyncSection.swift */; };
-		E2CB06F0D5841FDE734B5AC0 /* AppearanceManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6052 /* AppearanceManager.swift */; };
+		E2CB06F0D5841FDE734B5AC0 /* OrientationManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6052 /* OrientationManager.swift */; };
 		E57D4387F01A6A26FB56B7B2 /* MacSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3007AACBB9BC9E1EEFADAAFD /* MacSync.swift */; };
 		E5BF44667C5A39E9503146EA /* MacSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3007AACBB9BC9E1EEFADAAFD /* MacSync.swift */; };
 		EEFF21030F37A241D760A41A /* SetlistReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC4C528C96658E877B5AC9CF /* SetlistReceiver.swift */; };
@@ -128,7 +126,7 @@
 		9A1B2C3D4E5F6043 /* AUv3HostManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AUv3HostManager.swift; sourceTree = "<group>"; };
 		9A1B2C3D4E5F6050 /* Session.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Session.swift; sourceTree = "<group>"; };
 		9A1B2C3D4E5F6051 /* ExternalMIDIMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalMIDIMessage.swift; sourceTree = "<group>"; };
-		9A1B2C3D4E5F6052 /* AppearanceManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceManager.swift; sourceTree = "<group>"; };
+		9A1B2C3D4E5F6052 /* OrientationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrientationManager.swift; sourceTree = "<group>"; };
 		9A1B2C3D4E5F6060 /* KeyframeRemote.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyframeRemote.swift; sourceTree = "<group>"; };
 		9A1B2C3D4E5F6061 /* RemoteModeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteModeView.swift; sourceTree = "<group>"; };
 		9A1B2C3D4E5F6062 /* ModeSelectionView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModeSelectionView.swift; sourceTree = "<group>"; };
@@ -136,7 +134,6 @@
 		9A1B2C3D4E5F6070 /* PluginCatalogService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluginCatalogService.swift; sourceTree = "<group>"; };
 		9A1B2C3D4E5F6071 /* AIPresetGeneratorService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIPresetGeneratorService.swift; sourceTree = "<group>"; };
 		9A1B2C3D4E5F6072 /* AIPresetGeneratorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIPresetGeneratorView.swift; sourceTree = "<group>"; };
-		9A1B2C3D4E5F6073 /* AppearanceToggleButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppearanceToggleButton.swift; sourceTree = "<group>"; };
 		BC4C528C96658E877B5AC9CF /* SetlistReceiver.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SetlistReceiver.swift; sourceTree = "<group>"; };
 		C7DF2971A92679AECBC03152 /* AudioRestoreTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AudioRestoreTests.swift; sourceTree = "<group>"; };
 		CA1B2C3D4E5F6000 /* Keyframe.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Keyframe.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -237,7 +234,6 @@
 				9A1B2C3D4E5F6032 /* PluginBrowserView.swift */,
 				9A1B2C3D4E5F6061 /* RemoteModeView.swift */,
 				9A1B2C3D4E5F6062 /* ModeSelectionView.swift */,
-				9A1B2C3D4E5F6073 /* AppearanceToggleButton.swift */,
 				D52CB608A159E38DB849ECBB /* MacSyncSection.swift */,
 			);
 			path = Views;
@@ -246,7 +242,7 @@
 		GA1B2C3D4E5F6003 /* Models */ = {
 			isa = PBXGroup;
 			children = (
-				9A1B2C3D4E5F6052 /* AppearanceManager.swift */,
+				9A1B2C3D4E5F6052 /* OrientationManager.swift */,
 				9A1B2C3D4E5F6051 /* ExternalMIDIMessage.swift */,
 				9A1B2C3D4E5F6050 /* Session.swift */,
 				547F6E431F4A3DC2FEA4B3B2 /* SessionFileStore.swift */,
@@ -421,7 +417,7 @@
 				BC5E1E24BD7DFA9F635D0DE5 /* PerformanceSongEditorView.swift in Sources */,
 				522CA16B043BF3238601E48B /* PerformanceSettingsView.swift in Sources */,
 				A688852BB479BA6EAF1946CF /* Session.swift in Sources */,
-				E2CB06F0D5841FDE734B5AC0 /* AppearanceManager.swift in Sources */,
+				E2CB06F0D5841FDE734B5AC0 /* OrientationManager.swift in Sources */,
 				80AD2493619894A815425E1C /* AudioEngine.swift in Sources */,
 				8073B000DC82309441977635 /* ChannelStrip.swift in Sources */,
 				813FC7B65A835B1F3472E6C2 /* MIDIEngine.swift in Sources */,
@@ -442,7 +438,6 @@
 				9CFFBDD5E277D675A7FCBFA8 /* PluginCatalogService.swift in Sources */,
 				D2595E91902BFF337CF32E46 /* AIPresetGeneratorService.swift in Sources */,
 				4FEFFB04BBB196B5D37EB43D /* AIPresetGeneratorView.swift in Sources */,
-				2EEFA46DFF244A0DC16E9FD4 /* AppearanceToggleButton.swift in Sources */,
 				722F212C9B27E58F647A3D3B /* KeyframeApp.swift in Sources */,
 				6F62B68A231C9A36C2E4222C /* SessionFileStore.swift in Sources */,
 				51E4E39F70A7197E54A66DB1 /* HostTransportClock.swift in Sources */,
@@ -470,7 +465,7 @@
 				8A1B2C3D4E5F6033 /* PerformanceSongEditorView.swift in Sources */,
 				8A1B2C3D4E5F6034 /* PerformanceSettingsView.swift in Sources */,
 				8A1B2C3D4E5F6050 /* Session.swift in Sources */,
-				8A1B2C3D4E5F6052 /* AppearanceManager.swift in Sources */,
+				8A1B2C3D4E5F6052 /* OrientationManager.swift in Sources */,
 				8A1B2C3D4E5F6040 /* AudioEngine.swift in Sources */,
 				8A1B2C3D4E5F6041 /* ChannelStrip.swift in Sources */,
 				8A1B2C3D4E5F6042 /* MIDIEngine.swift in Sources */,
@@ -491,7 +486,6 @@
 				8A1B2C3D4E5F6070 /* PluginCatalogService.swift in Sources */,
 				8A1B2C3D4E5F6071 /* AIPresetGeneratorService.swift in Sources */,
 				8A1B2C3D4E5F6072 /* AIPresetGeneratorView.swift in Sources */,
-				8A1B2C3D4E5F6073 /* AppearanceToggleButton.swift in Sources */,
 				C007085062C50CCACCC35A0C /* SessionFileStore.swift in Sources */,
 				2AFF574B9B9930468F7ADB17 /* HostTransportClock.swift in Sources */,
 				776D790E4A48317F8837235F /* SetlistConverter.swift in Sources */,

@@ -7,8 +7,8 @@ A professional music performance system for live musicians and producers. Keyfra
 **Keyframe Mac** is your creative studio: compose sessions with multiple songs, each containing sections with distinct plugin configurations, channel mixing, backing tracks, and keyboard zone assignments.
 
 **Keyframe iOS** has two modes:
-- **Local Mode**: A complete standalone performance engine with 4-channel mixing, full AUv3 hosting, built-in scale filtering, and chord generation
-- **Remote Mode**: Control a Keyframe Mac or an iPhone/iPad running Local Mode
+- **Play**: A complete standalone performance engine with 4-channel mixing, full AUv3 hosting, built-in scale filtering, and chord generation
+- **Remote Control**: Control a Keyframe Mac or an iPhone/iPad in Play
 
 ## Features
 
@@ -41,7 +41,7 @@ A professional music performance system for live musicians and producers. Keyfra
 
 ### iOS App
 
-#### Local Mode (Standalone Performance)
+#### Play (Standalone Performance)
 - 4-channel mixer with volume, pan, mute
 - AUv3 instrument and effect hosting
 - Built-in scale filtering and chord generation
@@ -50,7 +50,7 @@ A professional music performance system for live musicians and producers. Keyfra
 - MIDI output (Network MIDI, Bluetooth)
 - Background audio support
 
-#### Remote Mode (Mac or iOS Controller)
+#### Remote Control (Mac or iOS Controller)
 - Automatic Mac, iPhone, and iPad discovery via Bonjour
 - Preset/section grid for one-tap selection
 - Bi-directional master volume sync

@@ -7,7 +7,7 @@ struct PerformanceSettingsView: View {
     @State private var midiEngine = MIDIEngine.shared
     @State private var sessionStore = SessionStore.shared
     @State private var pluginManager = AUv3HostManager.shared
-    @State private var appearanceManager = AppearanceManager.shared
+    @State private var orientationManager = OrientationManager.shared
 
     @State private var showingSaveAs = false
     @State private var newSessionName = ""
@@ -41,15 +41,15 @@ struct PerformanceSettingsView: View {
                 // Content
                 ScrollView {
                     VStack(spacing: 24) {
+                        sessionSection
+                        MacSyncSection(onOpen: loadSession)
                         audioSection
                         midiSection
                         midiOutputSection
                         scaleFilterSection
                         globalExpressionSection
                         pluginsSection
-                        appearanceSection
-                        sessionSection
-                        MacSyncSection(onOpen: loadSession)
+                        screenSection
                         aboutSection
                     }
                     .padding(20)
@@ -67,7 +67,7 @@ struct PerformanceSettingsView: View {
                 .animation(.spring(response: 0.3), value: toastMessage)
             }
         }
-        .preferredColorScheme(appearanceManager.colorScheme)
+        .preferredColorScheme(.light)
         .sheet(isPresented: $showingSaveAs) {
             SaveSessionSheet(
                 sessionName: $newSessionName,
@@ -914,48 +914,16 @@ struct PerformanceSettingsView: View {
         }
     }
     
-    // MARK: - Appearance Section
+    // MARK: - Screen Section
 
-    private var appearanceSection: some View {
-        TESettingsSection(title: "APPEARANCE") {
+    private var screenSection: some View {
+        TESettingsSection(title: "SCREEN") {
             VStack(spacing: 16) {
-                HStack {
-                    Text("THEME")
-                        .font(TEFonts.mono(10, weight: .medium))
-                        .foregroundStyle(TEColors.midGray)
-
-                    Spacer()
-
-                    HStack(spacing: 0) {
-                        ForEach(AppAppearance.allCases, id: \.self) { appearance in
-                            Button {
-                                appearanceManager.currentAppearance = appearance
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: appearance.icon)
-                                        .font(.system(size: 10, weight: .bold))
-                                    Text(appearance.displayName)
-                                        .font(TEFonts.mono(9, weight: .bold))
-                                }
-                                .foregroundStyle(appearanceManager.currentAppearance == appearance ? .white : TEColors.black)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
-                                .background(appearanceManager.currentAppearance == appearance ? TEColors.orange : TEColors.cream)
-                            }
-                        }
-                    }
-                    .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
-                }
-
-                Rectangle()
-                    .fill(TEColors.lightGray)
-                    .frame(height: 1)
-
                 // Orientation Lock
                 VStack(spacing: 12) {
-                    TEToggle(label: "LOCK ORIENTATION", isOn: $appearanceManager.isOrientationLocked)
+                    TEToggle(label: "LOCK ORIENTATION", isOn: $orientationManager.isOrientationLocked)
 
-                    if appearanceManager.isOrientationLocked {
+                    if orientationManager.isOrientationLocked {
                         HStack {
                             Text("LOCK TO")
                                 .font(TEFonts.mono(10, weight: .medium))
@@ -966,7 +934,7 @@ struct PerformanceSettingsView: View {
                             HStack(spacing: 0) {
                                 ForEach(LockedOrientation.allCases, id: \.self) { orientation in
                                     Button {
-                                        appearanceManager.lockedOrientation = orientation
+                                        orientationManager.lockedOrientation = orientation
                                     } label: {
                                         HStack(spacing: 4) {
                                             Image(systemName: orientation.icon)
@@ -974,10 +942,10 @@ struct PerformanceSettingsView: View {
                                             Text(orientation.displayName)
                                                 .font(TEFonts.mono(9, weight: .bold))
                                         }
-                                        .foregroundStyle(appearanceManager.lockedOrientation == orientation ? .white : TEColors.black)
+                                        .foregroundStyle(orientationManager.lockedOrientation == orientation ? .white : TEColors.black)
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 8)
-                                        .background(appearanceManager.lockedOrientation == orientation ? TEColors.orange : TEColors.cream)
+                                        .background(orientationManager.lockedOrientation == orientation ? TEColors.orange : TEColors.cream)
                                     }
                                 }
                             }
@@ -1331,7 +1299,7 @@ struct SessionListView: View {
                 }
             }
         }
-        .preferredColorScheme(AppearanceManager.shared.colorScheme)
+        .preferredColorScheme(.light)
     }
 }
 
@@ -1452,7 +1420,7 @@ struct SaveSessionSheet: View {
             }
             .padding(20)
         }
-        .preferredColorScheme(AppearanceManager.shared.colorScheme)
+        .preferredColorScheme(.light)
     }
 }
 
@@ -1566,7 +1534,7 @@ struct SettingsPickerSheet<T: Hashable>: View {
                 }
             }
         }
-        .preferredColorScheme(AppearanceManager.shared.colorScheme)
+        .preferredColorScheme(.light)
     }
 }
 

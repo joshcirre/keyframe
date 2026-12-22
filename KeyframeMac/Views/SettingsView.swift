@@ -595,7 +595,7 @@ struct NetworkSettingsContent: View {
 
                     VStack(alignment: .leading, spacing: 8) {
                         instructionRow(number: "1", text: "Open Keyframe on your iPhone or iPad")
-                        instructionRow(number: "2", text: "Tap \"Remote Mode\"")
+                        instructionRow(number: "2", text: "Tap \"Remote Control\"")
                         instructionRow(number: "3", text: "Your Mac will appear automatically")
                     }
 

@@ -271,8 +271,8 @@ extension Tool {
             return result
         },
 
-        Tool(name: "pair_ipad", summary: "Pairs an iPad nearby, so that it accepts setlists from this Mac. Ask the person for the code that Keyframe shows on the iPad.", effect: .syncs, fields: [
-            .required("code", .string("The code on the iPad, such as ABCD-EFGH-JKLM-NPQR"))
+        Tool(name: "pair_ipad", summary: "Pairs an iPad nearby, so that it accepts setlists from this Mac. Ask the person for the 4-character code that Keyframe shows on the iPad, under Settings › MAC SYNC › PAIR A MAC. A code works for one try.", effect: .syncs, fields: [
+            .required("code", .string("The code on the iPad, such as K7PM"))
         ]) { library, arguments in
             let code = try PairingCode(arguments["code"] as? String ?? "")
             let client = NearbyClient(library: library, pairings: .standard(for: library), macName: macName)

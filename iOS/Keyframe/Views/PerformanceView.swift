@@ -52,6 +52,7 @@ struct PerformanceView: View {
     @State private var remoteHost = KeyframeRemoteHost.shared
     @State private var coordinator = PerformanceCoordinator.shared
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     
     @State private var viewMode: ViewMode = .perform
     @State private var selectedChannelIndex: Int?
@@ -132,16 +133,13 @@ struct PerformanceView: View {
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = wasIdleTimerDisabled
             remoteHost.stopAdvertising()
-            MacSync.shared.stop()
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .background:
                 coordinator.saveForBackground()
-                MacSync.shared.stop()
             case .active:
                 audioEngine.recoverIfNeeded()
-                MacSync.shared.start()
             default: break
             }
         }
@@ -293,6 +291,9 @@ struct PerformanceView: View {
         }
     }
 
+    /// Big enough to hit while playing. An iPhone has no room for that.
+    private var controlSize: CGFloat { horizontalSizeClass == .regular ? 44 : 28 }
+
     private var freeModePanel: some View {
         HStack(spacing: 6) {
             Button {
@@ -305,7 +306,7 @@ struct PerformanceView: View {
                         .font(TEFonts.mono(11, weight: .bold))
                 }
                 .foregroundStyle(isFreeModeEnabled ? .white : TEColors.black)
-                .frame(height: 28)
+                .frame(height: controlSize)
                 .padding(.horizontal, 10)
                 .background(isFreeModeEnabled ? TEColors.orange : TEColors.cream.opacity(0.9))
                 .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
@@ -318,9 +319,10 @@ struct PerformanceView: View {
                     Image(systemName: "minus")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(TEColors.black)
-                        .frame(width: 28, height: 28)
+                        .frame(width: controlSize, height: controlSize)
                         .background(TEColors.cream.opacity(0.95))
                 }
+                .accessibilityLabel("Key down")
 
                 VStack(spacing: 1) {
                     Text("KEY")
@@ -330,7 +332,7 @@ struct PerformanceView: View {
                         .font(TEFonts.mono(12, weight: .bold))
                         .foregroundStyle(TEColors.orange)
                 }
-                .frame(width: 52, height: 28)
+                .frame(width: 52, height: controlSize)
                 .background(TEColors.warmWhite)
 
                 Button {
@@ -339,9 +341,10 @@ struct PerformanceView: View {
                     Image(systemName: "plus")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(TEColors.black)
-                        .frame(width: 28, height: 28)
+                        .frame(width: controlSize, height: controlSize)
                         .background(TEColors.cream.opacity(0.95))
                 }
+                .accessibilityLabel("Key up")
             }
             .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
             .opacity(isFreeModeEnabled ? 1 : 0)
@@ -455,10 +458,11 @@ struct PerformanceView: View {
                 Image(systemName: isPresetsOnlyMode ? "slider.horizontal.3" : "square.grid.2x2")
                     .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(TEColors.black)
-                    .frame(width: 28, height: 28)
+                    .frame(width: controlSize, height: controlSize)
                     .background(TEColors.cream.opacity(0.9))
                     .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
             }
+            .accessibilityLabel(isPresetsOnlyMode ? "Show faders" : "Hide faders")
 
             // Lock button (only visible when faders are shown)
             if !isPresetsOnlyMode {
@@ -468,25 +472,27 @@ struct PerformanceView: View {
                     Image(systemName: isChannelsLocked ? "lock.fill" : "lock.open")
                         .font(.system(size: 11, weight: .bold))
                         .foregroundStyle(isChannelsLocked ? .white : TEColors.black)
-                        .frame(width: 28, height: 28)
+                        .frame(width: controlSize, height: controlSize)
                         .background(isChannelsLocked ? TEColors.black : TEColors.cream.opacity(0.9))
                         .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
                 }
+                .accessibilityLabel(isChannelsLocked ? "Unlock faders" : "Lock faders")
             }
 
-            // Close button
+            // Edit button
             Button {
                 withAnimation(.easeOut(duration: 0.15)) {
                     viewMode = .edit
                 }
             } label: {
-                Image(systemName: "xmark")
+                Image(systemName: "pencil")
                     .font(.system(size: 12, weight: .bold))
                     .foregroundStyle(TEColors.black)
-                    .frame(width: 28, height: 28)
+                    .frame(width: controlSize, height: controlSize)
                     .background(TEColors.cream.opacity(0.9))
                     .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
             }
+            .accessibilityLabel("Edit")
         }
         .padding(.top, 8)
         .padding(.trailing, 8)
@@ -576,7 +582,6 @@ struct PerformanceView: View {
         }
         coordinator.launchIfNeeded()
         remoteHost.startAdvertising()
-        MacSync.shared.start()
     }
 
     private func addChannel(kind: ChannelKind) {
@@ -755,7 +760,8 @@ struct PerformChannelStrip: View {
         VStack(spacing: 6) {
             // Channel name + edit button
             HStack {
-                Text(config?.name.prefix(4).uppercased() ?? "CH")
+                Text(config?.name.uppercased() ?? "CH")
+                    .lineLimit(1)
                     .font(TEFonts.mono(10, weight: .bold))
                     .foregroundStyle(TEColors.black)
 
@@ -1009,7 +1015,8 @@ struct EditChannelStripView: View {
         Button(action: onTap) {
             VStack(spacing: 8) {
                 // Channel number
-                Text(config?.name.prefix(6).uppercased() ?? "CH")
+                Text(config?.name.uppercased() ?? "CH")
+                    .lineLimit(1)
                     .font(TEFonts.mono(10, weight: .bold))
                     .foregroundStyle(TEColors.black)
                     .lineLimit(1)

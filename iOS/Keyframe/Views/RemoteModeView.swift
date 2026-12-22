@@ -3,7 +3,6 @@ import SwiftUI
 /// Remote mode view - connects to a Keyframe host and displays synced presets
 struct RemoteModeView: View {
     @StateObject private var remote = KeyframeRemote.shared
-    @State private var appearance = AppearanceManager.shared
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -26,18 +25,8 @@ struct RemoteModeView: View {
             case .error(let message):
                 errorView(message: message)
             }
-
-            // Bottom-right appearance toggle
-            VStack {
-                Spacer()
-                HStack {
-                    Spacer()
-                    AppearanceToggleButton()
-                        .padding(16)
-                }
-            }
         }
-        .preferredColorScheme(appearance.colorScheme)
+        .preferredColorScheme(.dark)
         .onAppear {
             remote.startSearching()
         }
@@ -54,7 +43,7 @@ struct RemoteModeView: View {
                 .font(.system(size: 48, weight: .light))
                 .foregroundStyle(TEColors.midGray)
 
-            Text("REMOTE MODE")
+            Text("REMOTE CONTROL")
                 .font(TEFonts.display(24, weight: .black))
                 .foregroundStyle(TEColors.cream)
                 .tracking(4)
@@ -94,7 +83,7 @@ struct RemoteModeView: View {
                 .font(TEFonts.mono(12, weight: .regular))
                 .foregroundStyle(TEColors.midGray)
 
-            Text("Make sure Keyframe is running in Local Mode")
+            Text("Open Keyframe on the other device. On an iPad or iPhone, tap PLAY.")
                 .font(TEFonts.mono(11, weight: .regular))
                 .foregroundStyle(TEColors.darkGray)
 
@@ -432,7 +421,7 @@ struct RemoteModeView: View {
             remote.disconnect()
             dismiss()
         } label: {
-            Text("EXIT REMOTE MODE")
+            Text("EXIT REMOTE CONTROL")
                 .font(TEFonts.mono(11, weight: .medium))
                 .foregroundStyle(TEColors.midGray)
                 .padding(.top, 20)

@@ -2,32 +2,85 @@ import CryptoKit
 import Foundation
 import Network
 
-/// A code the iPad shows once. It has 80 random bits, because someone who records the pairing
-/// could otherwise try every code later.
+/// A code the iPad shows, for one try. See `PairingExchange` for why it can be this short.
 public struct PairingCode: Equatable, Sendable {
     /// Without 0, 1, I and O, which are easy to mix up
     private static let alphabet = Array("23456789ABCDEFGHJKLMNPQRSTUVWXYZ")
-    private static let length = 16
+    static let length = 4
 
-    private let characters: String
+    public let text: String
 
     public init() {
-        characters = String((0..<Self.length).map { _ in Self.alphabet.randomElement()! })
+        text = String((0..<Self.length).map { _ in Self.alphabet.randomElement()! })
     }
 
     public init(_ text: String) throws {
-        characters = text.uppercased().filter { !"- \n".contains($0) }
-        guard characters.count == Self.length, characters.allSatisfy(Self.alphabet.contains) else {
-            throw LibraryError("That is not a pairing code. It has \(Self.length) letters and digits, such as ABCD-EFGH-JKLM-NPQR.")
+        self.text = text.uppercased().filter { !"- \n".contains($0) }
+        guard self.text.count == Self.length, self.text.allSatisfy(Self.alphabet.contains) else {
+            throw LibraryError("That is not a pairing code. It has \(Self.length) letters and digits, such as K7PM.")
         }
     }
+}
 
-    public var text: String {
-        stride(from: 0, to: Self.length, by: 4).map { String(characters.dropFirst($0).prefix(4)) }.joined(separator: "-")
+/// Lets two devices agree on a secret when all they share is a short code.
+///
+/// They swap public keys, and then prove one character of the code at a time. Both first commit
+/// to their character, and only then show what they committed to. Someone in between has to
+/// commit before seeing the character, so they get one guess in about a million, and a
+/// recording of it all is of no use later. Bluetooth pairs keyboards in the same way.
+struct PairingExchange {
+    enum Role: UInt8 { case mac = 1, iPad = 2 }
+
+    struct Party: Codable {
+        var id: UUID
+        var name: String
+        var publicKey: Data
     }
 
-    var key: SymmetricKey {
-        HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: Data(characters.utf8)), info: Data("keyframe-pairing".utf8), outputByteCount: 32)
+    private let code: [Character]
+    private let context: Data
+    private let nonces: [Data]
+    /// For every later connection, once all characters are proven.
+    let secret: SymmetricKey
+
+    init(code: PairingCode, privateKey: Curve25519.KeyAgreement.PrivateKey, mac: Party, iPad: Party) throws {
+        self.code = Array(code.text)
+        var hash = SHA256()
+        for part in [mac, iPad].flatMap({ [Data($0.id.uuidString.utf8), Data($0.name.utf8), $0.publicKey] }) {
+            withUnsafeBytes(of: UInt64(part.count).bigEndian) { hash.update(bufferPointer: $0) }
+            hash.update(data: part)
+        }
+        context = Data(hash.finalize())
+        nonces = (0..<PairingCode.length).map { _ in SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) } }
+
+        let isMac = privateKey.publicKey.rawRepresentation == mac.publicKey
+        let other = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: isMac ? iPad.publicKey : mac.publicKey)
+        secret = try privateKey.sharedSecretFromKeyAgreement(with: other)
+            .hkdfDerivedSymmetricKey(using: SHA256.self, salt: context, sharedInfo: Data("keyframe-pairing".utf8), outputByteCount: 32)
+    }
+
+    private func message(_ round: Int, by role: Role) -> Data {
+        context + [role.rawValue, UInt8(round)] + Data(String(code[round]).utf8)
+    }
+
+    func commitment(_ round: Int, by role: Role) -> Data {
+        Data(HMAC<SHA256>.authenticationCode(for: message(round, by: role), using: SymmetricKey(data: nonces[round])))
+    }
+
+    func nonce(_ round: Int) -> Data { nonces[round] }
+
+    /// Whether the other side committed to the right character.
+    func check(_ round: Int, by role: Role, commitment: Data, nonce: Data) -> Bool {
+        nonce.count == 32 && HMAC<SHA256>.isValidAuthenticationCode(commitment, authenticating: message(round, by: role), using: SymmetricKey(data: nonce))
+    }
+
+    /// Shows that the secret arrived.
+    func proof(by role: Role) -> Data {
+        Data(HMAC<SHA256>.authenticationCode(for: context + [role.rawValue], using: secret))
+    }
+
+    func check(proof: Data, by role: Role) -> Bool {
+        HMAC<SHA256>.isValidAuthenticationCode(proof, authenticating: context + [role.rawValue], using: secret)
     }
 }
 
@@ -108,4 +161,7 @@ extension NWParameters {
     }
 
     static let pairingIdentity = "pairing"
+
+    /// Not a secret. It only opens the connection, and `PairingExchange` protects what follows.
+    static let pairingKey = HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: Data("keyframe-pairing".utf8)), outputByteCount: 32)
 }

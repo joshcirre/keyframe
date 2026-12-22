@@ -1,11 +1,14 @@
 import SwiftUI
 
-/// Mode selection - choose between local performance or remote control
+/// The first screen: play here, get setlists from a Mac, or control another device.
 struct ModeSelectionView: View {
     @State private var showingRemoteMode = false
     @State private var showingLocalMode = false
     @State private var logoScale: CGFloat = 0.8
-    @State private var appearance = AppearanceManager.shared
+    @State private var showingMacSync = false
+    @State private var opensPlayAfterSheet = false
+    @State private var sessionStore = SessionStore.shared
+    @State private var sync = MacSync.shared
 
     var body: some View {
         ZStack {
@@ -31,48 +34,46 @@ struct ModeSelectionView: View {
 
                 // Mode buttons
                 VStack(spacing: 20) {
-                    // Local Mode
                     ModeButton(
                         icon: "pianokeys",
-                        title: "LOCAL MODE",
-                        subtitle: "Full performance engine on this device",
+                        title: "PLAY",
+                        subtitle: sessionStore.currentSession.name,
                         color: TEColors.orange
                     ) {
                         showingLocalMode = true
                     }
 
-                    // Remote Mode
                     ModeButton(
-                        icon: "link",
-                        title: "REMOTE MODE",
-                        subtitle: "Control Keyframe on your Mac or iPad",
+                        icon: "arrow.down.circle",
+                        title: "MAC SETLISTS",
+                        subtitle: macSyncSubtitle,
+                        color: TEColors.cream
+                    ) {
+                        showingMacSync = true
+                    }
+
+                    ModeButton(
+                        icon: "slider.horizontal.3",
+                        title: "REMOTE CONTROL",
+                        subtitle: "Control Keyframe on another device",
                         color: TEColors.cream
                     ) {
                         showingRemoteMode = true
                     }
                 }
-                .padding(.horizontal, 40)
+                .frame(maxWidth: 560)
+                .padding(.horizontal, 24)
 
                 Spacer()
 
                 // Version
-                Text("v1.0")
+                Text("v\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
                     .font(TEFonts.mono(10, weight: .regular))
-                    .foregroundStyle(TEColors.darkGray)
+                    .foregroundStyle(TEColors.midGray)
                     .padding(.bottom, 20)
             }
-
-            // Bottom-right appearance toggle
-            VStack {
-                Spacer()
-                HStack {
-                    Spacer()
-                    AppearanceToggleButton()
-                        .padding(16)
-                }
-            }
         }
-        .preferredColorScheme(appearance.colorScheme)
+        .preferredColorScheme(.dark)
         .onAppear {
             withAnimation(.easeOut(duration: 0.5)) {
                 logoScale = 1.0
@@ -84,6 +85,50 @@ struct ModeSelectionView: View {
         .fullScreenCover(isPresented: $showingRemoteMode) {
             RemoteModeView()
         }
+        .sheet(isPresented: $showingMacSync, onDismiss: {
+            guard opensPlayAfterSheet else { return }
+            opensPlayAfterSheet = false
+            showingLocalMode = true
+        }) {
+            MacSyncSheet { session in
+                // Nothing plays yet, so the performance screen loads it when it opens
+                sessionStore.loadSession(session)
+                showingMacSync = false
+                opensPlayAfterSheet = true
+            }
+        }
+    }
+
+    private var macSyncSubtitle: String {
+        if let name = sync.receiver.arrivals.last {
+            return sync.receiver.arrivals.count > 1 ? "\(sync.receiver.arrivals.count) new setlists" : "New: \(name)"
+        }
+        guard let date = sync.receiver.lastSync else {
+            return sync.pairedMacs.isEmpty ? "Pair your Mac to get started" : "Nothing received yet"
+        }
+        return "Last sync \(date.formatted(.relative(presentation: .named)))"
+    }
+}
+
+/// The Mac sync settings on their own.
+private struct MacSyncSheet: View {
+    let onOpen: (Session) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .trailing, spacing: 16) {
+                Button("DONE") { dismiss() }
+                    .font(TEFonts.mono(12, weight: .bold))
+                    .foregroundStyle(TEColors.black)
+                    .frame(minWidth: 44, minHeight: 44)
+                MacSyncSection(onOpen: onOpen)
+            }
+            .padding(20)
+        }
+        .background(TEColors.cream)
+        .preferredColorScheme(.light)
     }
 }
 
@@ -116,6 +161,7 @@ struct ModeButton: View {
                     Text(subtitle)
                         .font(TEFonts.mono(11, weight: .regular))
                         .foregroundStyle(TEColors.midGray)
+                        .lineLimit(2)
                 }
 
                 Spacer()
