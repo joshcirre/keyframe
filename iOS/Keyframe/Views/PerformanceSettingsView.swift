@@ -1099,7 +1099,7 @@ struct PerformanceSettingsView: View {
         TESettingsSection(title: "ABOUT") {
             VStack(spacing: 8) {
                 TESettingsRow(label: "VERSION") {
-                    Text("1.0")
+                    Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
                         .font(TEFonts.mono(12, weight: .bold))
                         .foregroundStyle(TEColors.black)
                 }
