@@ -425,6 +425,8 @@ final class MIDIEngine {
     @ObservationIgnored var axis1TargetValue: Double = 0.0
     @ObservationIgnored var axis2CurrentValue: Double = 64.0  // Start at center for filter
     @ObservationIgnored var axis2TargetValue: Double = 64.0
+    @ObservationIgnored private var axis1Control: PedalControl?
+    @ObservationIgnored private var axis2Control: PedalControl?
     @ObservationIgnored private var rampTimer: Timer?
 
     /// Legacy property for backwards compatibility
@@ -658,9 +660,42 @@ final class MIDIEngine {
     /// Song-trigger notes that are still held. They never sounded, so their Note-Off is dropped.
     @ObservationIgnored private var consumedNotes: Set<String> = []
 
-    private func movePedal(_ cc: UInt8, to value: UInt8, from sourceName: String?, on strip: ChannelStrip) {
-        if let output = strip.movePedal(cc, to: value, from: sourceName) {
+    private func movePedal(_ cc: UInt8, to value: UInt8, from control: PedalControl, on strip: ChannelStrip) {
+        movedPedals.insert(MovedPedal(channelId: strip.id, cc: cc))
+        if let output = strip.movePedal(cc, to: value, from: control) {
             sendCC(cc, value: output, to: strip)
+        }
+    }
+
+    private struct MovedPedal: Hashable {
+        let channelId: UUID
+        let cc: UInt8
+    }
+
+    /// Pedals moved by the CC being processed
+    @ObservationIgnored private var movedPedals: Set<MovedPedal> = []
+
+    /// Expression can be mapped to a pedal, which must then be tracked like any other pedal
+    private func sendExpression(_ cc: UInt8, value: UInt8, from control: PedalControl?, to strip: ChannelStrip) {
+        if let control, Self.pedalCCs.contains(cc) {
+            movePedal(cc, to: value, from: control, on: strip)
+        } else {
+            sendCC(cc, value: value, to: strip)
+        }
+    }
+
+    /// Stop ramps that would press a pedal again after it was released for good
+    private func stopPedalRamps(from sourceName: String? = nil) {
+        func isStopped(_ control: PedalControl?, _ outputCC: Int) -> Bool {
+            Self.pedalCCs.contains { Int($0) == outputCC } && (sourceName == nil || control?.sourceName == sourceName)
+        }
+        if isStopped(axis1Control, globalExpressionOutputCC) {
+            axis1CurrentValue = 0
+            axis1TargetValue = 0
+        }
+        if isStopped(axis2Control, globalExpression2OutputCC) {
+            axis2CurrentValue = 0
+            axis2TargetValue = 0
         }
     }
 
@@ -671,9 +706,10 @@ final class MIDIEngine {
         }
         consumedNotes = consumedNotes.filter { !$0.hasPrefix("\(sourceName)|") }
 
+        stopPedalRamps(from: sourceName)
         for strip in channelStrips {
-            for cc in strip.pedalsHeld(by: sourceName) {
-                movePedal(cc, to: 0, from: sourceName, on: strip)
+            for (cc, control) in strip.heldPedals where control.sourceName == sourceName {
+                movePedal(cc, to: 0, from: control, on: strip)
             }
         }
     }
@@ -754,7 +790,7 @@ final class MIDIEngine {
     }
     
     /// Update ramped expression values and send CC if changed
-    private func updateRampedValues() {
+    func updateRampedValues() {
         let dt = 1.0 / 60.0  // Timer interval
         let skipChordTargets = !legacyExpressionAffectChordTargets
 
@@ -767,7 +803,7 @@ final class MIDIEngine {
                 let outputValue = UInt8(max(0, min(127, Int(axis1CurrentValue))))
                 let outputCC = UInt8(globalExpressionOutputCC)
                 for strip in channelStrips where isPlayable(strip) && (!strip.isChordPadTarget || !skipChordTargets) {
-                    sendCC(outputCC, value: outputValue, to: strip)
+                    sendExpression(outputCC, value: outputValue, from: axis1Control, to: strip)
                 }
             }
         }
@@ -784,7 +820,7 @@ final class MIDIEngine {
                 }
                 let outputCC = UInt8(globalExpression2OutputCC)
                 for strip in channelStrips where isPlayable(strip) && (!strip.isChordPadTarget || !skipChordTargets) {
-                    sendCC(outputCC, value: UInt8(max(0, min(127, outputValue))), to: strip)
+                    sendExpression(outputCC, value: UInt8(max(0, min(127, outputValue))), from: axis2Control, to: strip)
                 }
             }
         }
@@ -1599,10 +1635,19 @@ final class MIDIEngine {
         let midiChannel = Int(channel) + 1
         let isPedal = Self.pedalCCs.contains(cc)
 
+        let control = PedalControl(sourceName: sourceName, channel: channel, inputCC: cc)
+        var isRamped = false
+
         // A pedal that was held before its routing or mapping changed must still come up
-        if isPedal && value == 0 {
-            for strip in channelStrips where strip.isPedalHeld(cc, by: sourceName) {
-                movePedal(cc, to: 0, from: sourceName, on: strip)
+        movedPedals.removeAll(keepingCapacity: true)
+        defer {
+            if value == 0 && !isRamped {
+                for strip in channelStrips {
+                    for (cc, holder) in strip.heldPedals
+                    where holder == control && !movedPedals.contains(MovedPedal(channelId: strip.id, cc: cc)) {
+                        movePedal(cc, to: 0, from: control, on: strip)
+                    }
+                }
             }
         }
 
@@ -1695,7 +1740,7 @@ final class MIDIEngine {
                     let msb = UInt8((max(0, min(16383, pitchBendValue)) >> 7) & 0x7F)
                     sendRaw([0xE0, lsb, msb], to: strip)
                 } else {
-                    sendCC(UInt8(axis.outputCC), value: UInt8(max(0, min(127, scaledValue))), to: strip)
+                    sendExpression(UInt8(axis.outputCC), value: UInt8(max(0, min(127, scaledValue))), from: control, to: strip)
                 }
             }
             
@@ -1717,10 +1762,12 @@ final class MIDIEngine {
             // If ramping is enabled, set target and let timer handle output
             if globalExpressionRampTime > 0 {
                 axis1TargetValue = Double(value)
+                axis1Control = control
+                isRamped = true
             } else {
                 // Immediate output
                 for strip in channelStrips where isPlayable(strip) && (!strip.isChordPadTarget || !legacySkipChords) {
-                    sendCC(outputCC, value: value, to: strip)
+                    sendExpression(outputCC, value: value, from: control, to: strip)
                 }
             }
             let src = sourceName ?? "?"
@@ -1739,11 +1786,13 @@ final class MIDIEngine {
             // If ramping is enabled, set target and let timer handle output
             if globalExpression2RampTime > 0 {
                 axis2TargetValue = Double(value)
+                axis2Control = control
+                isRamped = true
             } else {
                 // Immediate output
                 let outputValue = globalExpression2Invert ? (127 - value) : value
                 for strip in channelStrips where isPlayable(strip) && (!strip.isChordPadTarget || !legacySkipChords) {
-                    sendCC(outputCC, value: outputValue, to: strip)
+                    sendExpression(outputCC, value: outputValue, from: control, to: strip)
                 }
             }
             let src = sourceName ?? "?"
@@ -1778,7 +1827,7 @@ final class MIDIEngine {
                     let msb = UInt8((max(0, min(16383, pitchBendValue)) >> 7) & 0x7F)
                     sendRaw([0xE0, lsb, msb], to: strip)
                 } else {
-                    sendCC(UInt8(globalExpression3OutputCC), value: UInt8(scaledValue), to: strip)
+                    sendExpression(UInt8(globalExpression3OutputCC), value: UInt8(scaledValue), from: control, to: strip)
                 }
             }
             let src = sourceName ?? "?"
@@ -1811,7 +1860,7 @@ final class MIDIEngine {
                     let msb = UInt8((max(0, min(16383, pitchBendValue)) >> 7) & 0x7F)
                     sendRaw([0xE0, lsb, msb], to: strip)
                 } else {
-                    sendCC(UInt8(globalExpression4OutputCC), value: UInt8(scaledValue), to: strip)
+                    sendExpression(UInt8(globalExpression4OutputCC), value: UInt8(scaledValue), from: control, to: strip)
                 }
             }
             let src = sourceName ?? "?"
@@ -1830,12 +1879,12 @@ final class MIDIEngine {
 
         let targetChannels = channelStrips.filter { strip in
             channelAcceptsMIDI(strip, sourceName: sourceName, midiChannel: midiChannel)
-                || (isPedal && strip.isPedalHeld(cc, by: sourceName))
+                || (isPedal && strip.isPedalHeld(cc, by: control))
         }
 
         for targetChannel in targetChannels {
             if isPedal {
-                movePedal(cc, to: value, from: sourceName, on: targetChannel)
+                movePedal(cc, to: value, from: control, on: targetChannel)
             } else {
                 sendCC(cc, value: value, to: targetChannel)
             }
@@ -2268,6 +2317,7 @@ final class MIDIEngine {
         releaseAllNotes()
         consumedNotes.removeAll()
         channelStrips.forEach { $0.forgetPedals() }
+        stopPedalRamps()
 
         // Sent raw, so that a plugin parameter mapped to one of these CCs keeps its value
         for strip in channelStrips where isPlayable(strip) {

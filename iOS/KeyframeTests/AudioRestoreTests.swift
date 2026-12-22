@@ -123,8 +123,9 @@ final class AudioRestoreTests: XCTestCase {
         store.reportUnreadablePresets(in: engine.channelStrips)
         XCTAssertNotNil(store.recoveryMessage)
 
+        // Nothing to wait for: a Save As can follow at once
         store.useCurrentSound(ofSlot: delay.id, in: strip)
-        await waitUntil { strip.unreadableSlots.map(\.id) == [sampler.id] }
+        XCTAssertEqual(strip.unreadableSlots.map(\.id), [sampler.id])
         let saved = try XCTUnwrap(store.currentSession.channels[0].effects[0].presetData)
         XCTAssertNoThrow(try PropertyListSerialization.propertyList(from: saved, format: nil))
         XCTAssertEqual(store.currentSession.channels[0].instrument?.presetData, garbage)
@@ -141,11 +142,29 @@ final class AudioRestoreTests: XCTestCase {
         let engine = makeEngine()
         await restore(store.currentSession.channels, on: engine)
 
+        store.recoveryMessage = nil
         store.useCurrentSound(ofSlot: delay.id, in: engine.channelStrips[0])
-        await waitUntil { store.recoveryMessage != nil }
+        XCTAssertNotNil(store.recoveryMessage)
 
         XCTAssertEqual(engine.channelStrips[0].unreadableSlots.map(\.id), [delay.id])
         XCTAssertEqual(store.currentSession.channels[0].effects[0].presetData, garbage)
+    }
+
+    func testRepeatedPedalStillSetsItsMappedParameter() async throws {
+        let engine = makeEngine()
+        await restore([ChannelConfiguration(instrument: .sampler)], on: engine)
+        let strip = engine.channelStrips[0]
+        let parameter = try XCTUnwrap(strip.instrument?.auAudioUnit.parameterTree?.allParameters.first {
+            $0.flags.contains(.flag_IsWritable) && $0.maxValue > $0.minValue
+        })
+        strip.ccParameterMappings = [CCParameterMapping(cc: 64, parameterAddress: parameter.address, parameterName: "")]
+        strip.rebuildCCParamCache()
+        let pedal = PedalControl(sourceName: "Keys", channel: 0, inputCC: 64)
+
+        XCTAssertEqual(strip.movePedal(64, to: 0, from: pedal), 0)
+        parameter.value = parameter.maxValue
+        XCTAssertNil(strip.movePedal(64, to: 0, from: pedal))
+        XCTAssertEqual(parameter.value, parameter.minValue)
     }
 
     // MARK: - Adding Effects
@@ -544,12 +563,12 @@ final class AudioRestoreTests: XCTestCase {
         defer { midi.testOutput = nil }
         midi.receive([.init(status: 0x90, data1: 64, data2: 100), .init(status: 0xB0, data1: 64, data2: 127)], from: nil)
         XCTAssertTrue(midi.hasActiveNoteState)
-        XCTAssertTrue(strip.isPedalHeld(64, by: nil))
+        XCTAssertTrue(strip.isPedalHeld(64, by: PedalControl(sourceName: nil, channel: 0, inputCC: 64)))
 
         fixture.engine.onMediaServicesReset?()
 
         XCTAssertFalse(midi.hasActiveNoteState)
-        XCTAssertFalse(strip.isPedalHeld(64, by: nil))
+        XCTAssertFalse(strip.isPedalHeld(64, by: PedalControl(sourceName: nil, channel: 0, inputCC: 64)))
         await waitUntil { !fixture.engine.isRestoringPlugins }
     }
 
@@ -557,14 +576,14 @@ final class AudioRestoreTests: XCTestCase {
         let engine = makeEngine()
         await restore([ChannelConfiguration(instrument: .sampler)], on: engine)
         let strip = engine.channelStrips[0]
-        XCTAssertEqual(strip.movePedal(64, to: 127, from: "Keys"), 127)
+        XCTAssertEqual(strip.movePedal(64, to: 127, from: PedalControl(sourceName: "Keys", channel: 0, inputCC: 64)), 127)
         strip.setEffectBypassed(true, at: 0)
-        XCTAssertTrue(strip.isPedalHeld(64, by: "Keys"))
+        XCTAssertTrue(strip.isPedalHeld(64, by: PedalControl(sourceName: "Keys", channel: 0, inputCC: 64)))
 
         await withCheckedContinuation { continuation in
             strip.loadInstrument(PluginConfiguration.sampler.audioComponentDescription, id: UUID()) { _, _ in continuation.resume() }
         }
-        XCTAssertFalse(strip.isPedalHeld(64, by: "Keys"))
+        XCTAssertFalse(strip.isPedalHeld(64, by: PedalControl(sourceName: "Keys", channel: 0, inputCC: 64)))
     }
 
     // MARK: - Background Save

@@ -691,25 +691,34 @@ final class SessionStore {
 
     /// The performer accepts what an unreadable plugin sounds like now. The old preset moves to
     /// the recovery folder first, and stays protected if that fails.
+    /// This finishes before returning, so that a Save As right after it has the new sound.
     func useCurrentSound(ofSlot id: UUID, in strip: ChannelStrip) {
         guard strip.unreadableSlots.contains(where: { $0.id == id }),
-              let config = currentSession.channels.first(where: { $0.id == strip.id }),
-              let plugin = ([config.instrument].compactMap { $0 } + config.effects).first(where: { $0.id == id }) else { return }
+              let channel = currentSession.channels.firstIndex(where: { $0.id == strip.id }) else { return }
+        let config = currentSession.channels[channel]
+        let effect = config.effects.firstIndex { $0.id == id }
+        guard let plugin = effect.map({ config.effects[$0] }) ?? config.instrument, plugin.id == id else { return }
 
-        fileStore.keepForRecovery(plugin.presetData ?? Data(), named: "Preset-\(id.uuidString)") { [weak self] error in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                if let error {
-                    self.recoveryMessage = "The current sound of \"\(plugin.name)\" was not saved, because its old data could not be set aside: \(error.localizedDescription)"
-                    return
-                }
-                strip.stopKeepingSavedState(ofSlot: id)
-                self.capturePluginState(ofSlot: id, from: strip)
-                self.saveCurrentSession()
-            }
+        guard let sound = strip.liveState(ofSlot: id) else {
+            recoveryMessage = "The current sound of \"\(plugin.name)\" was not saved, because the plugin did not provide it. Its old data was kept."
+            return
         }
+        do {
+            try fileStore.keepForRecovery(plugin.presetData ?? Data(), named: "Preset-\(id.uuidString)")
+        } catch {
+            recoveryMessage = "The current sound of \"\(plugin.name)\" was not saved, because its old data could not be set aside: \(error.localizedDescription)"
+            return
+        }
+
+        if let effect {
+            currentSession.channels[channel].effects[effect].presetData = sound
+        } else {
+            currentSession.channels[channel].instrument?.presetData = sound
+        }
+        strip.stopKeepingSavedState(ofSlot: id)
+        saveCurrentSession()
     }
-    
+
     func saveSessions() {
         for session in savedSessions where storedSessions[session.id] != session || failedSaves.contains(.saved(session.id)) {
             storedSessions[session.id] = session

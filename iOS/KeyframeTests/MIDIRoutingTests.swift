@@ -402,6 +402,80 @@ final class MIDIRoutingTests: XCTestCase {
         XCTAssertEqual(pedals, [[64, 100], [64, 40]])
     }
 
+    func testEachChannelOfASourceHasItsOwnPedal() {
+        let strips = makeStrips(2)
+        strips[0].midiChannel = 1
+        strips[1].midiChannel = 2
+        let engine = makeEngine(strips)
+        play(engine, 0xB0, 64, 127)
+        play(engine, 0xB1, 64, 80)
+        play(engine, 0xB1, 64, 0)
+        XCTAssertEqual(sent, [
+            Sent(strip: 0, bytes: [0xB0, 64, 127]),
+            Sent(strip: 1, bytes: [0xB0, 64, 80]),
+            Sent(strip: 1, bytes: [0xB0, 64, 0])
+        ])
+
+        engine.updateSourceNames([2: "Pads"])
+        XCTAssertEqual(sent.last, Sent(strip: 0, bytes: [0xB0, 64, 0]))
+    }
+
+    func testExpressionMappedToAPedalIsTracked() {
+        let engine = makeEngine(makeStrips(1))
+        engine.expressionAxes = [ExpressionAxisMapping(sourceName: "Pads", inputCC: 11, outputCC: 64)]
+        play(engine, 0xB0, 64, 127, from: 1)
+        play(engine, 0xB0, 11, 60, from: 2)
+        play(engine, 0xB0, 11, 0, from: 2)
+        XCTAssertEqual(pedals, [[64, 127]])
+        play(engine, 0xB0, 64, 0, from: 1)
+        XCTAssertEqual(pedals, [[64, 127], [64, 0]])
+
+        // Unplugged while down
+        sent = []
+        play(engine, 0xB0, 11, 60, from: 2)
+        engine.updateSourceNames([1: "Keys"])
+        XCTAssertEqual(pedals, [[64, 60], [64, 0]])
+
+        // Mapping removed while down
+        sent = []
+        engine.updateSourceNames([1: "Keys", 2: "Pads"])
+        play(engine, 0xB0, 11, 60, from: 2)
+        engine.expressionAxes = []
+        play(engine, 0xB0, 11, 0, from: 2)
+        XCTAssertEqual(pedals, [[64, 60], [64, 0]])
+    }
+
+    func testInvertedExpressionPedalDoesNotBlinkAtZero() {
+        let engine = makeEngine(makeStrips(1))
+        engine.expressionAxes = [ExpressionAxisMapping(sourceName: "Pads", inputCC: 11, outputCC: 64, invert: true)]
+        play(engine, 0xB0, 11, 0, from: 2)
+        play(engine, 0xB0, 11, 0, from: 2)
+        play(engine, 0xB0, 11, 127, from: 2)
+        XCTAssertEqual(pedals, [[64, 127], [64, 0]])
+    }
+
+    func testPedalRampStopsWhenReleasedForGood() {
+        for release in [{ (engine: MIDIEngine) in engine.panicAllNotesOff() }, { $0.updateSourceNames([2: "Pads"]) }] {
+            let engine = makeEngine(makeStrips(1))
+            engine.expressionAxes = []
+            engine.globalExpressionEnabled = true
+            engine.globalExpressionSourceName = "Keys"
+            engine.globalExpressionInputCC = 11
+            engine.globalExpressionOutputCC = 64
+            engine.globalExpressionRampTime = 1
+            sent = []
+            play(engine, 0xB0, 11, 127)
+            for _ in 0..<5 { engine.updateRampedValues() }
+            XCTAssertGreaterThan(pedals.last?[1] ?? 0, 0)
+
+            release(engine)
+            XCTAssertTrue(sent.contains(Sent(strip: 0, bytes: [0xB0, 64, 0])))
+            sent = []
+            for _ in 0..<5 { engine.updateRampedValues() }
+            XCTAssertEqual(sent, [])
+        }
+    }
+
     func testPanicForgetsPedals() {
         let engine = makeEngine(makeStrips(1))
         play(engine, 0xB0, 64, 127, from: 1)

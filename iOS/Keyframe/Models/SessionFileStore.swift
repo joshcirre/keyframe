@@ -171,16 +171,10 @@ final class SessionFileStore: @unchecked Sendable {
         try fileManager.moveItem(at: url, to: recoveryURL(named: prefix + url.lastPathComponent))
     }
 
-    /// Keep data that is about to be replaced and that nothing here can read.
-    func keepForRecovery(_ data: Data, named name: String, completion: @escaping @Sendable (Error?) -> Void) {
-        queue.async { [self] in
-            do {
-                try writeToRecovery(data, named: name)
-                completion(nil)
-            } catch {
-                completion(error)
-            }
-        }
+    /// Keep data that is about to be replaced and that nothing here can read. Does not wait for
+    /// queued writes: every recovery file is new, so it cannot collide with them.
+    func keepForRecovery(_ data: Data, named name: String) throws {
+        try writeToRecovery(data, named: name)
     }
 
     private func writeToRecovery(_ data: Data, named name: String) throws {

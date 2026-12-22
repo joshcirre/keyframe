@@ -69,6 +69,14 @@ struct PluginSlot: Identifiable {
     }
 }
 
+/// The physical control holding a pedal down. One controller can have a pedal on each channel,
+/// and any of its CCs can be mapped to a pedal.
+struct PedalControl: Hashable {
+    let sourceName: String?
+    let channel: UInt8
+    let inputCC: UInt8
+}
+
 /// Represents a single channel strip with instrument, effects, and mixing controls
 @Observable
 @MainActor
@@ -823,12 +831,7 @@ final class ChannelStrip: Identifiable {
     func sendMIDI(controlChange cc: UInt8, value: UInt8, channel: UInt8 = 0) {
         guard let instrument = instrument else { return }
 
-        // Check for CC-to-parameter mapping — set the parameter directly
-        if let cached = ccParamCache[cc] {
-            let normalized = Float(value) / 127.0
-            let paramValue = cached.minValue + normalized * cached.range
-            cached.param.setValue(paramValue, originator: nil)
-        }
+        setMappedParameter(cc, value: value)
 
         // Also send as raw MIDI CC (some synths do handle certain CCs natively)
         if let midiBlock = instrument.auAudioUnit.scheduleMIDIEventBlock {
@@ -839,6 +842,13 @@ final class ChannelStrip: Identifiable {
         }
     }
     
+    /// Set the plugin parameter this CC is mapped to, if any
+    private func setMappedParameter(_ cc: UInt8, value: UInt8) {
+        guard let cached = ccParamCache[cc] else { return }
+        let normalized = Float(value) / 127.0
+        cached.param.setValue(cached.minValue + normalized * cached.range, originator: nil)
+    }
+
     func sendMIDI(pitchBend lsb: UInt8, msb: UInt8, channel: UInt8 = 0) {
         guard let instrument = instrument else { return }
         if let midiBlock = instrument.auAudioUnit.scheduleMIDIEventBlock {
@@ -852,26 +862,30 @@ final class ChannelStrip: Identifiable {
     
     // MARK: - Pedals
 
-    /// Last value of each pedal from each MIDI source. An empty entry means the instrument was
+    /// Last value of each pedal from each control. An empty entry means the instrument was
     /// told the pedal is up. This lives on the strip so that it goes away with the strip or
     /// its instrument: a stale value would hold sustain down for good.
-    @ObservationIgnored private var pedals: [UInt8: [String?: UInt8]] = [:]
+    @ObservationIgnored private var pedals: [UInt8: [PedalControl: UInt8]] = [:]
 
-    func isPedalHeld(_ cc: UInt8, by sourceName: String?) -> Bool {
-        pedals[cc]?[sourceName] != nil
+    func isPedalHeld(_ cc: UInt8, by control: PedalControl) -> Bool {
+        pedals[cc]?[control] != nil
     }
 
-    func pedalsHeld(by sourceName: String?) -> [UInt8] {
-        pedals.keys.filter { isPedalHeld($0, by: sourceName) }.sorted()
+    var heldPedals: [(cc: UInt8, control: PedalControl)] {
+        pedals.flatMap { cc, holders in holders.keys.map { (cc, $0) } }
     }
 
     /// Record a pedal movement. Returns what the instrument should now be sent, which is the
-    /// furthest any source holds the pedal down, or nil when that has not changed.
-    func movePedal(_ cc: UInt8, to value: UInt8, from sourceName: String?) -> UInt8? {
+    /// furthest any control holds the pedal down, or nil when that has not changed.
+    func movePedal(_ cc: UInt8, to value: UInt8, from control: PedalControl) -> UInt8? {
         let previous = pedals[cc].map { $0.values.max() ?? 0 }
-        pedals[cc, default: [:]][sourceName] = value > 0 ? value : nil
+        pedals[cc, default: [:]][control] = value > 0 ? value : nil
         let current = pedals[cc]?.values.max() ?? 0
-        return current == previous ? nil : current
+        guard current == previous else { return current }
+
+        // The parameter can have been changed in the plugin since, so it always follows
+        setMappedParameter(cc, value: current)
+        return nil
     }
 
     func forgetPedals() {
@@ -1172,6 +1186,11 @@ final class ChannelStrip: Identifiable {
             if let data { config.effects[index].presetData = data }
             config.effects[index].isBypassed = slot.isBypassed
         }
+    }
+
+    /// The current sound of a plugin, or nil if the plugin does not provide one that can be saved.
+    func liveState(ofSlot id: UUID) -> Data? {
+        serializeAUState(slot(id)?.audioUnit?.auAudioUnit.fullState)
     }
 
     /// The unreadable preset is safe elsewhere, so the current sound may be saved again.
