@@ -21,7 +21,7 @@ function ProductPreview() {
       <div className="iphone-capture">
         <Image
           src="/keyframe-ios-app.png"
-          alt="The real Keyframe iPhone app offering local performance and remote control modes"
+          alt="The start screen of Keyframe on iPhone"
           width={1206}
           height={2622}
           priority
@@ -63,7 +63,7 @@ export default function Home() {
             <p className="eyebrow">MAC · IPHONE · IPAD</p>
             <h1>Your whole live rig.<br />One frame.</h1>
             <p className="hero-description">
-              Songs, scenes, plug-ins, MIDI, mixing, and a two-way remote—built as one focused performance instrument.
+              Prepare songs and setlists on your Mac. Play them on your iPad, with your own plug-ins, MIDI gear, and mix.
             </p>
             <div className="hero-actions">
               <a className="button button--primary" href={macReleaseUrl}>{site.macDownloadUrl ? "Download for Mac" : "View Mac release"}</a>
@@ -81,7 +81,7 @@ export default function Home() {
           <dl className="system-strip">
             <div><dt>ENGINE</dt><dd>AU + VST3</dd></div>
             <div><dt>CONTROL</dt><dd>MIDI + TOUCH</dd></div>
-            <div><dt>REMOTE</dt><dd>LOCAL + TWO-WAY</dd></div>
+            <div><dt>SETLISTS</dt><dd>MAC TO IPAD</dd></div>
             <div><dt>WORKFLOW</dt><dd>SONGS + SCENES</dd></div>
           </dl>
         </section>

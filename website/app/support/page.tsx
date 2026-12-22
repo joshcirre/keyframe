@@ -8,7 +8,8 @@ export const metadata: Metadata = {
 };
 
 const topics = [
-  ["Remote device not appearing", "Open Local Mode on the host device, Remote Mode on the controller, allow Local Network access, and confirm both devices are on the same network."],
+  ["Remote device not appearing", "Tap Play on the device that makes the sound and Remote Control on the other one. In older versions these are called Local Mode and Remote Mode. Allow Local Network access, and confirm both devices are on the same network."],
+  ["Setlist from the Mac not on the iPad", "Open Keyframe on the iPad and choose Mac Setlists. If iCloud is off there, sign in to the same iCloud account as the Mac and turn on iCloud Drive for Keyframe. If the Mac is nearby and paired, keep Keyframe open on the iPad and sync again."],
   ["A plug-in is missing", "Confirm the Audio Unit or VST3 is installed for the current user, then restart Keyframe so the plug-in catalog can refresh."],
   ["No MIDI input", "Check the channel’s MIDI source and channel assignment. Bluetooth MIDI devices must be paired before they appear as an input."],
   ["Audio changes after reconnecting hardware", "Open Audio Settings and reselect the intended input and output. Save the session again after confirming the route."],
