@@ -131,6 +131,18 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(report["isReady"] as? Bool, false)
         XCTAssertEqual(report["problems"] as? [String], ["On the iPad: Pad is missing."])
         device.receipts?[0].problems = []
+        device.receipts?[0].removedPresets = 2
+        try library.save(device)
+        report = try call("check_setlist", #"{"setlist": "Sunday"}"#)
+        XCTAssertEqual(report["isReady"] as? Bool, true)
+        XCTAssertEqual((report["warnings"] as? [String])?.count, 1)
+
+        device.receipts?[0].isDeleted = true
+        try library.save(device)
+        report = try call("check_setlist", #"{"setlist": "Sunday"}"#)
+        XCTAssertEqual(report["isReady"] as? Bool, false)
+        XCTAssertEqual(report["delivery"] as? String, "was deleted there")
+        device.receipts?[0].isDeleted = nil
         try library.save(device)
 
         // Saving without a change is not a new version, but a change in a song is
@@ -139,6 +151,31 @@ final class LibraryTests: XCTestCase {
         try call("save_song", #"{"song": "Holy Forever", "bpm": 73}"#)
         XCTAssertEqual(try call("check_setlist", #"{"setlist": "Sunday"}"#)["delivery"] as? String, "has an older version")
         XCTAssertEqual(try call("get_setlist", #"{"setlist": "Sunday"}"#)["date"] as? String, "2027-01-03")
+    }
+
+    func testChannelsAreCheckedForTheirSound() throws {
+        let pad = DeviceInventory.Plugin(id: "aumu/pad1/Test", name: "Dreamy Pad", manufacturer: "Test", kind: .instrument)
+        let hall = DeviceInventory.Plugin(id: "aufx/hall/Test", name: "Hall", manufacturer: "Test", kind: .effect)
+        let device = DeviceInventory(id: UUID(), name: "iPad", publishedAt: Date(), plugins: [pad, hall], channels: [
+            .init(id: UUID(), name: "Keys", plugins: ["aumu/keys/Test"], kind: .instrument),
+            .init(id: UUID(), name: "Pad", plugins: [pad.id, hall.id], kind: .instrument),
+            .init(id: UUID(), name: "Empty", plugins: [], kind: .instrument),
+            .init(id: UUID(), name: "Only hall", plugins: [hall.id], kind: .instrument),
+            .init(id: UUID(), name: "Guitar", plugins: [], kind: .audioInput)
+        ])
+        func report(_ elements: [Element]?) -> Readiness.SongReport {
+            var song = LibrarySong(title: "Song", bpm: 70)
+            song.key = try? MusicalKey("G")
+            song.elements = elements
+            return Readiness(LibrarySetlist(name: "Sunday", items: [SetlistItem(songID: song.id)]), songs: [song], device: device).songs[0]
+        }
+        XCTAssertEqual(report([Element(name: "A", plugin: pad.id, channel: "pad"), Element(name: "B", channel: "Guitar")]).problems, [])
+        XCTAssertTrue(report([Element(name: "A", plugin: pad.id, channel: "Keys")]).problems.first?.contains("not on that channel") == true)
+        for name in ["Empty", "Only hall"] {
+            XCTAssertTrue(report([Element(name: "A", channel: name)]).problems.first?.contains("no instrument") == true, name)
+        }
+        XCTAssertTrue(report([Element(name: "A", plugin: pad.id)]).warnings.contains { $0.hasSuffix("uses: Keys, Empty, Only hall.") })
+        XCTAssertFalse(report(nil).warnings.contains { $0.contains("Silent") })
     }
 
     func testOldPluginListIsNotTrusted() throws {

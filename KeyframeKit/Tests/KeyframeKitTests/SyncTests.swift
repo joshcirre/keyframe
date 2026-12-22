@@ -1,4 +1,6 @@
+import CryptoKit
 import Network
+import os
 import XCTest
 @testable import KeyframeKit
 
@@ -118,6 +120,99 @@ final class SyncTests: XCTestCase {
         await assertThrows("Pair them again") { try await client.sync(with: endpoint(of: host), pairing: stranger) }
         XCTAssertEqual(count, 0)
         XCTAssertEqual(try ipadPairings.all(), [])
+    }
+
+    /// Sends a request that is signed with another key than the connection uses, or late.
+    private func send(_ request: NearbyRequest, signedWith key: SymmetricKey, over connection: NWConnection) async throws -> NearbyResponse {
+        try await connection.limited(to: 5) {
+            try await connection.sendRequest(request, key: key)
+            return try await connection.receiveMessage()
+        }
+    }
+
+    func testAPairedMacCanOnlySpeakForItself() async throws {
+        var count = 0
+        let host = makeHost { _ in count += 1 }
+        host.start()
+        defer { host.stop() }
+        _ = try await client.pair(code: host.beginPairing(), with: endpoint(of: host))
+        let macID = try library.macID(), key = try macPairings.all()[0].key
+        let other = Pairing(deviceID: UUID(), name: "Other", secret: Data(repeating: 3, count: 32))
+        try ipadPairings.add(other)
+        _ = host.beginPairing()
+
+        func connect() async throws -> NWConnection {
+            let connection = NWConnection(to: try await endpoint(of: host), using: .nearby(keys: [(macID.uuidString, key)]))
+            try await connection.open(on: .global())
+            return connection
+        }
+        let package = try library.package(macName: "Studio")
+        var stolen = package
+        stolen.macID = other.deviceID
+
+        // Adding a Mac without the code, speaking for another Mac, and sending its setlists
+        let requests = [
+            NearbyRequest(macID: UUID(), macName: "Rogue", newSecret: Data(repeating: 1, count: 32)),
+            NearbyRequest(macID: other.deviceID, macName: "Rogue", package: stolen),
+            NearbyRequest(macID: macID, macName: "Rogue", package: stolen)
+        ]
+        for request in requests {
+            let response = try await send(request, signedWith: key, over: connect())
+            XCTAssertNotNil(response.problem)
+        }
+        XCTAssertEqual(try ipadPairings.all().count, 2)
+
+        // Forgotten while it was connected
+        let connection = try await connect()
+        try host.forget(macID)
+        let response = try await send(NearbyRequest(macID: macID, macName: "Studio", package: package), signedWith: key, over: connection)
+        XCTAssertNotNil(response.problem)
+        XCTAssertEqual(count, 0)
+    }
+
+    func testConnectionsThatSayNothingAreLimited() async throws {
+        let host = makeHost()
+        host.start()
+        defer { host.stop() }
+        _ = try await client.pair(code: host.beginPairing(), with: endpoint(of: host))
+        let pairing = try macPairings.all()[0], endpoint = try await endpoint(of: host)
+
+        let closed = OSAllocatedUnfairLock(initialState: 0)
+        let silent = (0..<30).map { _ in NWConnection(to: endpoint, using: .tcp) }
+        for connection in silent {
+            connection.start(queue: .global())
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, _, _ in closed.withLock { $0 += 1 } }
+        }
+        for _ in 0..<200 where closed.withLock({ $0 }) < 22 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(closed.withLock { $0 }, 22)
+
+        for connection in silent { connection.cancel() }
+        try await Task.sleep(for: .milliseconds(200))
+        try await client.sync(with: endpoint, pairing: pairing)
+    }
+
+    /// Without the iPad's clock: nearby is always the newest.
+    func testNearbyReportReplacesOneFromTheFuture() async throws {
+        var future = inventory(at: Date(timeIntervalSinceNow: 5000))
+        future.name = "Old"
+        try library.save(future)
+        let host = makeHost()
+        host.start()
+        defer { host.stop() }
+        _ = try await client.pair(code: host.beginPairing(), with: endpoint(of: host))
+        try await client.sync(with: endpoint(of: host), pairing: macPairings.all()[0])
+        XCTAssertEqual(try library.devices().items.map(\.name), ["Stage iPad"])
+    }
+
+    func testReportsInTheSameSecondAreToldApart() throws {
+        let date = Date(timeIntervalSince1970: 1_800_000_000.2)
+        try library.receive(inventory(at: date))
+        var newer = inventory(at: date + 0.5)
+        newer.name = "Newer"
+        try library.receive(newer)
+        XCTAssertEqual(try library.devices().items.map(\.name), ["Newer"])
+        let plain: DeviceInventory = try Library.decode(Data(#"{"formatVersion":1,"id":"\#(ipadID)","name":"A","publishedAt":"2027-01-03T09:00:00Z","plugins":[],"channels":[]}"#.utf8))
+        XCTAssertEqual(plain.publishedAt.timeIntervalSince1970, 1_798_966_800)
     }
 
     func testCodeRunsOut() async throws {

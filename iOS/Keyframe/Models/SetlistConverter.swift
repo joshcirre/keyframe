@@ -100,7 +100,16 @@ struct SetlistConverter {
 
         if let name = element.channel {
             let matches = template.channels.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame }
-            if matches.count == 1 { return matches[0].id }
+            if matches.count == 1 {
+                let channel = matches[0]
+                let plugins = ([channel.instrument].compactMap { $0 } + channel.effects).map(\.inventoryID)
+                if let plugin = element.plugin, !plugins.contains(plugin) {
+                    report("\(label) uses the channel \"\(name)\", which does not have the plugin \(plugin).")
+                } else if channel.kind == .instrument && channel.instrument == nil {
+                    report("\(label) uses the channel \"\(name)\", which has no instrument.")
+                }
+                return channel.id
+            }
             report(matches.isEmpty
                 ? "\(label) uses the channel \"\(name)\", which this iPad did not have."
                 : "\(label) uses the channel \"\(name)\", but \(matches.count) channels have that name.")

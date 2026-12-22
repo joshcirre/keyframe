@@ -24,12 +24,35 @@ struct NearbyResponse: Codable {
 
 // MARK: - Messages
 
-private let maximumMessageSize = 32 << 20
+/// Also for files in iCloud.
+let maximumMessageSize = 32 << 20
 
 extension NWConnection {
     /// Sends a message with its length in front.
     func sendMessage(_ message: some Encodable) async throws {
-        let body = try Library.encode(message)
+        try await sendBody(Library.encode(message))
+    }
+
+    /// Sends a request with a signature in front. The encryption alone does not tell the iPad
+    /// which of its keys was used, so it could not know which Mac is asking.
+    func sendRequest(_ request: NearbyRequest, key: SymmetricKey) async throws {
+        let body = try Library.encode(request)
+        try await sendBody(Data(HMAC<SHA256>.authenticationCode(for: body, using: key)) + body)
+    }
+
+    /// - Parameter key: The key this request has to be signed with, if there is one.
+    @MainActor
+    func receiveRequest(key: (NearbyRequest) throws -> SymmetricKey?) async throws -> NearbyRequest {
+        let message = try await receiveBody()
+        let signature = message.prefix(SHA256.byteCount), body = message.dropFirst(SHA256.byteCount)
+        let request: NearbyRequest = try Library.decode(Data(body))
+        guard let key = try key(request), HMAC<SHA256>.isValidAuthenticationCode(signature, authenticating: body, using: key) else {
+            throw LibraryError("The request is not from a paired Mac.")
+        }
+        return request
+    }
+
+    private func sendBody(_ body: Data) async throws {
         guard body.count <= maximumMessageSize else { throw LibraryError("There is too much to send at once.") }
         let header = withUnsafeBytes(of: UInt32(body.count).bigEndian) { Data($0) }
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
@@ -40,10 +63,14 @@ extension NWConnection {
     }
 
     func receiveMessage<Message: Decodable>() async throws -> Message {
+        try Library.decode(try await receiveBody())
+    }
+
+    private func receiveBody() async throws -> Data {
         let header = try await receive(exactly: 4)
         let size = Int(header.reduce(UInt32(0)) { $0 << 8 | UInt32($1) })
         guard (1...maximumMessageSize).contains(size) else { throw LibraryError("The message has a wrong size.") }
-        return try Library.decode(try await receive(exactly: size))
+        return try await receive(exactly: size)
     }
 
     private func receive(exactly count: Int) async throws -> Data {
@@ -121,6 +148,9 @@ public final class NearbyHost {
     private var code: PairingCode?
     private var codeTimeout: Task<Void, Never>?
     private var isRunning = false
+    /// Connections that have not shown a key yet. Anyone nearby can make these.
+    private var openingCount = 0
+    private static let maximumOpeningCount = 8
 
     /// Called when a Mac was paired or the code ran out.
     public var onPairingEnded: ((_ macName: String?) -> Void)?
@@ -216,11 +246,17 @@ public final class NearbyHost {
     }
 
     private func serve(_ connection: NWConnection) {
+        guard openingCount < Self.maximumOpeningCount else { return connection.cancel() }
+        openingCount += 1
         Task {
             try? await connection.limited(to: 60) {
-                try await connection.open(on: queue)
-                let request: NearbyRequest = try await connection.receiveMessage()
-                let response = await respond(to: request)
+                try await open(connection)
+                let response: NearbyResponse
+                do {
+                    response = await respond(to: try await connection.receiveRequest(key: key))
+                } catch let error as LibraryError {
+                    response = NearbyResponse(deviceID: deviceID, deviceName: deviceName, problem: error.localizedDescription)
+                }
                 try await connection.sendMessage(response)
                 // Closing at once could drop the answer. The Mac closes when it has it.
                 let _: NearbyRequest? = try? await connection.receiveMessage()
@@ -228,11 +264,29 @@ public final class NearbyHost {
         }
     }
 
+    private func open(_ connection: NWConnection) async throws {
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(10))
+            connection.cancel()
+        }
+        defer {
+            timeout.cancel()
+            openingCount -= 1
+        }
+        try await connection.open(on: queue)
+    }
+
+    /// Looked up when the request is there, because the Mac may have been forgotten or the code
+    /// may have run out after it connected.
+    private func key(for request: NearbyRequest) throws -> SymmetricKey? {
+        if request.newSecret != nil { return code?.key }
+        return try pairings.all().first { $0.deviceID == request.macID }?.key
+    }
+
     private func respond(to request: NearbyRequest) async -> NearbyResponse {
         var response = NearbyResponse(deviceID: deviceID, deviceName: deviceName)
         do {
             if let secret = request.newSecret {
-                guard code != nil else { throw LibraryError("The pairing code is no longer valid.") }
                 guard secret.count == 32 else { throw LibraryError("The pairing request is not valid.") }
                 try pairings.add(Pairing(deviceID: request.macID, name: request.macName, secret: secret))
                 endPairing()
@@ -241,6 +295,7 @@ public final class NearbyHost {
                 restart()
             }
             if let package = request.package {
+                guard package.macID == request.macID else { throw LibraryError("The setlists are from another Mac.") }
                 response.inventory = try await answer(package)
             }
         } catch {
@@ -303,7 +358,8 @@ public struct NearbyClient: Sendable {
         guard let inventory = response.inventory, inventory.id == pairing.deviceID else {
             throw LibraryError("\(pairing.name) sent an unexpected answer.")
         }
-        try library.receive(inventory)
+        // It comes straight from the iPad, so it is the newest, whatever its clock says
+        try library.save(inventory)
     }
 
     private func exchange(_ request: NearbyRequest, with endpoint: NWEndpoint, identity: String, key: SymmetricKey) async throws -> NearbyResponse {
@@ -315,7 +371,7 @@ public struct NearbyClient: Sendable {
             } catch NWError.tls {
                 throw LibraryError(isPairing ? "The iPad did not accept that code." : "The iPad no longer knows this Mac. Pair them again.")
             }
-            try await connection.sendMessage(request)
+            try await connection.sendRequest(request, key: key)
             let response: NearbyResponse = try await connection.receiveMessage()
             if let problem = response.problem { throw LibraryError("\(response.deviceName): \(problem)") }
             return response

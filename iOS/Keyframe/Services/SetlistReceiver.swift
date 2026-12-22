@@ -17,6 +17,7 @@ final class SetlistReceiver {
         /// Differs from the session's own date once the performer saved a change to it.
         var sessionModifiedAt: Date
         var problems: [String]
+        var presetIDs: [UUID]
 
         var id: UUID { sessionID }
     }
@@ -42,11 +43,19 @@ final class SetlistReceiver {
         return state.received.reversed().filter { sessionIDs.contains($0.sessionID) }
     }
 
-    /// A deleted session has none, because this iPad can no longer play it.
+    /// With what the performer did to the sessions since they arrived.
     var receipts: [SetlistReceipt] {
-        let sessionIDs = Set(store.savedSessions.map(\.id))
-        return latest.values.filter { sessionIDs.contains($0.sessionID) }.map(\.receipt)
-            .sorted { $0.receivedAt < $1.receivedAt }
+        latest.values.map { received in
+            var receipt = received.receipt
+            if let saved = store.savedSessions.first(where: { $0.id == received.sessionID }) {
+                let session = saved.id == store.currentSession.id ? store.currentSession : saved
+                receipt.removedPresets = Set(received.presetIDs).subtracting(session.songs.map(\.id)).count
+            } else {
+                receipt.isDeleted = true
+            }
+            return receipt
+        }
+        .sorted { $0.receivedAt < $1.receivedAt }
     }
 
     private var latest: [UUID: Received] {
@@ -142,6 +151,7 @@ final class SetlistReceiver {
         let template = store.currentSession
         let file = packageFile(setlistID: setlist.id, revision: revision)
         let result = try await queue.run {
+            try setlist.validate(songs: package.songs)
             // Chords, fades and notes are not in the session, so keep them for when they can be used
             let songIDs = Set(setlist.items.map(\.songID))
             var source = package
@@ -181,7 +191,8 @@ final class SetlistReceiver {
             receipt: SetlistReceipt(setlistID: setlist.id, revision: revision, receivedAt: now, sessionName: session.name, problems: result.problems),
             sessionID: session.id,
             sessionModifiedAt: session.modifiedAt,
-            problems: result.problems
+            problems: result.problems,
+            presetIDs: session.songs.map(\.id)
         ))
         arrivals.removeAll { $0 == session.name }
         arrivals.append(session.name)

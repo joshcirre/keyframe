@@ -29,6 +29,10 @@ public struct SetlistReceipt: Codable, Equatable, Sendable {
     public var sessionName: String
     /// What the iPad could not set up, such as a plugin that was missing when it arrived.
     public var problems: [String]?
+    /// How many presets the performer removed since it arrived.
+    public var removedPresets: Int?
+    /// The performer deleted the session, and this version will not come back.
+    public var isDeleted: Bool?
 
     public init(setlistID: UUID, revision: String, receivedAt: Date, sessionName: String, problems: [String]? = nil) {
         self.setlistID = setlistID
@@ -40,6 +44,25 @@ public struct SetlistReceipt: Codable, Equatable, Sendable {
 }
 
 extension LibrarySetlist {
+    /// Far more than a show needs, and few enough for an iPad to handle.
+    public static let maximumPresetCount = 2000
+
+    /// An iPad makes a preset for every section, each time the song is in the setlist.
+    public func presetCount(songs: [LibrarySong]) -> Int {
+        let counts = Dictionary(songs.map { ($0.id, max($0.sections?.count ?? 0, 1)) }, uniquingKeysWith: { first, _ in first })
+        return items.reduce(0) { $0 + (counts[$1.songID] ?? 0) }
+    }
+
+    /// Checks a setlist that came from elsewhere, with the songs it uses.
+    public func validate(songs: [LibrarySong]) throws {
+        try validate()
+        let songIDs = Set(items.map(\.songID))
+        for song in songs where songIDs.contains(song.id) { try song.validate() }
+        guard presetCount(songs: songs) <= Self.maximumPresetCount else {
+            throw LibraryError("It has more than \(Self.maximumPresetCount) sections.")
+        }
+    }
+
     /// Changes whenever something that is played or shown changes, in the setlist or its songs.
     public func revision(songs: [LibrarySong]) throws -> String {
         var hash = SHA256()
@@ -93,7 +116,7 @@ extension Library {
         return SetlistPackage(macID: try macID(), macName: macName, songs: songs.items, setlists: setlists.items)
     }
 
-    /// Keeps the newest report of each iPad, whichever way it came.
+    /// Takes a report from iCloud, unless a newer one is here already.
     public func receive(_ device: DeviceInventory) throws {
         if let known = try devices().items.first(where: { $0.id == device.id }), known.publishedAt >= device.publishedAt { return }
         try save(device)
@@ -163,18 +186,41 @@ public struct CloudFolder: Sendable {
             }
             guard file.pathExtension == "json" else { continue }
             do {
-                // Coordinating downloads the file first if it is only in iCloud
-                let data = try coordinate { coordinator, error in
-                    coordinator.coordinate(readingItemAt: file, options: [], error: error) { url in
-                        Result { try Data(contentsOf: url) }
-                    }
-                }
-                contents.items.append(try Library.decode(data))
+                contents.items.append(try Library.decode(try data(of: file)))
             } catch {
                 contents.problems.append("\(folder)/\(file.lastPathComponent): \(Library.describe(error))")
             }
         }
         return contents
+    }
+
+    #if os(macOS)
+    /// Never waits for a download, because every tool reads this first and may be offline.
+    private func data(of file: URL) throws -> Data {
+        let values = try file.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey])
+        // Nil for a file that is not in iCloud
+        if let status = values.ubiquitousItemDownloadingStatus, status != .current {
+            try? FileManager.default.startDownloadingUbiquitousItem(at: file)
+            guard status == .downloaded else { throw LibraryError("still downloading from iCloud") }
+        }
+        return try Self.contents(of: file)
+    }
+    #else
+    private func data(of file: URL) throws -> Data {
+        // Coordinating downloads the file first if it is only in iCloud
+        try coordinate { coordinator, error in
+            coordinator.coordinate(readingItemAt: file, options: [], error: error) { url in
+                Result { try Self.contents(of: url) }
+            }
+        }
+    }
+    #endif
+
+    private static func contents(of file: URL) throws -> Data {
+        guard try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0 <= maximumMessageSize else {
+            throw LibraryError("too large")
+        }
+        return try Data(contentsOf: file)
     }
 
     private func coordinate<Value>(_ body: (NSFileCoordinator, NSErrorPointer) -> Result<Value, Error>?) throws -> Value {

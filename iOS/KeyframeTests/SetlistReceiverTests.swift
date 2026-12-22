@@ -165,12 +165,54 @@ final class SetlistReceiverTests: XCTestCase {
         XCTAssertEqual(store.savedSessions.map { $0.songs[0].bpm }, [68, 80])
     }
 
-    func testDeletedSessionHasNoReceiptAndDoesNotComeBack() async throws {
+    func testRemovedPresetsAreReported() async throws {
+        song.sections = ["Verse", "Chorus", "Bridge"].map { SongSection(name: $0) }
+        try await receive()
+        XCTAssertEqual(receiver.receipts.map(\.removedPresets), [0])
+        store.savedSessions[0].songs.removeFirst()
+        XCTAssertEqual(receiver.receipts.map(\.removedPresets), [1])
+
+        // Also while it is open and not saved yet
+        store.loadSession(store.savedSessions[0])
+        store.currentSession.songs.removeAll()
+        XCTAssertEqual(receiver.receipts.map(\.removedPresets), [3])
+        XCTAssertEqual(receiver.receipts.first?.revision, try setlist.revision(songs: [song]))
+    }
+
+    func testSetlistThatIsTooLargeOrNotValidIsRefused() async throws {
+        song.sections = (0..<200).map { SongSection(name: "\($0)") }
+        setlist.items = Array(repeating: SetlistItem(songID: song.id), count: 11)
+        await assertRefused("more than 2000")
+        setlist.items = [SetlistItem(songID: song.id, bpm: 9000)]
+        await assertRefused("BPM")
+        setlist.items = [SetlistItem(songID: song.id)]
+        try await receive()
+        XCTAssertEqual(store.savedSessions.count, 1)
+    }
+
+    private func assertRefused(_ text: String, line: UInt = #line) async {
+        do {
+            try await receive()
+            XCTFail("Did not throw", line: line)
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains(text), error.localizedDescription, line: line)
+        }
+        XCTAssertEqual(store.savedSessions, [], line: line)
+        XCTAssertEqual(receiver.receipts, [], line: line)
+    }
+
+    func testDeletedSessionIsReportedAndDoesNotComeBack() async throws {
         try await receive()
         store.deleteSession(store.savedSessions[0])
         try await receive()
         XCTAssertEqual(store.savedSessions, [])
-        XCTAssertEqual(receiver.receipts, [])
+        XCTAssertEqual(receiver.receipts.map(\.isDeleted), [true])
+
+        // What check_setlist tells an agent to do
+        setlist.notes = "Again"
+        try await receive()
+        XCTAssertEqual(store.savedSessions.map(\.name), ["Sunday"])
+        XCTAssertEqual(receiver.receipts.map(\.isDeleted), [nil])
     }
 
     func testSetlistDeletedOnTheMacStays() async throws {

@@ -18,8 +18,17 @@ public struct Tool {
         try schema.check(arguments)
         // null means the same as leaving a field out, except when it clears a saved value
         CloudFolder.standard?.collectDevices(for: library)
-        let result = effect == .reads || effect == .syncs ? try run(library, arguments) : try library.locked { try run(library, arguments) }
-        if effect == .writes || effect == .deletes { CloudFolder.standard?.sendSetlists(of: library) }
+        let result: Any
+        switch effect {
+        case .reads, .syncs: result = try run(library, arguments)
+        case .writes, .deletes:
+            result = try library.locked {
+                let result = try run(library, arguments)
+                // Still locked, so that another process cannot send an older version after this one
+                CloudFolder.standard?.sendSetlists(of: library)
+                return result
+            }
+        }
         let data = try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
         return String(decoding: data, as: UTF8.self)
     }
@@ -44,10 +53,10 @@ private let songFields: [Schema.Field] = [
     .optional("links", .array(.string("A link"), "Where the details came from, such as the song in Planning Center")),
     .optional("elements", .array(.object([
         .required("name", .string("Unique in this song, such as Warm pad")),
-        .optional("plugin", .string("Plugin id from list_plugins. Give a plugin or a channel.")),
+        .optional("plugin", .string("Plugin id from list_plugins. Give a plugin or a channel, not both.")),
         .optional("channel", .string("Name of an existing iPad channel from get_ipad, to reuse its sound")),
         .optional("bloomPart", .choice(BloomPart.allCases.map(\.rawValue), "The part Bloom plays on it. Leave out if the performer plays it."))
-    ], ""), "The sounds this song uses. Replaces the whole list.")),
+    ], ""), "The sounds this song uses. Replaces the whole list. In a song with elements, every instrument channel that none of them uses is silent, so also list what the performer plays, such as their piano. Audio inputs stay on.")),
     .optional("sections", .array(.object([
         .required("name", .string("Such as Verse 1")),
         .optional("chords", .array(.string("One chord, such as G, F#m7 or C/E"), "The progression, in order. A chord held for two bars can be listed twice.")),
@@ -223,22 +232,15 @@ extension Tool {
                 "id": device.id.uuidString,
                 "name": device.name,
                 "publishedAt": device.publishedAt.formatted(.iso8601),
-                "receivedSetlists": (device.receipts ?? []).map { ["setlist": $0.setlistID.uuidString, "session": $0.sessionName, "receivedAt": $0.receivedAt.formatted(.iso8601)] },
-                "channels": device.channels.map { ["name": $0.name, "plugins": $0.plugins.map { ["id": $0, "name": names[$0] ?? "Not installed"] }] as JSONObject }
+                "receivedSetlists": (device.receipts ?? []).filter { $0.isDeleted != true }.map { ["setlist": $0.setlistID.uuidString, "session": $0.sessionName, "receivedAt": $0.receivedAt.formatted(.iso8601)] },
+                "channels": device.channels.map { ["name": $0.name, "kind": $0.kind?.rawValue ?? "unknown", "plugins": $0.plugins.map { ["id": $0, "name": names[$0] ?? "Not installed"] }] as JSONObject }
             ]
         },
 
         Tool(name: "sync_ipad", summary: "Sends every setlist and gets the plugin list, over iCloud and to paired iPads nearby. For nearby, Keyframe must be open on the iPad.", effect: .syncs, fields: []) { library, _ in
             var result: JSONObject = [:]
-            if let cloud = CloudFolder.standard {
-                try cloud.send(library.package(macName: macName))
-                let devices = try cloud.devices()
-                for device in devices.items { try library.receive(device) }
-                result["icloud"] = "Setlists are in iCloud. The iPad gets them the next time Keyframe is open with internet."
-                if !devices.problems.isEmpty { result["icloudProblems"] = devices.problems }
-            } else {
-                result["icloud"] = "Not set up. Open Keyframe on an iPad with the same Apple account, with iCloud Drive on."
-            }
+            // Fails here if a file cannot be read, because then nothing can be sent either way
+            _ = try library.package(macName: macName)
 
             let pairings = PairingStore.standard(for: library)
             if try pairings.all().isEmpty {
@@ -250,6 +252,21 @@ extension Tool {
                 } catch {
                     result["nearby"] = "Failed: \(error.localizedDescription)"
                 }
+            }
+
+            // Last, because it can be slow or fail without internet
+            if let cloud = CloudFolder.standard {
+                do {
+                    try library.locked { try cloud.send(library.package(macName: macName)) }
+                    let devices = try cloud.devices()
+                    for device in devices.items { try library.receive(device) }
+                    result["icloud"] = "Setlists are in iCloud. The iPad gets them the next time Keyframe is open with internet."
+                    if !devices.problems.isEmpty { result["icloudProblems"] = devices.problems }
+                } catch {
+                    result["icloud"] = "Failed: \(error.localizedDescription)"
+                }
+            } else {
+                result["icloud"] = "Not set up. Open Keyframe on an iPad with the same Apple account, with iCloud Drive on."
             }
             return result
         },

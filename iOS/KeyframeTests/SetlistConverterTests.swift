@@ -183,6 +183,18 @@ final class SetlistConverterTests: XCTestCase {
         }
     }
 
+    func testChannelWithoutTheRightSoundIsReported() throws {
+        var template = template
+        template.channels.append(ChannelConfiguration(name: "Empty"))
+        func problems(_ element: KeyframeKit.Element) throws -> [String] {
+            convert([try song(elements: [element])], template: template).problems
+        }
+        XCTAssertEqual(try problems(Element(name: "A", plugin: "aumu/keys/Test", channel: "Keys")), [])
+        XCTAssertEqual(try problems(Element(name: "A", channel: "Guitar")), [], "An input has no instrument")
+        XCTAssertTrue(try problems(Element(name: "A", plugin: pad.id, channel: "Keys")).first?.contains("does not have the plugin") == true)
+        XCTAssertTrue(try problems(Element(name: "A", channel: "Empty")).first?.contains("no instrument") == true)
+    }
+
     func testElementsOnOneChannelUseTheLouderLevel() throws {
         let song = try song(
             elements: [Element(name: "Soft", channel: "Keys"), Element(name: "Loud", channel: "Keys")],

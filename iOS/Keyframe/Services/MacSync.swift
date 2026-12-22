@@ -179,7 +179,11 @@ final class MacSync {
             publishedAt: Date(),
             plugins: plugins,
             channels: store.currentSession.channels.map { channel in
-                .init(id: channel.id, name: channel.name, plugins: ([channel.instrument].compactMap { $0 } + channel.effects).map(\.inventoryID))
+                .init(
+                    id: channel.id, name: channel.name,
+                    plugins: ([channel.instrument].compactMap { $0 } + channel.effects).map(\.inventoryID),
+                    kind: channel.kind == .instrument ? .instrument : .audioInput
+                )
             },
             receipts: receiver.receipts
         )

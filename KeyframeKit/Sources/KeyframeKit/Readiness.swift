@@ -14,6 +14,7 @@ public struct Readiness: Codable, Equatable {
         case notReceived = "not received"
         case outdated = "has an older version"
         case upToDate = "up to date"
+        case deleted = "was deleted there"
     }
 
     /// The iPad has the latest version, and every song will work.
@@ -24,12 +25,17 @@ public struct Readiness: Codable, Equatable {
     public var sessionName: String?
     public var summary: String
     public var problems: [String]
+    /// It can be played, but something may not be as expected.
+    public var warnings: [String]
     public var songs: [SongReport]
 
     public init(_ setlist: LibrarySetlist, songs: [LibrarySong], device: DeviceInventory?, now: Date = Date()) {
         var problems: [String] = []
         if setlist.items.isEmpty {
             problems.append("The setlist has no songs.")
+        }
+        if setlist.presetCount(songs: songs) > LibrarySetlist.maximumPresetCount {
+            problems.append("The setlist has more than \(LibrarySetlist.maximumPresetCount) sections, so an iPad does not take it.")
         }
         if let device {
             let days = Int(now.timeIntervalSince(device.publishedAt) / 86400)
@@ -49,7 +55,10 @@ public struct Readiness: Codable, Equatable {
 
         let ready = reports.filter(\.problems.isEmpty).count
         let receipt = device?.receipts?.first { $0.setlistID == setlist.id }
-        if let receipt {
+        if receipt?.isDeleted == true {
+            delivery = .deleted
+            problems.append("Its session was deleted on the iPad. To send it again, change something in the setlist, such as its notes.")
+        } else if let receipt {
             delivery = receipt.revision == (try? setlist.revision(songs: songs)) ? .upToDate : .outdated
         } else {
             delivery = .notReceived
@@ -57,9 +66,21 @@ public struct Readiness: Codable, Equatable {
         sessionName = receipt?.sessionName
         if delivery == .upToDate { problems += (receipt?.problems ?? []).map { "On the iPad: \($0)" } }
         self.problems = problems
+        if let count = receipt?.removedPresets, count > 0 {
+            warnings = ["\(count) of its presets \(count == 1 ? "was" : "were") removed on the iPad since it arrived."]
+        } else {
+            warnings = []
+        }
         self.songs = reports
         isReady = problems.isEmpty && ready == reports.count && delivery == .upToDate
         summary = "\(ready) of \(reports.count) songs ready. iPad: \(delivery.rawValue)."
+    }
+
+    private static func hasNoInstrument(_ channel: DeviceInventory.Channel, on device: DeviceInventory) -> Bool {
+        guard channel.kind == .instrument else { return false }
+        guard let first = channel.plugins.first else { return true }
+        // Only effects
+        return device.plugins.first { $0.id == first }?.kind == .effect
     }
 
     private static func check(_ song: LibrarySong, item: SetlistItem, device: DeviceInventory?) -> SongReport {
@@ -83,7 +104,22 @@ public struct Readiness: Codable, Equatable {
                 if matches.count != 1 {
                     let reason = matches.isEmpty ? "does not exist" : "is the name of \(matches.count) channels"
                     problems.append("\"\(element.name)\" uses the channel \"\(channel)\", which \(reason) on \(device.name).")
+                } else if let plugin = element.plugin, !matches[0].plugins.contains(plugin) {
+                    problems.append("\"\(element.name)\" uses the channel \"\(channel)\", but \(plugin) is not on that channel. Give only the plugin or only the channel.")
+                } else if hasNoInstrument(matches[0], on: device) {
+                    problems.append("\"\(element.name)\" uses the channel \"\(channel)\", which has no instrument on \(device.name).")
                 }
+            }
+        }
+        if let device, !elements.isEmpty {
+            let silent = device.channels.filter { channel in
+                channel.kind == .instrument && !elements.contains { element in
+                    if let name = element.channel { return name.caseInsensitiveCompare(channel.name) == .orderedSame }
+                    return element.plugin != nil && element.plugin == channel.plugins.first
+                }
+            }
+            if !silent.isEmpty {
+                warnings.append("Silent in this song, because it has elements and none of them uses: \(silent.map(\.name).joined(separator: ", ")).")
             }
         }
 

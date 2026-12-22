@@ -198,11 +198,19 @@ public struct DeviceInventory: Codable, Equatable, Identifiable, Sendable {
         public var name: String
         /// Plugin ids, instrument first.
         public var plugins: [String]
+        public var kind: Kind?
 
-        public init(id: UUID, name: String, plugins: [String]) {
+        public enum Kind: String, Codable, Sendable {
+            case instrument
+            /// Such as a guitar or a microphone
+            case audioInput
+        }
+
+        public init(id: UUID, name: String, plugins: [String], kind: Kind? = nil) {
             self.id = id
             self.name = name
             self.plugins = plugins
+            self.kind = kind
         }
     }
 
