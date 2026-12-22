@@ -48,6 +48,8 @@ struct PerformanceView: View {
     @State private var sessionStore = SessionStore.shared
     @State private var pluginManager = AUv3HostManager.shared
     @State private var remoteHost = KeyframeRemoteHost.shared
+    @State private var coordinator = PerformanceCoordinator.shared
+    @Environment(\.scenePhase) private var scenePhase
     
     @State private var viewMode: ViewMode = .perform
     @State private var selectedChannelIndex: Int?
@@ -58,19 +60,22 @@ struct PerformanceView: View {
     @State private var isChannelsLocked = false
     @State private var showingAIGenerator = false
     @State private var midiPluginPresentation: MIDIPluginPresentation?
-    @State private var isInitializing = true
+    @State private var wasIdleTimerDisabled = false
     @AppStorage("performModeSplitRatio") private var splitRatio: Double = 0.6  // Presets take 60% by default
     @AppStorage("isPresetsOnlyMode") private var isPresetsOnlyMode = false  // Hide faders, show only presets
-    @AppStorage("performFreeModeEnabled") private var isFreeModeEnabled = false
-    @AppStorage("performFreeModeRootNote") private var freeModeRootNote = 0
-    
+
+    private var isFreeModeEnabled: Bool { coordinator.isFreeModeEnabled }
+    private var freeModeRootNote: Int { coordinator.freeModeRootNote }
+
     var body: some View {
         ZStack {
             TEColors.cream.ignoresSafeArea()
 
-            if isInitializing || audioEngine.isRestoringPlugins {
+            if !coordinator.isReady || audioEngine.isRestoringPlugins {
                 // Loading screen
-                LoadingScreen(progress: audioEngine.restorationProgress)
+                LoadingScreen(progress: audioEngine.restorationProgress) {
+                    audioEngine.skipRemainingPlugins()
+                }
             } else if viewMode == .perform {
                 // Fullscreen perform mode - no header, no status bar
                 performModeContent
@@ -100,15 +105,30 @@ struct PerformanceView: View {
                     // Edit mode content
                     editModeContent
 
+                    EngineStoppedBanner(audioEngine: audioEngine)
+
                     // Status Bar (only in edit mode)
                     PerformanceStatusBar(audioEngine: audioEngine, midiEngine: midiEngine, remoteHost: remoteHost, bpm: midiEngine.currentBPM)
                 }
             }
         }
         .preferredColorScheme(.light)
-        .onAppear { setupEngines() }
+        .onAppear {
+            // The iPad must not lock while someone plays without touching it
+            wasIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
+            UIApplication.shared.isIdleTimerDisabled = true
+            setupEngines()
+        }
         .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = wasIdleTimerDisabled
             remoteHost.stopAdvertising()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .background: coordinator.saveForBackground()
+            case .active: audioEngine.recoverIfNeeded()
+            default: break
+            }
         }
         .sheet(isPresented: $showingChannelDetail) {
             if let index = selectedChannelIndex,
@@ -258,7 +278,7 @@ struct PerformanceView: View {
     private var freeModePanel: some View {
         HStack(spacing: 6) {
             Button {
-                toggleFreeMode()
+                coordinator.toggleFreeMode()
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: isFreeModeEnabled ? "waveform.path" : "waveform.path.badge.minus")
@@ -275,7 +295,7 @@ struct PerformanceView: View {
 
             HStack(spacing: 0) {
                 Button {
-                    shiftFreeModeKey(-1)
+                    coordinator.shiftFreeModeKey(-1)
                 } label: {
                     Image(systemName: "minus")
                         .font(.system(size: 10, weight: .bold))
@@ -296,7 +316,7 @@ struct PerformanceView: View {
                 .background(TEColors.warmWhite)
 
                 Button {
-                    shiftFreeModeKey(1)
+                    coordinator.shiftFreeModeKey(1)
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 10, weight: .bold))
@@ -329,7 +349,7 @@ struct PerformanceView: View {
                     onEditSong: { _ in },
                     onAddSong: { }
                 )
-                .padding(.top, 44)  // Room for control buttons overlay
+                .padding(.top, 60)  // Room for control buttons overlay
                 .frame(width: geometry.size.width * CGFloat(splitRatio))
                 .background(TEColors.cream)
 
@@ -358,6 +378,8 @@ struct PerformanceView: View {
                 }
             }
 
+            EngineStoppedBanner(audioEngine: audioEngine)
+
             // Minimal status bar
             MinimalStatusBar(audioEngine: audioEngine, midiEngine: midiEngine, remoteHost: remoteHost, bpm: midiEngine.currentBPM)
         }
@@ -377,8 +399,10 @@ struct PerformanceView: View {
                 onEditSong: { _ in },
                 onAddSong: { }
             )
-            .padding(.top, 44)  // Room for control buttons overlay
+            .padding(.top, 60)  // Room for control buttons overlay
             .background(TEColors.cream)
+
+            EngineStoppedBanner(audioEngine: audioEngine)
 
             // Minimal status bar
             MinimalStatusBar(audioEngine: audioEngine, midiEngine: midiEngine, remoteHost: remoteHost, bpm: midiEngine.currentBPM)
@@ -388,7 +412,22 @@ struct PerformanceView: View {
     // MARK: - Perform Mode Buttons (top-right overlay)
 
     private var performModeButtons: some View {
-        HStack(spacing: 6) {
+        HStack(alignment: .top, spacing: 6) {
+            // Panic - All Notes Off
+            Button {
+                midiEngine.panicAllNotesOff()
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            } label: {
+                Text("PANIC")
+                    .font(TEFonts.mono(11, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 64, height: 44)
+                    .background(TEColors.red)
+                    .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
+            }
+            .accessibilityLabel("Panic, all notes off")
+            .padding(.trailing, 6)
+
             // Presets-only toggle
             Button {
                 withAnimation(.easeOut(duration: 0.15)) {
@@ -503,288 +542,29 @@ struct PerformanceView: View {
     // MARK: - Setup
 
     private func setupEngines() {
-        midiEngine.setAudioEngine(audioEngine)
-        midiEngine.onPluginVisibilityRequested = { [weak audioEngine, weak sessionStore] channelId, pluginId, isVisible in
+        midiEngine.onPluginVisibilityRequested = { [weak audioEngine] channelId, pluginId, isVisible in
             guard isVisible else {
                 midiPluginPresentation = nil
                 return
             }
-            guard let audioEngine, let sessionStore,
-                  let channelIndex = sessionStore.currentSession.channels.firstIndex(where: { $0.id == channelId }),
-                  audioEngine.channelStrips.indices.contains(channelIndex),
-                  let effectIndex = sessionStore.currentSession.channels[channelIndex].effects.firstIndex(where: { $0.id == pluginId }) else { return }
+            guard let channel = audioEngine?.channel(id: channelId),
+                  let effectIndex = channel.effectSlots.firstIndex(where: { $0.id == pluginId }) else { return }
 
-            audioEngine.channelStrips[channelIndex].getEffectViewController(at: effectIndex) { viewController in
+            channel.getEffectViewController(at: effectIndex) { viewController in
                 if let viewController {
                     midiPluginPresentation = MIDIPluginPresentation(viewController: viewController)
                 }
             }
         }
-        configureRemoteHost()
-
-        // Initialize currentBPM from active song if it has one
-        if let activeSong = sessionStore.currentSession.activeSong, let bpm = activeSong.bpm {
-            midiEngine.currentBPM = bpm
-        }
-
-        // Restore instruments and effects from saved session
-        audioEngine.restorePlugins(from: sessionStore.currentSession.channels) { [weak audioEngine, weak sessionStore] in
-            guard let audioEngine = audioEngine,
-                  let sessionStore = sessionStore else { return }
-
-            DispatchQueue.main.async {
-                // Sync MIDI settings AFTER channel strips are created
-                // This ensures midiSourceName, midiChannel, etc. are applied
-                self.syncChannelConfigs()
-
-                if let activeSong = sessionStore.currentSession.activeSong {
-                    self.applyPerformanceSong(activeSong)
-                }
-
-                // Start the audio engine after plugins are loaded
-                audioEngine.start()
-                self.isInitializing = false
-                self.remoteHost.broadcastState()
-            }
-        }
-
-        // If no plugins to restore, the completion is called immediately
-        // but we also need to handle the case where there are no saved plugins
-        if sessionStore.currentSession.channels.allSatisfy({ $0.instrument == nil && $0.effects.isEmpty }) {
-            if let activeSong = sessionStore.currentSession.activeSong {
-                applyPerformanceSong(activeSong)
-            }
-            audioEngine.start()
-            isInitializing = false
-            remoteHost.broadcastState()
-        }
-
-        // Set up MIDI song trigger callback
-        midiEngine.onSongTrigger = { [weak sessionStore, weak midiEngine, weak audioEngine] (note: Int, channel: Int, sourceName: String?) -> Bool in
-            guard let sessionStore = sessionStore,
-                  let midiEngine = midiEngine,
-                  let audioEngine = audioEngine else { return false }
-
-            // Find a song that matches this note trigger
-            for song in sessionStore.currentSession.songs {
-                if let triggerNote = song.triggerNote, triggerNote == note {
-                    // Check channel if specified (nil = any channel)
-                    let channelMatches = song.triggerChannel == nil || song.triggerChannel == channel
-                    // Check source if specified (nil = any source)
-                    let sourceMatches = song.triggerSourceName == nil || song.triggerSourceName == sourceName
-
-                    if channelMatches && sourceMatches {
-                        DispatchQueue.main.async {
-                            #if os(iOS)
-                            let generator = UIImpactFeedbackGenerator(style: .medium)
-                            generator.impactOccurred()
-                            #endif
-
-                            sessionStore.setActiveSong(song)
-                            self.applyPerformanceSong(song)
-                            audioEngine.applyChannelStates(song.channelStates, configs: sessionStore.currentSession.channels)
-
-                            // Set tempo for hosted plugins
-                            if let bpm = song.bpm {
-                                audioEngine.setTempo(Double(bpm))
-                                // Send tap tempo to external devices (e.g., Helix)
-                                midiEngine.sendTapTempo(bpm: bpm)
-                            }
-
-                            // Send external MIDI messages
-                            if !song.externalMIDIMessages.isEmpty {
-                                midiEngine.sendExternalMIDIMessages(song.externalMIDIMessages)
-                            }
-                        }
-                        return true
-                    }
-                }
-            }
-            return false
-        }
-
-        // Set up MIDI fader control callback
-        midiEngine.onVolumeNoteControl = { [weak sessionStore, weak audioEngine] (note: Int, velocity: Int, channel: Int, sourceName: String?) in
-            guard let sessionStore = sessionStore,
-                  let audioEngine = audioEngine else { return }
-
-            for (index, config) in sessionStore.currentSession.channels.enumerated() {
-                if let controlNote = config.controlNote, controlNote == note {
-                    let channelMatches = config.controlChannel == nil || config.controlChannel == channel
-                    let sourceMatches = config.controlSourceName == nil || config.controlSourceName == sourceName
-
-                    if channelMatches && sourceMatches {
-                        let volume = Float(velocity) / 127.0
-
-                        DispatchQueue.main.async {
-                            if index < audioEngine.channelStrips.count {
-                                audioEngine.channelStrips[index].volume = volume
-                                sessionStore.currentSession.channels[index].volume = volume
-                                sessionStore.saveCurrentSession()
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        midiEngine.onFaderControl = { [weak sessionStore, weak audioEngine] (cc: Int, value: Int, channel: Int, sourceName: String?) in
-            guard let sessionStore = sessionStore,
-                  let audioEngine = audioEngine else { return }
-
-            // Find channels that have this CC mapped for fader control
-            for (index, config) in sessionStore.currentSession.channels.enumerated() {
-                if let controlCC = config.controlCC, controlCC == cc {
-                    // Check channel if specified (nil = any channel)
-                    let channelMatches = config.controlChannel == nil || config.controlChannel == channel
-                    // Check source if specified (nil = any source)
-                    let sourceMatches = config.controlSourceName == nil || config.controlSourceName == sourceName
-
-                    if channelMatches && sourceMatches {
-                        // Convert CC value (0-127) to volume (0.0-1.0)
-                        let volume = Float(value) / 127.0
-
-                        DispatchQueue.main.async {
-                            if index < audioEngine.channelStrips.count {
-                                audioEngine.channelStrips[index].volume = volume
-                                // Also update the config to keep in sync
-                                sessionStore.currentSession.channels[index].volume = volume
-                                sessionStore.saveCurrentSession()
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func configureRemoteHost() {
-        remoteHost.onPresetSelected = { [weak sessionStore, weak audioEngine, weak midiEngine] index in
-            guard let sessionStore,
-                  let audioEngine,
-                  let midiEngine,
-                  sessionStore.currentSession.songs.indices.contains(index) else {
-                return
-            }
-
-            let song = sessionStore.currentSession.songs[index]
-            DispatchQueue.main.async {
-                let generator = UIImpactFeedbackGenerator(style: .medium)
-                generator.impactOccurred()
-
-                sessionStore.setActiveSong(song)
-                self.applyPerformanceSong(song)
-                audioEngine.applyChannelStates(song.channelStates, configs: sessionStore.currentSession.channels)
-
-                if let bpm = song.bpm {
-                    midiEngine.currentBPM = bpm
-                    audioEngine.setTempo(Double(bpm))
-                    midiEngine.sendTapTempo(bpm: bpm)
-                }
-
-                if !song.externalMIDIMessages.isEmpty {
-                    midiEngine.sendExternalMIDIMessages(song.externalMIDIMessages)
-                }
-
-                self.remoteHost.broadcastState()
-            }
-        }
-
-        remoteHost.onMasterVolumeChanged = { [weak audioEngine] volume in
-            guard let audioEngine else { return }
-            let clampedVolume = min(max(volume, 0), 1)
-
-            DispatchQueue.main.async {
-                audioEngine.masterVolume = clampedVolume
-            }
-        }
-
-        remoteHost.onChannelVolumeChanged = { [weak sessionStore, weak audioEngine] channelID, volume in
-            guard let sessionStore, let audioEngine,
-                  let index = sessionStore.currentSession.channels.firstIndex(where: { $0.id == channelID }),
-                  audioEngine.channelStrips.indices.contains(index) else { return }
-            audioEngine.channelStrips[index].volume = min(max(volume, 0), 1)
-        }
-
-        remoteHost.onChannelPanChanged = { [weak sessionStore, weak audioEngine] channelID, pan in
-            guard let sessionStore, let audioEngine,
-                  let index = sessionStore.currentSession.channels.firstIndex(where: { $0.id == channelID }),
-                  audioEngine.channelStrips.indices.contains(index) else { return }
-            audioEngine.channelStrips[index].pan = min(max(pan, -1), 1)
-        }
-
-        remoteHost.onChannelMuteChanged = { [weak sessionStore, weak audioEngine] channelID, isMuted in
-            guard let sessionStore, let audioEngine,
-                  let index = sessionStore.currentSession.channels.firstIndex(where: { $0.id == channelID }),
-                  audioEngine.channelStrips.indices.contains(index) else { return }
-            audioEngine.channelStrips[index].isMuted = isMuted
-        }
-
-        audioEngine.onMasterVolumeChanged = { [weak sessionStore, weak remoteHost] volume in
-            guard let sessionStore, let remoteHost else { return }
-            sessionStore.currentSession.masterVolume = volume
-            sessionStore.saveCurrentSession()
-            remoteHost.broadcastMasterVolume(volume)
-        }
-
-        audioEngine.masterVolume = sessionStore.currentSession.masterVolume
+        coordinator.launchIfNeeded()
         remoteHost.startAdvertising()
     }
 
-    private func syncChannelConfigs() {
-        print("🔄 syncChannelConfigs: Syncing \(sessionStore.currentSession.channels.count) configs to \(audioEngine.channelStrips.count) strips")
-        audioEngine.setAudioInputEnabled(sessionStore.currentSession.channels.contains { $0.kind == .audioInput })
-        for (index, config) in sessionStore.currentSession.channels.enumerated() {
-            if index < audioEngine.channelStrips.count {
-                let strip = audioEngine.channelStrips[index]
-                let inputDisplay = config.midiSourceName == "__none__" ? "NONE" : (config.midiSourceName ?? "ALL")
-                print("  Channel \(index): input='\(inputDisplay)' midiCh=\(config.midiChannel)")
-                if config.kind == .audioInput {
-                    if let portUID = config.audioInputPortUID {
-                        audioEngine.setPreferredAudioInput(portUID: portUID)
-                    }
-                    if strip.kind != .audioInput {
-                        strip.useAudioInput(audioEngine.inputNode)
-                    }
-                } else if strip.kind != .instrument {
-                    strip.useInstrumentSource()
-                }
-                strip.audioOutputPairIndex = config.audioOutputPairIndex
-                strip.midiChannel = config.midiChannel
-                strip.midiSourceName = config.midiSourceName
-                strip.scaleFilterEnabled = config.scaleFilterEnabled
-                strip.isChordPadTarget = config.isChordPadTarget
-                strip.isSingleNoteTarget = config.isSingleNoteTarget
-                strip.octaveTranspose = config.octaveTranspose
-                strip.volume = config.volume
-                strip.pan = config.pan
-                strip.isMuted = config.isMuted
-                strip.ccParameterMappings = config.ccParameterMappings
-                strip.rebuildCCParamCache()
-                configureMixerSync(for: strip, channelID: config.id)
-            }
-        }
-    }
-
-    private func configureMixerSync(for strip: ChannelStrip, channelID: UUID) {
-        strip.onMixerStateChanged = { [weak strip, weak sessionStore, weak remoteHost] in
-            guard let strip, let sessionStore, let remoteHost,
-                  let index = sessionStore.currentSession.channels.firstIndex(where: { $0.id == channelID }) else {
-                return
-            }
-
-            sessionStore.currentSession.channels[index].volume = strip.volume
-            sessionStore.currentSession.channels[index].pan = strip.pan
-            sessionStore.currentSession.channels[index].isMuted = strip.isMuted
-            sessionStore.saveCurrentSession()
-            remoteHost.broadcastChannelState()
-        }
-    }
-
     private func addChannel(kind: ChannelKind) {
-        if audioEngine.addChannel(kind: kind) != nil {
+        if let strip = audioEngine.addChannel(kind: kind) {
             let channelNumber = audioEngine.channelStrips.count
             let newConfig = ChannelConfiguration(
+                id: strip.id,
                 kind: kind,
                 name: kind == .audioInput ? "AUD \(channelNumber)" : "CH \(channelNumber)",
                 midiSourceName: kind == .audioInput ? "__none__" : "__none__",
@@ -795,8 +575,7 @@ struct PerformanceView: View {
             )
             sessionStore.currentSession.channels.append(newConfig)
             sessionStore.saveCurrentSession()
-            // Re-sync all channel configs to ensure existing settings aren't lost
-            syncChannelConfigs()
+            strip.apply(newConfig)
             remoteHost.broadcastState()
             // Debug: Log state after adding channel
             logChannelState("After adding \(kind.displayName) channel")
@@ -826,107 +605,13 @@ struct PerformanceView: View {
         let generator = UIImpactFeedbackGenerator(style: .medium)
         generator.impactOccurred()
 
-        sessionStore.setActiveSong(song)
-        if isFreeModeEnabled {
-            isFreeModeEnabled = false
-        }
-        applyPerformanceSong(song)
-        audioEngine.applyChannelStates(song.channelStates, configs: sessionStore.currentSession.channels)
-
-        // Set tempo for hosted plugins (arpeggiators, tempo-synced effects, etc.)
-        if let bpm = song.bpm {
-            midiEngine.currentBPM = bpm
-            audioEngine.setTempo(Double(bpm))
-            // Send tap tempo to external devices (e.g., Helix)
-            midiEngine.sendTapTempo(bpm: bpm)
-        }
-
-        // Send external MIDI messages (does NOT affect internal app state)
-        if !song.externalMIDIMessages.isEmpty {
-            midiEngine.sendExternalMIDIMessages(song.externalMIDIMessages)
-        }
-
-        if let activeIndex = sessionStore.currentSession.songs.firstIndex(where: { $0.id == song.id }) {
-            remoteHost.broadcastActivePreset(activeIndex)
-        } else {
-            remoteHost.broadcastState()
-        }
-    }
-
-    private func convertToLegacySong(_ song: PerformanceSong) -> Song {
-        Song(
-            name: song.name,
-            rootNote: song.rootNote,
-            scaleType: song.scaleType,
-            filterMode: song.filterMode,
-            transposeEnabled: song.transposeEnabled,
-            transposeBaseNote: song.transposeBaseNote,
-            preset: MIDIPreset.empty,
-            bpm: song.bpm
-        )
+        coordinator.activateSong(song)
     }
 
     private var freeModeKeyDisplay: String {
         NoteName(rawValue: freeModeRootNote)?.displayName.uppercased() ?? "?"
     }
 
-    private func toggleFreeMode() {
-        if isFreeModeEnabled {
-            if midiEngine.hasActiveNoteState {
-                midiEngine.panicAllNotesOff()
-            }
-            isFreeModeEnabled = false
-            if let activeSong = sessionStore.currentSession.activeSong {
-                applyPerformanceSong(activeSong)
-            }
-        } else {
-            if let activeSong = sessionStore.currentSession.activeSong {
-                freeModeRootNote = activeSong.rootNote
-                if midiEngine.hasActiveNoteState {
-                    midiEngine.panicAllNotesOff()
-                }
-                applyPerformanceSong(activeSong)
-            }
-            isFreeModeEnabled = true
-            if let activeSong = sessionStore.currentSession.activeSong {
-                applyFreeModeOverride(using: activeSong)
-            }
-        }
-    }
-
-    private func shiftFreeModeKey(_ delta: Int) {
-        freeModeRootNote = (freeModeRootNote + delta + 12) % 12
-        guard let activeSong = sessionStore.currentSession.activeSong else { return }
-        if midiEngine.hasActiveNoteState {
-            midiEngine.panicAllNotesOff()
-        }
-        applyFreeModeOverride(using: activeSong)
-    }
-
-    private func applyPerformanceSong(_ song: PerformanceSong) {
-        midiEngine.applySongSettings(convertToLegacySong(song))
-        midiEngine.chordPadPerformanceMode = song.chordPadPerformanceMode
-        midiEngine.chordPadNoteCount = song.chordPadNoteCount
-        midiEngine.chordPadStrumIntervalMs = song.chordPadStrumIntervalMs
-        midiEngine.chordPadArpPattern = song.chordPadArpPattern
-        midiEngine.chordPadArpRate = song.chordPadArpRate
-        applyFreeModeOverride(using: song)
-
-        if let bpm = song.bpm {
-            midiEngine.currentBPM = bpm
-            audioEngine.setTempo(Double(bpm))
-        }
-    }
-
-    private func applyFreeModeOverride(using song: PerformanceSong) {
-        guard isFreeModeEnabled else { return }
-        midiEngine.currentRootNote = freeModeRootNote
-        midiEngine.currentChordRootNote = freeModeRootNote
-        midiEngine.currentScaleType = song.scaleType
-        midiEngine.filterMode = .off
-        midiEngine.currentTransposeSemitones = 0
-    }
-    
     private func deleteChannel(at index: Int) {
         showingChannelDetail = false
         selectedChannelIndex = nil
@@ -983,21 +668,9 @@ struct PerformanceView: View {
                             if oldValue.audioInputPortUID != newValue.audioInputPortUID {
                                 audioEngine.setPreferredAudioInput(portUID: newValue.audioInputPortUID)
                             }
-                            if strip.kind != .audioInput {
-                                strip.useAudioInput(audioEngine.inputNode)
-                            }
-                        } else if strip.kind != .instrument {
-                            strip.useInstrumentSource()
                         }
-                        strip.audioOutputPairIndex = newValue.audioOutputPairIndex
-                        strip.midiChannel = newValue.midiChannel
-                        strip.midiSourceName = newValue.midiSourceName
-                        strip.scaleFilterEnabled = newValue.scaleFilterEnabled
-                        strip.isChordPadTarget = newValue.isChordPadTarget
-                        strip.isSingleNoteTarget = newValue.isSingleNoteTarget
-                        strip.octaveTranspose = newValue.octaveTranspose
-                        strip.ccParameterMappings = newValue.ccParameterMappings
-                        strip.rebuildCCParamCache()
+                        audioEngine.setKind(newValue.kind, for: strip)
+                        strip.applyRouting(newValue)
                     }
                 }
             }
@@ -1086,6 +759,9 @@ struct PerformChannelStrip: View {
                 .padding(.vertical, 3)
                 .background(accent)
 
+            PluginWarningButton(channel: channel)
+                .frame(width: stripWidth)
+
             // Vertical Fader
             VerticalFader(value: $channel.volume, isLocked: isLocked)
                 .frame(width: 44, height: faderHeight)
@@ -1121,6 +797,109 @@ struct PerformChannelStrip: View {
                 .strokeBorder(TEColors.black, lineWidth: 2)
                 .background(TEColors.cream)
         )
+    }
+}
+
+// MARK: - Plugin Warning
+
+/// Shown on a strip when one of its plugins failed to load. Tap to try again.
+struct PluginWarningButton: View {
+    var channel: ChannelStrip
+
+    var body: some View {
+        let failed = channel.failedSlots
+
+        if let first = failed.first {
+            Button {
+                Task {
+                    for slot in failed {
+                        await channel.retryPlugin(id: slot.id)
+                    }
+                }
+            } label: {
+                VStack(spacing: 2) {
+                    Text(failed.count > 1 ? "\(failed.count) FAILED" : first.name.uppercased())
+                        .font(TEFonts.mono(8, weight: .bold))
+                        .lineLimit(1)
+                    HStack(spacing: 3) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10, weight: .bold))
+                        Text("RETRY")
+                            .font(TEFonts.mono(10, weight: .bold))
+                    }
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 2)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .background(TEColors.red)
+                .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
+            }
+            .accessibilityLabel("\(failed.map(\.name).joined(separator: ", ")) failed to load. Retry")
+        } else if channel.isLoading {
+            Text("LOADING")
+                .font(TEFonts.mono(9, weight: .bold))
+                .foregroundStyle(TEColors.darkGray)
+                .frame(minHeight: 44)
+        }
+    }
+}
+
+// MARK: - Engine Stopped Banner
+
+/// Says why there is no sound and brings it back with one tap.
+struct EngineStoppedBanner: View {
+    var audioEngine: AudioEngine
+
+    private var message: String? {
+        switch audioEngine.status {
+        case .running, .restarting: return nil
+        case .stopped: return "AUDIO ENGINE IS OFF"
+        case .interrupted: return "AUDIO INTERRUPTED"
+        case .outputLost(let name): return "\(name.uppercased()) DISCONNECTED"
+        case .failed: return "AUDIO FAILED TO START"
+        }
+    }
+
+    private var detail: String {
+        if case .outputLost = audioEngine.status {
+            return "RECONNECT IT, OR RESUME ON \(audioEngine.currentOutputName.uppercased())"
+        }
+        return "NO SOUND IS PLAYING"
+    }
+
+    var body: some View {
+        if let message {
+            HStack(spacing: 12) {
+                Image(systemName: "speaker.slash.fill")
+                    .font(.system(size: 16, weight: .bold))
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(message)
+                        .font(TEFonts.mono(14, weight: .bold))
+                    Text(detail)
+                        .font(TEFonts.mono(10, weight: .medium))
+                }
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+
+                Spacer()
+
+                Button {
+                    audioEngine.start()
+                } label: {
+                    Text(audioEngine.status == .stopped ? "START" : "RESUME")
+                        .font(TEFonts.mono(14, weight: .bold))
+                        .foregroundStyle(TEColors.red)
+                        .frame(width: 110, height: 44)
+                        .background(TEColors.warmWhite)
+                        .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
+                }
+            }
+            .foregroundStyle(.white)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(TEColors.red)
+        }
     }
 }
 
@@ -1878,8 +1657,30 @@ struct MinimalStatusBar: View {
     var remoteHost: KeyframeRemoteHost
     var bpm: Int = 90
 
+    private var failedPluginCount: Int {
+        audioEngine.channelStrips.reduce(0) { $0 + $1.failedSlots.count }
+    }
+
     var body: some View {
         HStack(spacing: 16) {
+            // Engine status
+            HStack(spacing: 4) {
+                Circle()
+                    .fill(audioEngine.isRunning ? TEColors.green : TEColors.red)
+                    .frame(width: 6, height: 6)
+
+                Text(audioEngine.isRunning ? "RUN" : "OFF")
+                    .font(TEFonts.mono(9, weight: .bold))
+                    .foregroundStyle(TEColors.black)
+            }
+
+            // Failed plugins (the strips that show them are hidden in presets-only mode)
+            if failedPluginCount > 0 {
+                Text("PLUGINS FAILED \(failedPluginCount)")
+                    .font(TEFonts.mono(9, weight: .bold))
+                    .foregroundStyle(TEColors.red)
+            }
+
             // MIDI count
             HStack(spacing: 4) {
                 Rectangle()
@@ -1965,6 +1766,7 @@ struct DraggableDivider: View {
 
 struct LoadingScreen: View {
     let progress: String
+    let onContinueWithout: () -> Void
 
     @State private var dotCount = 0
     @State private var logoScale: CGFloat = 0.8
@@ -2005,6 +1807,18 @@ struct LoadingScreen: View {
                         .lineLimit(1)
                         .frame(maxWidth: 280)
                 }
+
+                // A plugin that hangs must never keep the performer off stage
+                if !progress.isEmpty {
+                    Button(action: onContinueWithout) {
+                        Text("CONTINUE WITHOUT")
+                            .font(TEFonts.mono(12, weight: .bold))
+                            .foregroundStyle(TEColors.cream)
+                            .frame(width: 220, height: 44)
+                            .overlay(Rectangle().strokeBorder(TEColors.midGray, lineWidth: 2))
+                    }
+                    .accessibilityHint("Skips plugins that have not loaded yet")
+                }
             }
         }
         .onAppear {
@@ -2012,9 +1826,11 @@ struct LoadingScreen: View {
             withAnimation(.easeOut(duration: 0.5)) {
                 logoScale = 1.0
             }
-
+        }
+        .task {
             // Animate loading dots
-            Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { timer in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(400))
                 withAnimation(.easeInOut(duration: 0.2)) {
                     dotCount = (dotCount + 1) % 4
                 }

@@ -338,6 +338,10 @@ struct ChannelDetailView: View {
                 }
             }
             
+            if let instrument = config.instrument {
+                pluginFailure(instrument)
+            }
+
             if channel.isLoading {
                 HStack {
                     ProgressView()
@@ -347,6 +351,25 @@ struct ChannelDetailView: View {
                         .foregroundStyle(TEColors.midGray)
                 }
             }
+        }
+    }
+
+    /// Why a plugin is missing, with a way to load it again. Its saved settings are kept.
+    @ViewBuilder
+    private func pluginFailure(_ plugin: PluginConfiguration) -> some View {
+        if let slot = channel.failedSlots.first(where: { $0.id == plugin.id }), case .failed(let reason) = slot.status {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12, weight: .bold))
+                Text("NOT LOADED: \(reason.uppercased())")
+                    .font(TEFonts.mono(9, weight: .bold))
+                    .lineLimit(2)
+                Spacer()
+                TEButton(label: "RETRY", style: .secondary) {
+                    Task { await channel.retryPlugin(id: plugin.id) }
+                }
+            }
+            .foregroundStyle(TEColors.red)
         }
     }
 
@@ -369,18 +392,6 @@ struct ChannelDetailView: View {
         }
 
         return options
-    }
-
-    private var audioOutputOptions: [(key: Int, value: String)] {
-        let options = audioEngine.availableOutputPairs.map { pair in
-            (key: pair.id, value: pair.name)
-        }
-
-        if options.contains(where: { $0.key == config.audioOutputPairIndex }) {
-            return options
-        }
-
-        return options + [(key: config.audioOutputPairIndex, value: "OUT \(config.audioOutputPairIndex + 1) (OFFLINE)")]
     }
 
     private var audioInputSection: some View {
@@ -433,20 +444,8 @@ struct ChannelDetailView: View {
                     .fill(TEColors.lightGray)
                     .frame(height: 1)
 
-                TEPicker(
-                    label: "OUTPUT",
-                    selection: Binding(
-                        get: { config.audioOutputPairIndex },
-                        set: { newValue in
-                            config.audioOutputPairIndex = newValue
-                            channel.audioOutputPairIndex = newValue
-                        }
-                    ),
-                    orderedOptions: audioOutputOptions
-                )
-
                 HStack {
-                    Text("ROUTE")
+                    Text("OUTPUT")
                         .font(TEFonts.mono(10, weight: .medium))
                         .foregroundStyle(TEColors.midGray)
 
@@ -455,13 +454,6 @@ struct ChannelDetailView: View {
                     Text(audioEngine.currentOutputName.uppercased())
                         .font(TEFonts.mono(12, weight: .bold))
                         .foregroundStyle(TEColors.black)
-                }
-
-                if audioEngine.availableOutputPairs.count <= 1 {
-                    Text("ADDITIONAL OUTPUT PAIRS APPEAR WHEN THE CONNECTED INTERFACE EXPOSES THEM.")
-                        .font(TEFonts.mono(9, weight: .medium))
-                        .foregroundStyle(TEColors.midGray)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .padding(16)
@@ -493,6 +485,7 @@ struct ChannelDetailView: View {
             VStack(spacing: 8) {
                 ForEach(Array(config.effects.enumerated()), id: \.element.id) { index, effect in
                     effectSlot(effect: effect, index: index)
+                    pluginFailure(effect)
                 }
                 
                 if config.effects.count < channel.maxEffects {
@@ -575,6 +568,9 @@ struct ChannelDetailView: View {
                 // Toggle using observable state
                 let currentBypass = channel.effectBypasses[safe: index] ?? false
                 channel.setEffectBypassed(!currentBypass, at: index)
+                if config.effects.indices.contains(index) {
+                    config.effects[index].isBypassed = !currentBypass
+                }
             } label: {
                 Rectangle()
                     .fill(isBypassed ? TEColors.lightGray : TEColors.green)
@@ -1009,35 +1005,33 @@ struct ChannelDetailView: View {
     
     // MARK: - Plugin Loading
     
+    private func configuration(for component: AVAudioUnitComponent) -> PluginConfiguration {
+        PluginConfiguration(
+            name: component.name,
+            manufacturerName: component.manufacturerName,
+            componentType: component.audioComponentDescription.componentType,
+            componentSubType: component.audioComponentDescription.componentSubType,
+            componentManufacturer: component.audioComponentDescription.componentManufacturer
+        )
+    }
+
     private func loadInstrument(_ component: AVAudioUnitComponent) {
-        channel.loadInstrument(component.audioComponentDescription) { success, error in
+        let plugin = configuration(for: component)
+        channel.loadInstrument(component.audioComponentDescription, id: plugin.id, name: plugin.name) { success, error in
             if success {
                 config.kind = .instrument
                 channel.instrumentInfo = pluginManager.getInfo(for: component)
-                config.instrument = PluginConfiguration(
-                    name: component.name,
-                    manufacturerName: component.manufacturerName,
-                    componentType: component.audioComponentDescription.componentType,
-                    componentSubType: component.audioComponentDescription.componentSubType,
-                    componentManufacturer: component.audioComponentDescription.componentManufacturer
-                )
+                config.instrument = plugin
             }
         }
     }
     
     private func loadEffect(_ component: AVAudioUnitComponent) {
-        channel.addEffect(component.audioComponentDescription) { success, error in
+        let plugin = configuration(for: component)
+        channel.addEffect(component.audioComponentDescription, id: plugin.id, name: plugin.name) { success, error in
             if success {
                 channel.effectInfos.append(pluginManager.getInfo(for: component))
-                config.effects.append(PluginConfiguration(
-                    name: component.name,
-                    manufacturerName: component.manufacturerName,
-                    componentType: component.audioComponentDescription.componentType,
-                    componentSubType: component.audioComponentDescription.componentSubType,
-                    componentManufacturer: component.audioComponentDescription.componentManufacturer
-                ))
-                // Ensure channel connections to master are maintained after chain rebuild
-                AudioEngine.shared.ensureChannelConnections()
+                config.effects.append(plugin)
             }
         }
     }

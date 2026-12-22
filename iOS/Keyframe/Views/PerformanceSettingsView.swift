@@ -1131,68 +1131,11 @@ struct PerformanceSettingsView: View {
     }
 
     private func loadSession(_ session: Session) {
-        // Clear current audio engine channels
-        audioEngine.removeAllChannels()
+        PerformanceCoordinator.shared.loadSession(session)
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
 
-        // Load the session into the store
-        sessionStore.loadSession(session)
-
-        // Capture references to the shared singletons (they're classes, safe to capture)
-        let audioEngine = self.audioEngine
-        let sessionStore = self.sessionStore
-        let midiEngine = self.midiEngine
-        let sessionName = session.name
-
-        // Restore plugins from the loaded session
-        audioEngine.restorePlugins(from: session.channels) {
-            DispatchQueue.main.async {
-                // Sync channel configs (MIDI routing, volume, etc.)
-                for (index, config) in sessionStore.currentSession.channels.enumerated() {
-                    if index < audioEngine.channelStrips.count {
-                        let strip = audioEngine.channelStrips[index]
-                        strip.midiChannel = config.midiChannel
-                        strip.midiSourceName = config.midiSourceName
-                        strip.scaleFilterEnabled = config.scaleFilterEnabled
-                        strip.isChordPadTarget = config.isChordPadTarget
-                        strip.isSingleNoteTarget = config.isSingleNoteTarget
-                        strip.octaveTranspose = config.octaveTranspose
-                        strip.volume = config.volume
-                        strip.pan = config.pan
-                        strip.isMuted = config.isMuted
-                    }
-                }
-
-                // Apply active song settings (scale, BPM)
-                if let activeSong = sessionStore.currentSession.activeSong {
-                    let legacySong = Song(
-                        name: activeSong.name,
-                        rootNote: activeSong.rootNote,
-                        scaleType: activeSong.scaleType,
-                        filterMode: activeSong.filterMode,
-                        transposeEnabled: activeSong.transposeEnabled,
-                        transposeBaseNote: activeSong.transposeBaseNote,
-                        preset: .empty,
-                        bpm: activeSong.bpm
-                    )
-                    midiEngine.applySongSettings(legacySong)
-
-                    // Set tempo for hosted plugins
-                    if let bpm = activeSong.bpm {
-                        audioEngine.setTempo(Double(bpm))
-                    }
-                }
-
-                // Start audio engine if not running
-                if !audioEngine.isRunning {
-                    audioEngine.start()
-                }
-
-                print("SessionStore: Loaded session '\(sessionName)' - plugins ready")
-            }
-        }
-
-        // Show toast immediately (loading happens in background with progress indicator)
-        showToast("LOADING '\(session.name.uppercased())'...")
+        // Back to the loading screen, which shows progress and can skip a stuck plugin
+        dismiss()
     }
 
     private func showToast(_ message: String) {
