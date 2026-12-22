@@ -553,6 +553,17 @@ final class AudioRestoreTests: XCTestCase {
         XCTAssertEqual(store.currentSession.channels[1].volume, 0.5)
     }
 
+    func testAPickedSessionStartsWithoutFreeMode() async {
+        let fixture = await makeCoordinator()
+        fixture.coordinator.toggleFreeMode()
+
+        let picked = Session(name: "Picked")
+        fixture.coordinator.prepareSession(picked)
+
+        XCTAssertFalse(fixture.coordinator.isFreeModeEnabled)
+        XCTAssertEqual(SessionStore.shared.currentSession.id, picked.id)
+    }
+
     func testMIDITriggerSwitchesBeforeItReturns() async {
         let fixture = await makeCoordinator()
         fixture.coordinator.toggleFreeMode()

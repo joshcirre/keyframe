@@ -74,7 +74,8 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(try library.devices().items.map(\.name), ["Stage iPad"])
 
         // The code works once
-        await assertThrows("no longer waiting") { _ = try await client.pair(code: code, with: endpoint(of: host)) }
+        await assertThrows("already tried") { _ = try await client.pair(code: code, with: endpoint(of: host)) }
+        await assertThrows("no longer waiting") { _ = try await client.pair(code: wrong(code), with: endpoint(of: host)) }
 
         try host.forget(library.macID())
         XCTAssertNil(host.port)
@@ -277,6 +278,62 @@ final class SyncTests: XCTestCase {
         return try PairingCode(String(text))
     }
 
+    /// Connects as a Mac and stops right after the iPad answered.
+    private func startPairing(with host: NearbyHost) async throws -> NWConnection {
+        let connection = NWConnection(to: try await endpoint(of: host), using: .nearby(keys: [(NWParameters.pairingIdentity, NWParameters.pairingKey)]))
+        try await connection.open(on: .global())
+        let key = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        try await connection.sendRequest(NearbyRequest(macID: UUID(), macName: "Slow", publicKey: key), key: NWParameters.pairingKey)
+        let response: NearbyResponse = try await connection.receiveMessage()
+        XCTAssertNotNil(response.publicKey, response.problem ?? "")
+        return connection
+    }
+
+    func testAnotherOfferEndsAnAttempt() async throws {
+        let host = makeHost()
+        var renewed = 0
+        host.onNewCode = { _ in renewed += 1 }
+        _ = host.beginPairing()
+        host.start()
+        defer { host.stop() }
+
+        for cancelsFirst in [true, false] {
+            let old = try await startPairing(with: host)
+            if cancelsFirst { host.cancelPairing() }
+            let code = host.beginPairing()
+            await assertThrows("closed too early") { _ = try await old.receivePairing(\.commitment) }
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertEqual(renewed, 0)
+            let name = try await client.pair(code: code, with: endpoint(of: host))
+            XCTAssertEqual(name, "Stage iPad")
+            _ = host.beginPairing()
+        }
+        XCTAssertEqual(try ipadPairings.all().map(\.name), ["Studio"])
+    }
+
+    func testIPadDoesNotPairWhenTheMacCannotSave() async throws {
+        let host = makeHost()
+        let code = host.beginPairing()
+        var ended = 0, renewed = 0
+        host.onPairingEnded = { _ in ended += 1 }
+        host.onNewCode = { _ in renewed += 1 }
+        host.start()
+        defer { host.stop() }
+
+        // A folder is in the way of the file
+        let file = folder.appending(path: "Mac.json")
+        try FileManager.default.createDirectory(at: file.appendingPathExtension("new").appending(path: "x"), withIntermediateDirectories: true)
+        let broken = PairingStore(file: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: file.appendingPathExtension("new").path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.appendingPathExtension("new").path) }
+        await assertThrows("Could not save") {
+            _ = try await NearbyClient(library: library, pairings: broken, macName: "Studio").pair(code: code, with: endpoint(of: host))
+        }
+        for _ in 0..<100 where renewed == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual([ended, renewed], [0, 1])
+        XCTAssertEqual(try ipadPairings.all(), [])
+    }
+
     func testPairingStopsAfterFiveWrongCodes() async throws {
         let host = makeHost()
         var code = host.beginPairing(), ended = 0, renewed = 0
@@ -311,7 +368,9 @@ final class SyncTests: XCTestCase {
         XCTAssertFalse(other.check(1, by: .mac, commitment: real.commitment(0, by: .mac), nonce: real.nonce(0)))
         XCTAssertFalse(other.check(0, by: .iPad, commitment: real.commitment(0, by: .mac), nonce: real.nonce(0)))
         XCTAssertEqual(real.secret, other.secret)
-        XCTAssertTrue(other.check(proof: real.proof(by: .mac), by: .mac))
+        XCTAssertTrue(other.check(.agreed, by: .mac, proof: real.proof(.agreed, by: .mac)))
+        XCTAssertFalse(other.check(.saved, by: .mac, proof: real.proof(.agreed, by: .mac)))
+        XCTAssertFalse(other.check(.agreed, by: .iPad, proof: real.proof(.agreed, by: .mac)))
         XCTAssertNotEqual(mac.secret, ipad.secret)
     }
 

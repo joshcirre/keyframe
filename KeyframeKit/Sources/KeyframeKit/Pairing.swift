@@ -74,13 +74,15 @@ struct PairingExchange {
         nonce.count == 32 && HMAC<SHA256>.isValidAuthenticationCode(commitment, authenticating: message(round, by: role), using: SymmetricKey(data: nonce))
     }
 
-    /// Shows that the secret arrived.
-    func proof(by role: Role) -> Data {
-        Data(HMAC<SHA256>.authenticationCode(for: context + [role.rawValue], using: secret))
+    enum Step: UInt8 { case agreed = 1, saved = 2 }
+
+    /// Shows that this side has the secret, or has saved it.
+    func proof(_ step: Step, by role: Role) -> Data {
+        Data(HMAC<SHA256>.authenticationCode(for: context + [role.rawValue, step.rawValue], using: secret))
     }
 
-    func check(proof: Data, by role: Role) -> Bool {
-        HMAC<SHA256>.isValidAuthenticationCode(proof, authenticating: context + [role.rawValue], using: secret)
+    func check(_ step: Step, by role: Role, proof: Data) -> Bool {
+        HMAC<SHA256>.isValidAuthenticationCode(proof, authenticating: context + [role.rawValue, step.rawValue], using: secret)
     }
 }
 
@@ -116,6 +118,30 @@ public struct PairingStore: Sendable {
 
     public func remove(_ deviceID: UUID) throws {
         try save(all().filter { $0.deviceID != deviceID })
+    }
+
+    // MARK: Used codes
+
+    private var usedCodesFile: URL { file.deletingPathExtension().appendingPathExtension("used.json") }
+
+    private func usedCodes() -> [String: Date] {
+        let used = (try? Data(contentsOf: usedCodesFile)).flatMap { try? JSONDecoder().decode([String: Date].self, from: $0) } ?? [:]
+        // Much longer than an iPad shows one
+        return used.filter { abs($0.value.timeIntervalSinceNow) < 3600 }
+    }
+
+    func checkUnused(_ code: PairingCode) throws {
+        guard usedCodes()[code.text] == nil else {
+            throw LibraryError("That code was already tried, and a code works only once. If the iPad still shows it, tap CANCEL there and then PAIR A MAC for a new one.")
+        }
+    }
+
+    func markUsed(_ code: PairingCode) throws {
+        try checkUnused(code)
+        var used = usedCodes()
+        used[code.text] = Date()
+        try FileManager.default.createDirectory(at: usedCodesFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(used).write(to: usedCodesFile, options: .atomic)
     }
 
     private func save(_ pairings: [Pairing]) throws {

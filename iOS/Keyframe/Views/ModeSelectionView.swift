@@ -92,7 +92,7 @@ struct ModeSelectionView: View {
         }) {
             MacSyncSheet { session in
                 // Nothing plays yet, so the performance screen loads it when it opens
-                sessionStore.loadSession(session)
+                PerformanceCoordinator.shared.prepareSession(session)
                 showingMacSync = false
                 opensPlayAfterSheet = true
             }

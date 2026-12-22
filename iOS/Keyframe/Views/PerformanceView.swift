@@ -397,6 +397,9 @@ struct PerformanceView: View {
                         .padding(.bottom, 8)
                     }
                 }
+                .overlay {
+                    if audioEngine.channelStrips.isEmpty { noChannels }
+                }
             }
 
             EngineStoppedBanner(audioEngine: audioEngine)
@@ -404,6 +407,29 @@ struct PerformanceView: View {
             // Minimal status bar
             MinimalStatusBar(audioEngine: audioEngine, midiEngine: midiEngine, remoteHost: remoteHost, bpm: midiEngine.currentBPM)
         }
+    }
+
+    private var noChannels: some View {
+        VStack(spacing: 16) {
+            Text("NO SOUNDS YET")
+                .font(TEFonts.mono(14, weight: .bold))
+                .foregroundStyle(TEColors.black)
+            Text("Add an instrument or an audio input to play.")
+                .font(TEFonts.mono(12))
+                .foregroundStyle(TEColors.darkGray)
+                .multilineTextAlignment(.center)
+            Button {
+                viewMode = .edit
+            } label: {
+                Text("ADD SOUNDS")
+                    .font(TEFonts.mono(12, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 20)
+                    .frame(height: 44)
+                    .background(TEColors.black)
+            }
+        }
+        .padding(12)
     }
 
     // MARK: - Presets Only Content (Fullscreen presets, no faders)

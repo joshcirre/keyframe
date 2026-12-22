@@ -169,6 +169,13 @@ final class PerformanceCoordinator {
         activateSession(.load)
     }
 
+    /// Choose what `launchIfNeeded` starts with. Unlike a normal launch, someone picked it, so
+    /// Free Mode from the last performance does not carry over.
+    func prepareSession(_ session: Session) {
+        leaveFreeMode()
+        sessionStore.loadSession(session)
+    }
+
     /// Rebuild every channel from the current session and apply its active song.
     /// External MIDI is not sent, because nobody chose a song.
     func activateSession(_ reason: SessionActivation) {
