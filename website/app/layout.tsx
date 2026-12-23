@@ -10,7 +10,7 @@ const appIcon = "/keyframe-app-icon.png";
 export const metadata: Metadata = {
   metadataBase: new URL(site.url),
   title: {
-    default: "Keyframe — Your whole live rig, in one frame",
+    default: site.title,
     template: "%s — Keyframe",
   },
   description: site.description,
@@ -33,18 +33,22 @@ export const metadata: Metadata = {
   },
   openGraph: {
     type: "website",
-    title: "Keyframe — Your whole live rig, in one frame",
+    title: site.title,
     description: site.description,
     siteName: site.name,
   },
   twitter: {
     card: "summary_large_image",
-    title: "Keyframe — Your whole live rig, in one frame",
+    title: site.title,
     description: site.description,
   },
 };
 
 export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
+  interactiveWidget: "resizes-content",
   colorScheme: "light",
   themeColor: "#faf5eb",
 };
@@ -59,13 +63,14 @@ export default function RootLayout({ children }: Readonly<{ children: ReactNode 
         {children}
         <footer className="site-footer">
           <div className="footer-brand">
-            <Image src={appIcon} alt="" width={512} height={512} sizes="28px" />
+            <Image src={appIcon} alt="" width={32} height={32} />
             <div>
               <strong>KEYFRAME</strong>
-              <span>Built for the moment the lights come up.</span>
+              <span>Mac · iPad · iPhone</span>
             </div>
           </div>
-          <nav aria-label="Footer navigation">
+          <nav aria-label="Footer">
+            <Link href="/">Home</Link>
             <Link href="/privacy">Privacy</Link>
             <Link href="/support">Support</Link>
             <a href={site.repositoryUrl}>GitHub</a>
