@@ -5,7 +5,11 @@ import Network
 /// Allows iOS app to automatically find and connect to Mac
 final class KeyframeDiscovery: ObservableObject {
 
+    #if DEBUG && KEYFRAME_REHEARSAL
+    static let shared = KeyframeDiscovery(advertise: false)
+    #else
     static let shared = KeyframeDiscovery()
+    #endif
 
     // MARK: - Service Configuration
 
@@ -19,9 +23,11 @@ final class KeyframeDiscovery: ObservableObject {
 
     // MARK: - Published State
 
-    @Published var isAdvertising = false
+    enum Availability { case off, starting, waiting, ready, failed }
+
+    @Published private(set) var availability: Availability = .off
     @Published var connectedDevices: [String] = []
-    @Published var hasConnectediOS = false
+    var hasConnectediOS: Bool { !connectedDevices.isEmpty }
 
     // MARK: - Callbacks
 
@@ -41,7 +47,9 @@ final class KeyframeDiscovery: ObservableObject {
 
     // MARK: - Initialization
 
-    private init() {
+    init(advertise: Bool = true) {
+        guard advertise else { return }
+        availability = .starting
         // Delay advertising to reduce startup load and rate-limit flooding
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             self?.startAdvertising()
@@ -56,48 +64,44 @@ final class KeyframeDiscovery: ObservableObject {
 
     func startAdvertising() {
         guard listener == nil else { return }
+        availability = .starting
 
         do {
             // Create TCP listener with Bonjour advertising
             let parameters = NWParameters.tcp
             parameters.includePeerToPeer = true
 
-            listener = try NWListener(using: parameters)
-
-            // Advertise via Bonjour
-            listener?.service = NWListener.Service(
-                name: serviceName,
-                type: serviceType
-            )
-
-            listener?.stateUpdateHandler = { [weak self] state in
-                DispatchQueue.main.async {
-                    switch state {
-                    case .ready:
-                        self?.isAdvertising = true
-                        if let port = self?.listener?.port {
-                            print("KeyframeDiscovery: Advertising on port \(port)")
-                        }
-                    case .failed(let error):
-                        print("KeyframeDiscovery: Failed - \(error)")
-                        self?.isAdvertising = false
-                    case .cancelled:
-                        self?.isAdvertising = false
-                    default:
-                        break
-                    }
+            let listener = try NWListener(using: parameters)
+            self.listener = listener
+            listener.service = NWListener.Service(name: serviceName, type: serviceType)
+            listener.stateUpdateHandler = { [weak self, weak listener] state in
+                guard let self, let listener, self.listener === listener else { return }
+                self.updateListenerState(state)
+            }
+            listener.newConnectionHandler = { [weak self, weak listener] connection in
+                guard let self, let listener, self.listener === listener else {
+                    connection.cancel()
+                    return
                 }
+                self.handleNewConnection(connection)
             }
-
-            listener?.newConnectionHandler = { [weak self] connection in
-                self?.handleNewConnection(connection)
-            }
-
-            listener?.start(queue: .main)
-            print("KeyframeDiscovery: Started advertising as '\(serviceName)'")
-
+            listener.start(queue: .main)
         } catch {
+            availability = .failed
             print("KeyframeDiscovery: Failed to start - \(error)")
+        }
+    }
+
+    func updateListenerState(_ state: NWListener.State) {
+        switch state {
+        case .setup: availability = .starting
+        case .ready: availability = .ready
+        case .waiting: availability = .waiting
+        case .failed(let error):
+            availability = .failed
+            print("KeyframeDiscovery: Failed - \(error)")
+        case .cancelled: availability = .off
+        @unknown default: break
         }
     }
 
@@ -106,29 +110,19 @@ final class KeyframeDiscovery: ObservableObject {
         listener = nil
         connections.forEach { $0.cancel() }
         connections.removeAll()
-        isAdvertising = false
-        hasConnectediOS = false
+        connectedDevices = []
+        availability = .off
     }
 
     // MARK: - Connection Handling
 
     private func handleNewConnection(_ connection: NWConnection) {
-        connection.stateUpdateHandler = { [weak self] state in
-            DispatchQueue.main.async {
-                switch state {
-                case .ready:
-                    if let endpoint = connection.currentPath?.remoteEndpoint,
-                       case .hostPort(let host, _) = endpoint {
-                        let deviceName = "\(host)"
-                        self?.connectedDevices.append(deviceName)
-                        self?.hasConnectediOS = true
-                        print("KeyframeDiscovery: iOS device connected - \(deviceName)")
-                    }
-                case .failed, .cancelled:
-                    self?.removeConnection(connection)
-                default:
-                    break
-                }
+        connection.stateUpdateHandler = { [weak self, weak connection] state in
+            guard let self, let connection, self.connections.contains(where: { $0 === connection }) else { return }
+            switch state {
+            case .ready, .waiting: self.updateConnectedDevices()
+            case .failed, .cancelled: self.removeConnection(connection)
+            default: break
             }
         }
 
@@ -141,15 +135,18 @@ final class KeyframeDiscovery: ObservableObject {
 
     private func removeConnection(_ connection: NWConnection) {
         connections.removeAll { $0 === connection }
-        // Update connected devices list
+        updateConnectedDevices()
+    }
+
+    private func updateConnectedDevices() {
         connectedDevices = connections.compactMap { conn in
+            guard case .ready = conn.state else { return nil }
             if let endpoint = conn.currentPath?.remoteEndpoint,
                case .hostPort(let host, _) = endpoint {
                 return "\(host)"
             }
             return nil
         }
-        hasConnectediOS = !connections.isEmpty
     }
 
     // MARK: - Length-Prefixed Message Protocol
@@ -286,6 +283,7 @@ final class KeyframeDiscovery: ObservableObject {
 
     /// Broadcast current state to all connected iOS devices
     func broadcastState() {
+        guard !connections.isEmpty else { return }
         let store = MacSessionStore.shared
         let (presetData, activeIndex) = buildPresetData(store: store)
 
@@ -321,7 +319,7 @@ final class KeyframeDiscovery: ObservableObject {
 
     /// Build flattened section data for iOS
     /// Sections are the actual "presets" - songs are just containers with BPM/key
-    private func buildPresetData(store: MacSessionStore) -> (presets: [[String: Any]], activeIndex: Int?) {
+    func buildPresetData(store: MacSessionStore) -> (presets: [[String: Any]], activeIndex: Int?) {
         var presetData: [[String: Any]] = []
         var globalIndex = 0
         var activeIndex: Int? = nil
@@ -386,6 +384,7 @@ final class KeyframeDiscovery: ObservableObject {
     }
 
     func broadcastChannelState() {
+        guard !connections.isEmpty else { return }
         let message: [String: Any] = [
             "channels": buildChannelData(store: MacSessionStore.shared)
         ]

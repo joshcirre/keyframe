@@ -9,11 +9,16 @@ final class MacAudioEngine: ObservableObject {
 
     // MARK: - Singleton
 
+    #if DEBUG && KEYFRAME_REHEARSAL
+    static let shared = MacRehearsal.makeEngine()
+    #else
     static let shared = MacAudioEngine()
+    #endif
 
     // MARK: - Published Properties
 
     @Published private(set) var isRunning = false
+    @Published private(set) var startFailure: String?
     @Published private(set) var cpuUsage: Float = 0.0
     @Published private(set) var peakLevel: Float = -60.0
     @Published private(set) var isRestoringPlugins = false
@@ -28,18 +33,11 @@ final class MacAudioEngine: ObservableObject {
     }
 
     // Audio Device Selection
-    @Published private(set) var availableOutputDevices: [AudioDeviceInfo] = []
-    @Published var selectedOutputDeviceID: AudioDeviceID? {
-        didSet {
-            if let deviceID = selectedOutputDeviceID {
-                setOutputDevice(deviceID)
-                saveOutputDeviceSelection()
-            }
-        }
-    }
+    @Published private(set) var outputs: MacAudioOutputs
 
-    private let defaults: UserDefaults
-    private let outputDeviceKey = "mac.selectedOutputDevice"
+    func selectOutput(_ choice: MacAudioOutputs.Choice) {
+        outputs.select(choice)
+    }
 
     /// Callback when master volume changes (for iOS sync)
     var onMasterVolumeChanged: ((Float) -> Void)?
@@ -75,7 +73,7 @@ final class MacAudioEngine: ObservableObject {
     private let masterMixer = AVAudioMixerNode()
 
     var currentInputName: String {
-        guard let deviceID = defaultInputDeviceID(), let name = getDeviceName(deviceID) else {
+        guard let deviceID = Self.defaultDeviceID(kAudioHardwarePropertyDefaultInputDevice), let name = getDeviceName(deviceID) else {
             return "System Input"
         }
         return name
@@ -93,11 +91,13 @@ final class MacAudioEngine: ObservableObject {
 
     /// Changes whenever a restoration in progress should no longer take effect
     private var restorationToken = UUID()
+    private var finishRestoration: (() -> Void)?
 
     // MARK: - Backing Track Player
 
     private var trackPlayerNode: AVAudioPlayerNode?
     private var trackAudioFile: AVAudioFile?
+    private var trackLoopBuffer: AVAudioPCMBuffer?
     private var trackMixerNode: AVAudioMixerNode?
     private(set) var currentBackingTrack: BackingTrack?
 
@@ -115,7 +115,8 @@ final class MacAudioEngine: ObservableObject {
     // MARK: - Metering
 
     private var meteringTimer: Timer?
-    private var pendingPeakLevel: Float = -60.0
+    private let meter = SignalMeter()
+    private var smoothedCPUUsage: Float = 0
 
     // MARK: - Initialization
 
@@ -124,12 +125,17 @@ final class MacAudioEngine: ObservableObject {
         engine: AVAudioEngine = AVAudioEngine(),
         loader: @escaping MacAudioUnitLoader = MacChannelStrip.systemLoader
     ) {
-        self.defaults = defaults
         self.engine = engine
+        outputs = MacAudioOutputs(defaults: defaults) { requested in
+            // The system preference belongs to macOS. Only change this graph.
+            guard !engine.isInManualRenderingMode,
+                  let id = requested ?? Self.defaultDeviceID(kAudioHardwarePropertyDefaultOutputDevice)
+            else { return false }
+            return Self.setOutputDevice(id, on: engine)
+        }
         self.loadAudioUnit = loader
         setupAudioGraph()
-        refreshOutputDevices()
-        restoreOutputDeviceSelection()
+        refreshOutputDevices(restoring: true)
     }
 
     deinit {
@@ -148,8 +154,8 @@ final class MacAudioEngine: ObservableObject {
         engine.connect(masterMixer, to: engine.outputNode, format: outputFormat)
 
         // Enable metering on master mixer
-        masterMixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, time in
-            self?.processMeterData(buffer: buffer)
+        masterMixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { [meter] buffer, _ in
+            meter.observe(buffer)
         }
 
         print("MacAudioEngine: Audio graph configured")
@@ -175,6 +181,10 @@ final class MacAudioEngine: ObservableObject {
     // MARK: - Engine Control
 
     func start() {
+        attemptStart { try engine.start() }
+    }
+
+    func attemptStart(_ startEngine: () throws -> Void) {
         guard !isRunning else { return }
 
         do {
@@ -184,11 +194,13 @@ final class MacAudioEngine: ObservableObject {
             print("MacAudioEngine: Output node format: \(engine.outputNode.inputFormat(forBus: 0))")
             print("MacAudioEngine: Channel count: \(channelStrips.count)")
 
-            try engine.start()
+            try startEngine()
+            startFailure = nil
             isRunning = true
             startMetering()
             print("MacAudioEngine: Started successfully")
         } catch {
+            startFailure = error.localizedDescription
             print("MacAudioEngine: Failed to start: \(error)")
         }
     }
@@ -341,9 +353,19 @@ final class MacAudioEngine: ObservableObject {
     // MARK: - Plugin Restoration
 
     /// Abandon a restoration in progress. Its late plugin loads no longer have any effect.
-    func cancelRestoration() {
+    private func cancelRestoration() {
         restorationToken = UUID()
+        finishRestoration = nil
         setRestorationState(false, progress: "")
+    }
+
+    /// Opening another show cancels the old completion. Explicitly continuing
+    /// must instead run that completion once so the loaded channels can play.
+    func continueWithLoadedPlugins() {
+        guard let finish = finishRestoration else { return }
+        cancelRestoration()
+        channelStrips.forEach { $0.abandonPendingRestore() }
+        finish()
     }
 
     /// Replace every channel with the configured ones and load their plugins.
@@ -376,7 +398,8 @@ final class MacAudioEngine: ObservableObject {
             return
         }
 
-        setRestorationState(true, progress: "Loading plugins...")
+        finishRestoration = completion
+        setRestorationState(true, progress: "Loading 0 of \(totalPlugins) plugins")
         var loadedPlugins = 0
         var remainingChannels = configs.count
 
@@ -387,16 +410,18 @@ final class MacAudioEngine: ObservableObject {
                 onPluginFinished: { [weak self] plugin, success in
                     guard let self, self.restorationToken == token else { return }
                     loadedPlugins += 1
-                    let result = success ? "Loaded" : "Could not load"
-                    self.setRestorationState(true, progress: "\(loadedPlugins)/\(totalPlugins): \(result) \(plugin.name)")
+                    let result = success ? "Loaded" : "Couldn’t load"
+                    self.setRestorationState(true, progress: "\(loadedPlugins) of \(totalPlugins) · \(result) \(plugin.name)")
                 },
                 completion: { [weak self] in
                     guard let self, self.restorationToken == token else { return }
                     remainingChannels -= 1
                     guard remainingChannels == 0 else { return }
+                    let finish = self.finishRestoration
+                    self.finishRestoration = nil
                     self.setRestorationState(false, progress: "")
                     print("MacAudioEngine: All plugins restored")
-                    completion()
+                    finish?()
                 }
             )
         }
@@ -451,9 +476,9 @@ final class MacAudioEngine: ObservableObject {
     private func startMetering() {
         meteringTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in
             guard let self = self else { return }
-            self.updateDSPLoad()
+            self.updateCPUUsage(self.getProcessCPUUsage())
 
-            let pending = self.pendingPeakLevel
+            let pending = self.meter.takeDecibels()
             let newLevel = max(pending, self.peakLevel - 6.0)
             // Only update if changed significantly to reduce SwiftUI updates
             if abs(self.peakLevel - newLevel) > 1.5 {
@@ -465,43 +490,22 @@ final class MacAudioEngine: ObservableObject {
     private func stopMetering() {
         meteringTimer?.invalidate()
         meteringTimer = nil
+        smoothedCPUUsage = 0
+        cpuUsage = 0
+        _ = meter.takeDecibels()
+        peakLevel = SignalMeter.floor
+        channelStrips.forEach { $0.resetMeter() }
     }
 
-    private func processMeterData(buffer: AVAudioPCMBuffer) {
-        guard let channelData = buffer.floatChannelData else { return }
-
-        let channelCount = Int(buffer.format.channelCount)
-        let frameCount = Int(buffer.frameLength)
-
-        var maxSample: Float = 0
-        let stride = max(1, frameCount / 64)
-
-        for channel in 0..<channelCount {
-            var frame = 0
-            while frame < frameCount {
-                let sample = abs(channelData[channel][frame])
-                if sample > maxSample {
-                    maxSample = sample
-                }
-                frame += stride
-            }
-        }
-
-        let db = maxSample > 0 ? 20 * log10(maxSample) : -60
-        pendingPeakLevel = db
+    /// Smooth every sample, including small changes. Skipping samples that
+    /// move the display less than two points could leave it stuck at zero.
+    func updateCPUUsage(_ measured: Float) {
+        smoothedCPUUsage = min(100, max(0, smoothedCPUUsage * 0.7 + measured * 0.3))
+        let displayed = smoothedCPUUsage.rounded()
+        if cpuUsage != displayed { cpuUsage = displayed }
     }
 
-    private func updateDSPLoad() {
-        let load = getProcessCPUUsage()
-        let smoothed = self.cpuUsage * 0.7 + load * 0.3
-        let newCPU = min(100, max(0, smoothed))
-        // Only update if changed by >2% to reduce SwiftUI updates
-        if abs(self.cpuUsage - newCPU) > 2.0 {
-            self.cpuUsage = newCPU
-        }
-    }
-
-    private func getProcessCPUUsage() -> Float {
+    func getProcessCPUUsage() -> Float {
         var threadsList: thread_act_array_t?
         var threadsCount = mach_msg_type_number_t()
 
@@ -529,11 +533,14 @@ final class MacAudioEngine: ObservableObject {
             }
         }
 
+        // task_threads returns a send right for each thread as well as the list.
+        for i in 0..<Int(threadsCount) {
+            mach_port_deallocate(task, threads[i])
+        }
         let size = vm_size_t(Int(threadsCount) * MemoryLayout<thread_t>.stride)
         vm_deallocate(task, vm_address_t(bitPattern: threads), size)
 
         // Divide by number of CPU cores to get percentage of total system capacity
-        // This matches what Activity Monitor displays
         let coreCount = Float(ProcessInfo.processInfo.activeProcessorCount)
         return totalCPU / max(1, coreCount)
     }
@@ -597,7 +604,7 @@ final class MacAudioEngine: ObservableObject {
 
     // MARK: - Audio Output Device Selection
 
-    func refreshOutputDevices() {
+    func refreshOutputDevices(restoring: Bool = false) {
         var propertyAddress = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -614,6 +621,7 @@ final class MacAudioEngine: ObservableObject {
         )
 
         guard status == noErr else {
+            outputs.scanFailed()
             print("MacAudioEngine: Failed to get device list size: \(status)")
             return
         }
@@ -631,6 +639,7 @@ final class MacAudioEngine: ObservableObject {
         )
 
         guard status == noErr else {
+            outputs.scanFailed()
             print("MacAudioEngine: Failed to get device list: \(status)")
             return
         }
@@ -665,10 +674,9 @@ final class MacAudioEngine: ObservableObject {
             }
         }
 
-        DispatchQueue.main.async {
-            self.availableOutputDevices = outputDevices
-            print("MacAudioEngine: Found \(outputDevices.count) output devices")
-        }
+        // This scan already runs synchronously. Restore once the list is
+        // known, before the first note, without a delayed change mid-song.
+        outputs.refresh(outputDevices, restoring: restoring)
     }
 
     /// Read an AudioBufferList and add up its channels. A device reports one buffer per
@@ -692,26 +700,27 @@ final class MacAudioEngine: ObservableObject {
     }
 
     private func getDeviceName(_ deviceID: AudioDeviceID) -> String? {
-        var propertyAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceNameCFString,
+        deviceString(deviceID, selector: kAudioObjectPropertyName)
+    }
+
+    /// Core Audio returns a retained CFString for a device name or UID. Keep the
+    /// output slot unmanaged until the call succeeds, then transfer ownership to ARC.
+    private func deviceString(_ deviceID: AudioDeviceID, selector: AudioObjectPropertySelector) -> String? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-
-        var name: CFString?
-        var dataSize = UInt32(MemoryLayout<CFString?>.size)
-
-        let status = AudioObjectGetPropertyData(deviceID, &propertyAddress, 0, nil, &dataSize, &name)
-
-        if status == noErr, let name = name {
-            return name as String
-        }
-        return nil
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout.size(ofValue: value))
+        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &value)
+        guard status == noErr, let value else { return nil }
+        return value.takeRetainedValue() as String
     }
 
-    private func defaultInputDeviceID() -> AudioDeviceID? {
+    private static func defaultDeviceID(_ selector: AudioObjectPropertySelector) -> AudioDeviceID? {
         var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mSelector: selector,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
@@ -729,64 +738,16 @@ final class MacAudioEngine: ObservableObject {
     }
 
     private func getDeviceUID(_ deviceID: AudioDeviceID) -> String? {
-        var propertyAddress = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceUID,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-
-        var uid: CFString?
-        var dataSize = UInt32(MemoryLayout<CFString?>.size)
-
-        let status = AudioObjectGetPropertyData(deviceID, &propertyAddress, 0, nil, &dataSize, &uid)
-
-        if status == noErr, let uid = uid {
-            return uid as String
-        }
-        return nil
+        deviceString(deviceID, selector: kAudioDevicePropertyDeviceUID)
     }
 
-    private func setOutputDevice(_ deviceID: AudioDeviceID) {
-        // Note: On macOS, we can change output device while engine is running
-        // Stopping/restarting causes audio glitches and overload issues during startup
-        let audioUnit = engine.outputNode.audioUnit!
-
-        var deviceIDVar = deviceID
-        let status = AudioUnitSetProperty(
-            audioUnit,
-            kAudioOutputUnitProperty_CurrentDevice,
-            kAudioUnitScope_Global,
-            0,
-            &deviceIDVar,
-            UInt32(MemoryLayout<AudioDeviceID>.size)
-        )
-
-        if status == noErr {
-            print("MacAudioEngine: Output device set to ID \(deviceID)")
-        } else {
-            print("MacAudioEngine: Failed to set output device: \(status)")
-        }
-    }
-
-    private func saveOutputDeviceSelection() {
-        guard let deviceID = selectedOutputDeviceID,
-              let device = availableOutputDevices.first(where: { $0.id == deviceID }) else { return }
-
-        defaults.set(device.uid, forKey: outputDeviceKey)
-    }
-
-    private func restoreOutputDeviceSelection() {
-        guard let savedUID = defaults.string(forKey: outputDeviceKey) else { return }
-
-        // Delay slightly to allow device list to populate
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            guard let self = self else { return }
-
-            if let device = self.availableOutputDevices.first(where: { $0.uid == savedUID }) {
-                self.selectedOutputDeviceID = device.id
-                print("MacAudioEngine: Restored output device '\(device.name)'")
-            }
-        }
+    private static func setOutputDevice(_ deviceID: AudioDeviceID, on engine: AVAudioEngine) -> Bool {
+        guard let audioUnit = engine.outputNode.audioUnit else { return false }
+        var id = deviceID
+        return AudioUnitSetProperty(
+            audioUnit, kAudioOutputUnitProperty_CurrentDevice,
+            kAudioUnitScope_Global, 0, &id, UInt32(MemoryLayout<AudioDeviceID>.size)
+        ) == noErr
     }
 
     // MARK: - Backing Track Player
@@ -807,6 +768,10 @@ final class MacAudioEngine: ObservableObject {
 
         do {
             let audioFile = try AVAudioFile(forReading: url)
+            guard audioFile.length > 0, AVAudioFrameCount(exactly: audioFile.length) != nil else {
+                print("MacAudioEngine: Invalid backing track length")
+                return false
+            }
             trackAudioFile = audioFile
             currentBackingTrack = track
 
@@ -820,6 +785,10 @@ final class MacAudioEngine: ObservableObject {
                 setupTrackPlayer()
             }
 
+            if track.loopEnabled {
+                trackLoopBuffer = shortLoopBuffer(for: audioFile)
+            }
+
             print("MacAudioEngine: Loaded backing track '\(track.name)' (\(String(format: "%.1f", backingTrackDuration))s)")
             return true
 
@@ -829,10 +798,31 @@ final class MacAudioEngine: ObservableObject {
         }
     }
 
+    /// Tiny loops can run out faster than the file reader can refill them.
+    /// Cache at most 1 MiB on load. Let the streaming player convert other formats.
+    private func shortLoopBuffer(for file: AVAudioFile) -> AVAudioPCMBuffer? {
+        let format = file.processingFormat
+        guard let output = trackPlayerNode?.outputFormat(forBus: 0),
+              format.sampleRate == output.sampleRate, format.channelCount == output.channelCount,
+              format.commonFormat == .pcmFormatFloat32, !format.isInterleaved,
+              file.length > 0, file.length <= 262_144 / max(1, Int64(format.channelCount)),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(file.length))
+        else { return nil }
+
+        defer { file.framePosition = 0 }
+        do {
+            try file.read(into: buffer)
+            return buffer.frameLength == file.length ? buffer : nil
+        } catch {
+            return nil
+        }
+    }
+
     /// Stop playback and forget the current track
     func unloadBackingTrack() {
         stopBackingTrack()
         trackAudioFile = nil
+        trackLoopBuffer = nil
         currentBackingTrack = nil
         backingTrackDuration = 0
     }
@@ -902,8 +892,10 @@ final class MacAudioEngine: ObservableObject {
 
     /// Stop backing track playback
     func stopBackingTrack() {
-        trackSchedule = nil
-        trackPlayerNode?.stop()
+        if trackSchedule != nil {
+            trackSchedule = nil
+            trackPlayerNode?.stop()
+        }
         isBackingTrackPlaying = false
         backingTrackPosition = 0
         stopBackingTrackTimer()
@@ -922,36 +914,53 @@ final class MacAudioEngine: ObservableObject {
     /// Replace whatever is scheduled with the track from `seconds` to its end
     private func scheduleBackingTrack(from seconds: Double) -> Bool {
         guard let playerNode = trackPlayerNode,
-              let audioFile = trackAudioFile, audioFile.length > 0 else { return false }
+              let audioFile = trackAudioFile, seconds.isFinite else { return false }
 
         let sampleRate = audioFile.processingFormat.sampleRate
-        let startFrame = min(max(0, AVAudioFramePosition(seconds * sampleRate)), audioFile.length - 1)
+        let position = min(max(0, seconds), backingTrackDuration)
+        let startFrame = min(AVAudioFramePosition(position * sampleRate), audioFile.length - 1)
 
         let schedule = UUID()
+        let replacingPlayback = trackSchedule != nil
         trackSchedule = schedule
         trackStartOffset = Double(startFrame) / sampleRate
+        if replacingPlayback { playerNode.stop() }
 
-        playerNode.stop()
-        playerNode.scheduleSegment(
-            audioFile,
-            startingFrame: startFrame,
-            frameCount: AVAudioFrameCount(audioFile.length - startFrame),
-            at: nil,
-            completionCallbackType: .dataPlayedBack
-        ) { [weak self] _ in
-            DispatchQueue.main.async {
-                self?.handleTrackPlaybackComplete(of: schedule)
+        if let loop = trackLoopBuffer {
+            if startFrame > 0 {
+                playerNode.scheduleSegment(audioFile, startingFrame: startFrame,
+                                           frameCount: AVAudioFrameCount(audioFile.length - startFrame), at: nil)
+            }
+            playerNode.scheduleBuffer(loop, at: nil, options: .loops)
+        } else {
+            enqueueTrackSegment(audioFile, from: startFrame, schedule: schedule)
+            if currentBackingTrack?.loopEnabled == true {
+                // Queue the next pass so the seam doesn't wait for the UI thread.
+                enqueueTrackSegment(audioFile, from: 0, schedule: schedule)
             }
         }
         return true
     }
 
+    private func enqueueTrackSegment(_ audioFile: AVAudioFile, from startFrame: AVAudioFramePosition, schedule: UUID) {
+        trackPlayerNode?.scheduleSegment(
+            audioFile,
+            startingFrame: startFrame,
+            frameCount: AVAudioFrameCount(audioFile.length - startFrame),
+            at: nil,
+            completionCallbackType: engine.isInManualRenderingMode ? .dataRendered : .dataPlayedBack
+        ) { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.handleTrackPlaybackComplete(of: schedule)
+            }
+        }
+    }
+
     private func handleTrackPlaybackComplete(of schedule: UUID) {
         guard trackSchedule == schedule else { return }
 
-        // Check if looping is enabled
-        if let track = currentBackingTrack, track.loopEnabled, engine.isRunning {
-            seekBackingTrack(to: 0)
+        if currentBackingTrack?.loopEnabled == true, let audioFile = trackAudioFile, engine.isRunning {
+            enqueueTrackSegment(audioFile, from: 0, schedule: schedule)
         } else {
             stopBackingTrack()
         }
@@ -974,7 +983,12 @@ final class MacAudioEngine: ObservableObject {
               let nodeTime = playerNode.lastRenderTime,
               let playerTime = playerNode.playerTime(forNodeTime: nodeTime) else { return }
 
-        backingTrackPosition = trackStartOffset + Double(playerTime.sampleTime) / playerTime.sampleRate
+        let elapsed = trackStartOffset + Double(playerTime.sampleTime) / playerTime.sampleRate
+        if currentBackingTrack?.loopEnabled == true, backingTrackDuration > 0 {
+            backingTrackPosition = elapsed.truncatingRemainder(dividingBy: backingTrackDuration)
+        } else {
+            backingTrackPosition = min(elapsed, backingTrackDuration)
+        }
     }
 
     /// Update backing track volume
@@ -985,6 +999,77 @@ final class MacAudioEngine: ObservableObject {
 }
 
 // MARK: - Audio Device Info
+
+/// A menu checkmark means the output unit accepted the selection. A hardware
+/// ID can be reused, so only a UID can identify the same interface on relaunch.
+struct MacAudioOutputs {
+    enum Choice: Hashable {
+        case system
+        case device(AudioDeviceID)
+        case unavailable
+    }
+
+    private let defaults: UserDefaults
+    private let key = "mac.selectedOutputDevice"
+    private let change: (AudioDeviceID?) -> Bool
+    private(set) var devices: [AudioDeviceInfo] = []
+    private(set) var selection: Choice
+    private(set) var problem: String?
+
+    var selectedDevice: AudioDeviceInfo? {
+        guard case .device(let id) = selection else { return nil }
+        return devices.first { $0.id == id }
+    }
+
+    init(defaults: UserDefaults, change: @escaping (AudioDeviceID?) -> Bool) {
+        self.defaults = defaults
+        self.change = change
+        selection = defaults.string(forKey: key) == nil ? .system : .unavailable
+    }
+
+    mutating func scanFailed() {
+        problem = "Couldn’t read the audio outputs. Check the connection and refresh."
+    }
+
+    mutating func refresh(_ devices: [AudioDeviceInfo], restoring: Bool = false) {
+        let current = selectedDevice
+        self.devices = devices
+        problem = nil
+        if restoring, let uid = defaults.string(forKey: key),
+           let device = devices.first(where: { $0.uid == uid }) {
+            select(.device(device.id))
+        } else if let current, !devices.contains(where: { $0.id == current.id && $0.uid == current.uid }) {
+            // A refresh never reroutes the show. Let the player decide when
+            // to return to an interface that has been reconnected.
+            selection = .unavailable
+        }
+    }
+
+    mutating func select(_ choice: Choice) {
+        let requested: AudioDeviceInfo?
+        switch choice {
+        case .system: requested = nil
+        case .device(let id):
+            guard let device = devices.first(where: { $0.id == id }) else {
+                problem = "This output is no longer available. Refresh the list and try again."
+                return
+            }
+            requested = device
+        case .unavailable: return
+        }
+        guard change(requested?.id) else {
+            problem = "Couldn’t switch to \(requested?.name ?? "the system output"). Check the connection and try again."
+            return
+        }
+        selection = choice
+        if let uid = requested?.uid {
+            defaults.set(uid, forKey: key)
+        } else {
+            defaults.removeObject(forKey: key)
+        }
+        problem = nil
+    }
+}
 
 struct AudioDeviceInfo: Identifiable, Equatable {
     let id: AudioDeviceID

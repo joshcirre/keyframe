@@ -174,6 +174,45 @@ final class PersistenceTests: XCTestCase {
         XCTAssertNotNil(store.recoveryMessage)
     }
 
+    func testNamedCopyTracksWriteFailureUntilTheRetryActuallyFinishes() async throws {
+        let store = SessionStore(directory: directory)
+        let copy = Session(name: "Sunday")
+        store.currentSession = copy
+        store.savedSessions = [copy]
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let blocked = directory.appending(path: "Sessions")
+        try Data().write(to: blocked)
+
+        func save() async {
+            store.saveSessions()
+            store.saveCurrentSession()
+            store.writePendingSave()
+            await withCheckedContinuation { continuation in
+                store.afterPendingWrites { continuation.resume() }
+            }
+        }
+
+        await save()
+        XCTAssertTrue(store.currentSaveFailed)
+        XCTAssertTrue(store.savedCopyNeedsRetry(copy.id))
+        XCTAssertFalse(store.savedCopyNeedsRetry(UUID()))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: currentFile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: savedFile(copy).path))
+
+        store.recoveryMessage = nil
+        await save()
+        XCTAssertNil(store.recoveryMessage, "Repeated failures keep the inline warning without another alert")
+        XCTAssertTrue(store.currentSaveFailed)
+
+        store.recoveryMessage = "An unrelated plugin needs attention."
+        try FileManager.default.removeItem(at: blocked)
+        await save()
+        XCTAssertFalse(store.currentSaveFailed)
+        XCTAssertFalse(store.savedCopyNeedsRetry(copy.id))
+        XCTAssertEqual(store.recoveryMessage, "An unrelated plugin needs attention.")
+        XCTAssertEqual(SessionStore(directory: directory).savedSessions, [copy])
+    }
+
     // MARK: - Migration
 
     func testMigrationMovesSessionsOnceAndKeepsOldKeys() throws {

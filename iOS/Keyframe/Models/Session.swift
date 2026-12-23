@@ -519,7 +519,11 @@ extension Session {
 @MainActor
 final class SessionStore {
 
+    #if DEBUG && targetEnvironment(simulator)
+    static let shared = Walkthrough.enabled ? Walkthrough.library() : SessionStore()
+    #else
     static let shared = SessionStore()
+    #endif
 
     var currentSession: Session
     var savedSessions: [Session] = []
@@ -532,7 +536,15 @@ final class SessionStore {
     @ObservationIgnored private var pendingSave: DispatchWorkItem?
     /// Last version of each saved session sent to disk, so saving one does not rewrite the others.
     @ObservationIgnored private var storedSessions: [UUID: Session]
-    @ObservationIgnored private var failedSaves: Set<SessionFileStore.Slot> = []
+    private var failedSaves: [SessionFileStore.Slot: String] = [:]
+
+    var currentSaveFailed: Bool {
+        failedSaves[.current] != nil || savedCopyNeedsRetry(currentSession.id)
+    }
+
+    func savedCopyNeedsRetry(_ id: UUID) -> Bool {
+        failedSaves[.saved(id)] != nil
+    }
 
     private convenience init() {
         self.init(directory: SessionFileStore.defaultDirectory, legacyDefaults: .standard)
@@ -614,12 +626,21 @@ final class SessionStore {
 
     private func finishedSaving(_ session: Session, to slot: SessionFileStore.Slot, error: Error?) {
         guard let error else {
-            failedSaves.remove(slot)
+            clearSaveFailure(for: slot)
             return
         }
         // Report once, not on every retry, so that the message can be dismissed.
-        guard failedSaves.insert(slot).inserted else { return }
-        recoveryMessage = "\"\(session.name)\" could not be saved: \(error.localizedDescription)"
+        guard failedSaves[slot] == nil else { return }
+        let message = "\"\(session.name)\" could not be saved: \(error.localizedDescription)"
+        failedSaves[slot] = message
+        recoveryMessage = message
+    }
+
+    private func clearSaveFailure(for slot: SessionFileStore.Slot) {
+        guard let resolved = failedSaves[slot] else { return }
+        failedSaves[slot] = nil
+        // A retry can finish before Settings closes. Keep unrelated notices.
+        if recoveryMessage == resolved { recoveryMessage = failedSaves.values.first }
     }
 
     var controlBindings: [ControlBinding] {
@@ -720,7 +741,7 @@ final class SessionStore {
     }
 
     func saveSessions() {
-        for session in savedSessions where storedSessions[session.id] != session || failedSaves.contains(.saved(session.id)) {
+        for session in savedSessions where storedSessions[session.id] != session || savedCopyNeedsRetry(session.id) {
             storedSessions[session.id] = session
             write(session, to: .saved(session.id))
         }
@@ -728,7 +749,7 @@ final class SessionStore {
         let remainingIDs = Set(savedSessions.map(\.id))
         for id in storedSessions.keys where !remainingIDs.contains(id) {
             storedSessions[id] = nil
-            failedSaves.remove(.saved(id))
+            clearSaveFailure(for: .saved(id))
             fileStore.deleteSavedSession(id: id)
         }
     }

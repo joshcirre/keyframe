@@ -74,7 +74,8 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(try library.devices().items.map(\.name), ["Stage iPad"])
 
         // The code works once
-        await assertThrows("did not accept") { _ = try await client.pair(code: code, with: endpoint(of: host)) }
+        await assertThrows("already tried") { _ = try await client.pair(code: code, with: endpoint(of: host)) }
+        await assertThrows("no longer waiting") { _ = try await client.pair(code: wrong(code), with: endpoint(of: host)) }
 
         try host.forget(library.macID())
         XCTAssertNil(host.port)
@@ -101,7 +102,7 @@ final class SyncTests: XCTestCase {
         for _ in 0..<200 where (listener.port?.rawValue ?? 0) == 0 { try await Task.sleep(for: .milliseconds(10)) }
         // Many times, because states that arrive together once finished a connection twice
         for _ in 0..<40 {
-            let connection = NWConnection(to: .hostPort(host: "127.0.0.1", port: try XCTUnwrap(listener.port)), using: .nearby(keys: [("test", PairingCode().key)]))
+            let connection = NWConnection(to: .hostPort(host: "127.0.0.1", port: try XCTUnwrap(listener.port)), using: .nearby(keys: [("test", NWParameters.pairingKey)]))
             await assertThrows("did not answer in time") {
                 try await connection.limited(to: 0.03) { try await connection.open(on: .global()) }
             }
@@ -113,8 +114,16 @@ final class SyncTests: XCTestCase {
         let host = makeHost { _ in count += 1 }
         host.start()
         defer { host.stop() }
-        _ = host.beginPairing()
-        await assertThrows("did not accept") { _ = try await client.pair(code: PairingCode(), with: endpoint(of: host)) }
+        var codes = [host.beginPairing()]
+        host.onNewCode = { codes.append($0) }
+        await assertThrows("did not accept") { _ = try await client.pair(code: wrong(codes[0]), with: endpoint(of: host)) }
+        for _ in 0..<100 where codes.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(codes.count, 2)
+        // The code that was on screen is gone, and the new one works
+        await assertThrows("did not accept") { _ = try await client.pair(code: codes[0], with: endpoint(of: host)) }
+        for _ in 0..<100 where codes.count < 3 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(try ipadPairings.all(), [])
+        XCTAssertEqual(try macPairings.all(), [])
 
         let stranger = Pairing(deviceID: ipadID, name: "Stage iPad", secret: Data(repeating: 7, count: 32))
         await assertThrows("Pair them again") { try await client.sync(with: endpoint(of: host), pairing: stranger) }
@@ -150,9 +159,8 @@ final class SyncTests: XCTestCase {
         var stolen = package
         stolen.macID = other.deviceID
 
-        // Adding a Mac without the code, speaking for another Mac, and sending its setlists
+        // Speaking for another Mac, and sending its setlists
         let requests = [
-            NearbyRequest(macID: UUID(), macName: "Rogue", newSecret: Data(repeating: 1, count: 32)),
             NearbyRequest(macID: other.deviceID, macName: "Rogue", package: stolen),
             NearbyRequest(macID: macID, macName: "Rogue", package: stolen)
         ]
@@ -172,7 +180,7 @@ final class SyncTests: XCTestCase {
 
     /// MIDI arrives on the main thread of the iPad, so a request must not be read there.
     func testRequestsAreReadOffTheMainThread() async throws {
-        let key = PairingCode().key
+        let key = NWParameters.pairingKey
         let listener = try NWListener(using: .nearby(keys: [("test", key)]))
         defer { listener.cancel() }
         let accepted = AsyncStream<NWConnection> { continuation in
@@ -263,6 +271,109 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(plain.publishedAt.timeIntervalSince1970, 1_798_966_800)
     }
 
+    /// The first, a middle or the last character is wrong.
+    private func wrong(_ code: PairingCode, at index: Int = 3) throws -> PairingCode {
+        var text = Array(code.text)
+        text[index] = text[index] == "A" ? "B" : "A"
+        return try PairingCode(String(text))
+    }
+
+    /// Connects as a Mac and stops right after the iPad answered.
+    private func startPairing(with host: NearbyHost) async throws -> NWConnection {
+        let connection = NWConnection(to: try await endpoint(of: host), using: .nearby(keys: [(NWParameters.pairingIdentity, NWParameters.pairingKey)]))
+        try await connection.open(on: .global())
+        let key = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        try await connection.sendRequest(NearbyRequest(macID: UUID(), macName: "Slow", publicKey: key), key: NWParameters.pairingKey)
+        let response: NearbyResponse = try await connection.receiveMessage()
+        XCTAssertNotNil(response.publicKey, response.problem ?? "")
+        return connection
+    }
+
+    func testAnotherOfferEndsAnAttempt() async throws {
+        let host = makeHost()
+        var renewed = 0
+        host.onNewCode = { _ in renewed += 1 }
+        _ = host.beginPairing()
+        host.start()
+        defer { host.stop() }
+
+        for cancelsFirst in [true, false] {
+            let old = try await startPairing(with: host)
+            if cancelsFirst { host.cancelPairing() }
+            let code = host.beginPairing()
+            await assertThrows("closed too early") { _ = try await old.receivePairing(\.commitment) }
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertEqual(renewed, 0)
+            let name = try await client.pair(code: code, with: endpoint(of: host))
+            XCTAssertEqual(name, "Stage iPad")
+            _ = host.beginPairing()
+        }
+        XCTAssertEqual(try ipadPairings.all().map(\.name), ["Studio"])
+    }
+
+    func testIPadDoesNotPairWhenTheMacCannotSave() async throws {
+        let host = makeHost()
+        let code = host.beginPairing()
+        var ended = 0, renewed = 0
+        host.onPairingEnded = { _ in ended += 1 }
+        host.onNewCode = { _ in renewed += 1 }
+        host.start()
+        defer { host.stop() }
+
+        // A folder is in the way of the file
+        let file = folder.appending(path: "Mac.json")
+        try FileManager.default.createDirectory(at: file.appendingPathExtension("new").appending(path: "x"), withIntermediateDirectories: true)
+        let broken = PairingStore(file: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: file.appendingPathExtension("new").path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.appendingPathExtension("new").path) }
+        await assertThrows("Could not save") {
+            _ = try await NearbyClient(library: library, pairings: broken, macName: "Studio").pair(code: code, with: endpoint(of: host))
+        }
+        for _ in 0..<100 where renewed == 0 { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual([ended, renewed], [0, 1])
+        XCTAssertEqual(try ipadPairings.all(), [])
+    }
+
+    func testPairingStopsAfterFiveWrongCodes() async throws {
+        let host = makeHost()
+        var code = host.beginPairing(), ended = 0, renewed = 0
+        host.onNewCode = { code = $0; renewed += 1 }
+        host.onPairingEnded = { if $0 == nil { ended += 1 } }
+        host.start()
+        defer { host.stop() }
+        let endpoint = try await endpoint(of: host)
+        for attempt in 1...5 {
+            await assertThrows("did not accept") { _ = try await client.pair(code: wrong(code, at: attempt % 4), with: endpoint) }
+            for _ in 0..<100 where renewed + ended < attempt { try await Task.sleep(for: .milliseconds(10)) }
+        }
+        XCTAssertEqual([renewed, ended], [4, 1])
+        XCTAssertNil(host.port)
+        XCTAssertEqual(try ipadPairings.all(), [])
+    }
+
+    /// Someone in between has their own keys with each side, so nothing they pass on fits.
+    func testPassingOnTheProofsDoesNotWork() throws {
+        typealias Key = Curve25519.KeyAgreement.PrivateKey
+        let code = PairingCode(), macKey = Key(), ipadKey = Key(), middle = Key()
+        func party(_ key: Key, _ name: String) -> PairingExchange.Party { .init(id: ipadID, name: name, publicKey: key.publicKey.rawRepresentation) }
+        let mac = try PairingExchange(code: code, privateKey: macKey, mac: party(macKey, "Mac"), iPad: party(middle, "iPad"))
+        let ipad = try PairingExchange(code: code, privateKey: ipadKey, mac: party(middle, "Mac"), iPad: party(ipadKey, "iPad"))
+        XCTAssertFalse(ipad.check(0, by: .mac, commitment: mac.commitment(0, by: .mac), nonce: mac.nonce(0)))
+        XCTAssertFalse(mac.check(0, by: .iPad, commitment: ipad.commitment(0, by: .iPad), nonce: ipad.nonce(0)))
+
+        // Without anyone in between it fits, but not for another round or the other side
+        let real = try PairingExchange(code: code, privateKey: macKey, mac: party(macKey, "Mac"), iPad: party(ipadKey, "iPad"))
+        let other = try PairingExchange(code: code, privateKey: ipadKey, mac: party(macKey, "Mac"), iPad: party(ipadKey, "iPad"))
+        for round in 0..<4 { XCTAssertTrue(other.check(round, by: .mac, commitment: real.commitment(round, by: .mac), nonce: real.nonce(round))) }
+        XCTAssertFalse(other.check(1, by: .mac, commitment: real.commitment(0, by: .mac), nonce: real.nonce(0)))
+        XCTAssertFalse(other.check(0, by: .iPad, commitment: real.commitment(0, by: .mac), nonce: real.nonce(0)))
+        XCTAssertEqual(real.secret, other.secret)
+        XCTAssertTrue(other.check(.agreed, by: .mac, proof: real.proof(.agreed, by: .mac)))
+        XCTAssertFalse(other.check(.saved, by: .mac, proof: real.proof(.agreed, by: .mac)))
+        XCTAssertFalse(other.check(.agreed, by: .iPad, proof: real.proof(.agreed, by: .mac)))
+        XCTAssertNotEqual(mac.secret, ipad.secret)
+    }
+
     func testCodeRunsOut() async throws {
         let host = makeHost()
         var ended = 0
@@ -277,9 +388,10 @@ final class SyncTests: XCTestCase {
 
     func testCodes() throws {
         let code = PairingCode()
+        XCTAssertEqual(code.text.count, 4)
         XCTAssertEqual(try PairingCode(" \(code.text.lowercased()) "), code)
-        XCTAssertNotEqual(PairingCode(), code)
-        for text in ["", "ABCD", code.text + "A", "ABCD-EFGH-JKLM-NPQ0"] { XCTAssertThrowsError(try PairingCode(text)) }
+        XCTAssertGreaterThan(Set((0..<50).map { _ in PairingCode().text }).count, 40)
+        for text in ["", "ABC", code.text + "A", "ABC0"] { XCTAssertThrowsError(try PairingCode(text)) }
     }
 
     func testSecretsAreOnlyReadableByTheOwner() throws {

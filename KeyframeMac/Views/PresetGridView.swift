@@ -1,199 +1,301 @@
 import SwiftUI
 
-// MARK: - Song Grid View (formerly PresetGridView)
+/// The document stores MIDI targets as indices. Edit a whole song as a value
+/// so that cancelling either sheet also cancels its pending assignments.
+struct SongDraft: Identifiable {
+    var song: MacSong
+    private(set) var triggers: [SongTriggerMapping]
+    private let originalTriggerIDs: Set<UUID>
+    let isNew: Bool
+    var id: UUID { song.id }
 
-/// Grid view for selecting and managing songs with their presets/sections
+    init(song: MacSong, mappings: [SongTriggerMapping], isNew: Bool = false) {
+        self.song = song
+        self.isNew = isNew
+        triggers = mappings.filter { $0.targetSongId == song.id }
+        originalTriggerIDs = Set(triggers.map(\.id))
+    }
+
+    func assignments(at index: Int) -> [SongTriggerMapping] {
+        triggers.filter { $0.targetSectionIndex == index }
+    }
+
+    mutating func learn(_ mapping: SongTriggerMapping) {
+        triggers.removeAll { $0.hasSameInput(as: mapping) }
+        triggers.append(mapping)
+    }
+
+    mutating func clear(_ mapping: SongTriggerMapping) {
+        triggers.removeAll { $0.id == mapping.id }
+    }
+
+    mutating func removeSection(at index: Int) {
+        guard song.sections.indices.contains(index) else { return }
+        song.sections.remove(at: index)
+        for i in song.sections.indices { song.sections[i].order = i }
+        triggers.removeAll { $0.targetSectionIndex == index }
+        for i in triggers.indices {
+            if let target = triggers[i].targetSectionIndex, target > index {
+                triggers[i].targetSectionIndex = target - 1
+            }
+        }
+    }
+
+    /// Keep unaffected triggers in their original order. Only an explicitly
+    /// learned input can displace an assignment from another song.
+    func merged(with current: [SongTriggerMapping]) -> [SongTriggerMapping] {
+        let new = triggers.filter { !originalTriggerIDs.contains($0.id) }
+        let kept = current.compactMap { item -> SongTriggerMapping? in
+            if originalTriggerIDs.contains(item.id) { return triggers.first { $0.id == item.id } }
+            return new.contains { $0.hasSameInput(as: item) } ? nil : item
+        }
+        return (kept + new).map { item in
+            guard item.targetSongId == id, let index = item.targetSectionIndex,
+                  song.sections.indices.contains(index) else { return item }
+            var updated = item
+            updated.displayName = "\(song.name) / \(song.sections[index].name)"
+            return updated
+        }
+    }
+
+    func save(to store: MacSessionStore, midi: MacMIDIEngine) {
+        var session = store.currentSession
+        var selection = store.currentSectionIndex
+        if let index = session.songs.firstIndex(where: { $0.id == id }) {
+            let old = session.songs[index].sections
+            if store.currentSongId == id, let active = selection, old.indices.contains(active) {
+                selection = song.sections.firstIndex { $0.id == old[active].id }
+                    ?? (song.sections.isEmpty ? nil : min(max(0, active - 1), song.sections.count - 1))
+            }
+            session.songs[index] = song
+        } else if isNew {
+            session.songs.append(song)
+        } else { return }
+        session.songTriggerMappings = merged(with: session.songTriggerMappings)
+        store.currentSession = session
+        if midi.songTriggerMappings != session.songTriggerMappings {
+            midi.songTriggerMappings = session.songTriggerMappings
+        }
+        // A reorder can change every global index after the edited song.
+        // Publish the new bank and its selection together.
+        let suppressed = store.suppressBroadcast
+        store.suppressBroadcast = true
+        if selection != store.currentSectionIndex { store.currentSectionIndex = selection }
+        store.suppressBroadcast = suppressed
+        store.saveCurrentSession()
+        if !suppressed { store.onSectionListChanged?() }
+    }
+}
+
+private extension SongTriggerMapping {
+    func hasSameInput(as other: Self) -> Bool {
+        triggerType == other.triggerType && data1 == other.data1 &&
+        channel == other.channel && sourceName == other.sourceName
+    }
+}
+
+private struct SectionEdit: Identifiable {
+    let draft: SongDraft
+    let section: SongSection
+    var id: UUID { section.id }
+}
+
 struct PresetGridView: View {
     @EnvironmentObject var sessionStore: MacSessionStore
     @EnvironmentObject var audioEngine: MacAudioEngine
     @EnvironmentObject var midiEngine: MacMIDIEngine
     @ObservedObject var themeProvider: ThemeProvider = .shared
-
-    @State private var showingNewSongSheet = false
-    @State private var editingSong: MacSong?
+    @State private var editingSong: SongDraft?
+    @State private var editingSection: SectionEdit?
     @State private var songToDelete: MacSong?
     @State private var expandedSongIds: Set<UUID> = []
-
     private var colors: ThemeColors { themeProvider.colors }
+    private var songs: [MacSong] { sessionStore.currentSession.songs }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header
-            headerView
-
-            // Song List
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(sessionStore.currentSession.songs) { song in
-                        SongRow(
-                            song: song,
-                            isExpanded: expandedSongIds.contains(song.id),
-                            isCurrentSong: sessionStore.currentSongId == song.id,
-                            currentSectionIndex: sessionStore.currentSongId == song.id ? sessionStore.currentSectionIndex : nil,
-                            colors: colors,
-                            midiEngine: midiEngine,
-                            sessionStore: sessionStore,
-                            audioEngine: audioEngine,
-                            existingMappings: midiEngine.songTriggerMappings,
-                            onToggleExpand: { toggleExpand(song) },
-                            onSelectSong: { selectSong(song) },
-                            onSelectSection: { sectionIndex in selectSection(song: song, sectionIndex: sectionIndex) },
-                            onEdit: { editingSong = song },
-                            onDelete: { songToDelete = song },
-                            onAddSection: { addSection(to: song) },
-                            onMIDILearnSection: { sectionIndex in startMIDILearnForSection(song: song, sectionIndex: sectionIndex) },
-                            onUpdateSection: { sectionIndex, updatedSection in updateSection(song: song, sectionIndex: sectionIndex, section: updatedSection) },
-                            onDeleteSection: { sectionIndex in deleteSection(song: song, sectionIndex: sectionIndex) }
-                        )
-                    }
-
-                    // Add new song button
-                    addSongButton
+            header
+            if songs.isEmpty {
+                ContentUnavailableView {
+                    Label("No songs yet", systemImage: "music.note.list")
+                } description: {
+                    Text("Create a song to save a mix for each section.")
+                } actions: {
+                    Button("New song", action: newSong).buttonStyle(MacButtonStyle(colors, .primary))
                 }
-                .padding(16)
-            }
-            .background(colors.windowBackground)
-        }
-        .sheet(isPresented: $showingNewSongSheet) {
-            SongEditorSheet(
-                song: nil,
-                onSave: { newSong in
-                    var session = sessionStore.currentSession
-                    session.songs.append(newSong)
-                    sessionStore.currentSession = session
-                    sessionStore.saveCurrentSession()
-                    expandedSongIds.insert(newSong.id)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(songs) { song in songRow(song) }
+                    }.padding(12)
                 }
-            )
-            .environmentObject(audioEngine)
-            .environmentObject(sessionStore)
-        }
-        .sheet(item: $editingSong) { song in
-            SongEditorSheet(
-                song: song,
-                onSave: { updatedSong in
-                    if let index = sessionStore.currentSession.songs.firstIndex(where: { $0.id == song.id }) {
-                        var session = sessionStore.currentSession
-                        session.songs[index] = updatedSong
-                        sessionStore.currentSession = session
-                        sessionStore.saveCurrentSession()
-                    }
-                }
-            )
-            .environmentObject(audioEngine)
-            .environmentObject(sessionStore)
-        }
-        .alert("Delete Song?", isPresented: Binding(
-            get: { songToDelete != nil },
-            set: { if !$0 { songToDelete = nil } }
-        )) {
-            Button("Cancel", role: .cancel) { songToDelete = nil }
-            Button("Delete", role: .destructive) {
-                if let song = songToDelete {
-                    deleteSong(song)
-                }
-                songToDelete = nil
-            }
-        } message: {
-            if let song = songToDelete {
-                Text("Are you sure you want to delete \"\(song.name)\" and all its sections?")
             }
         }
+        .foregroundStyle(colors.primaryText)
+        .background(colors.windowBackground)
+        .macAppearance(colors)
+        .sheet(item: $editingSong) { draft in
+            SongEditorSheet(draft: draft, colors: colors, onSave: saveSong)
+        }
+        .sheet(item: $editingSection) { edit in
+            SectionEditorSheet(draft: edit.draft, section: edit.section, colors: colors, onSave: saveSong)
+        }
+        .alert("Delete song?", isPresented: Binding(
+            get: { songToDelete != nil }, set: { if !$0 { songToDelete = nil } }
+        ), presenting: songToDelete) { song in
+            Button("Cancel", role: .cancel) {}
+            Button("Delete", role: .destructive) { deleteSong(song) }
+        } message: { song in
+            Text("“\(song.name)” and all its sections and MIDI triggers will be removed.")
+        }
+        .onAppear {
+            if let id = sessionStore.currentSongId { expandedSongIds.insert(id) }
+        }
+        .onDisappear { midiEngine.cancelSongTriggerLearn() }
     }
 
-    // MARK: - Header
-
-    private var headerView: some View {
-        HStack(spacing: 12) {
-            // Current song/section info (takes full width)
-            if let songId = sessionStore.currentSongId,
-               let song = sessionStore.currentSession.songs.first(where: { $0.id == songId }) {
-                HStack(spacing: 8) {
-                    Text(song.name.uppercased())
-                        .font(TEFonts.mono(12, weight: .bold))
-                        .foregroundColor(colors.primaryText)
-
-                    if let sectionIndex = sessionStore.currentSectionIndex,
-                       sectionIndex < song.sections.count {
-                        Text("›")
-                            .foregroundColor(colors.secondaryText)
-                        Text(song.sections[sectionIndex].name.uppercased())
-                            .font(TEFonts.mono(11))
-                            .foregroundColor(colors.secondaryText)
-                    }
-
-                    if let bpm = song.bpm {
-                        Text("•")
-                            .foregroundColor(colors.secondaryText)
-                        Text("\(Int(bpm)) BPM")
-                            .font(TEFonts.mono(11))
-                            .foregroundColor(colors.secondaryText)
-                    }
-
-                    if let scale = song.scale, let root = song.rootNote {
-                        Text("•")
-                            .foregroundColor(colors.secondaryText)
-                        Text("\(root.rawValue) \(scale.shortName)")
-                            .font(TEFonts.mono(11))
-                            .foregroundColor(colors.secondaryText)
-                    }
+    private var header: some View {
+        HStack(spacing: 10) {
+            if let song = songs.first(where: { $0.id == sessionStore.currentSongId }) {
+                Image(systemName: "music.note").foregroundStyle(colors.accentInk)
+                Text(song.name).panelFont(.headline)
+                if let index = sessionStore.currentSectionIndex, song.sections.indices.contains(index) {
+                    Image(systemName: "chevron.right").panelFont(.caption).foregroundStyle(colors.secondaryText)
+                    Text(song.sections[index].name).panelFont(.headline).foregroundStyle(colors.accentInk)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(colors.accent.opacity(0.15))
-                .overlay(Rectangle().strokeBorder(colors.accent, lineWidth: 1))
+            } else {
+                Text("Songs").panelFont(.headline)
+                Text("\(songs.count)").monospacedDigit().foregroundStyle(colors.secondaryText)
             }
-
-            Spacer()
-
-            Button(action: { showingNewSongSheet = true }) {
-                HStack(spacing: 4) {
-                    Image(systemName: "plus")
-                    Text("NEW SONG")
-                }
-                .font(TEFonts.mono(11, weight: .bold))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .foregroundColor(.white)
-                .background(colors.accent)
-                .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-            }
-            .buttonStyle(.plain)
+            Spacer(minLength: 0)
+            Button("New song", systemImage: "plus", action: newSong)
+                .buttonStyle(MacButtonStyle(colors, .primary))
+                .fixedSize()
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
+        .lineLimit(1)
+        .padding(.horizontal, 14).padding(.vertical, 10)
         .background(colors.sectionBackground)
-        .overlay(Rectangle().frame(height: colors.borderWidth).foregroundColor(colors.border), alignment: .bottom)
+        .overlay(alignment: .bottom) { Divider() }
     }
 
-    // MARK: - Add Song Button
-
-    private var addSongButton: some View {
-        Button(action: { showingNewSongSheet = true }) {
-            HStack(spacing: 8) {
-                Image(systemName: "plus")
-                    .font(TEFonts.mono(14, weight: .bold))
-                Text("ADD SONG")
-                    .font(TEFonts.mono(12, weight: .bold))
+    private func songRow(_ song: MacSong) -> some View {
+        let expanded = expandedSongIds.contains(song.id)
+        let active = sessionStore.currentSongId == song.id
+        return VStack(spacing: 0) {
+            HStack(spacing: 4) {
+                Button { toggleExpand(song) } label: {
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                }
+                .buttonStyle(MacButtonStyle(colors, .plain))
+                .accessibilityLabel("\(expanded ? "Collapse" : "Expand") \(song.name)")
+                Button { selectSong(song) } label: {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(song.name)
+                                .panelFont(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(active ? colors.accentInk : colors.primaryText)
+                            Text(song.summary)
+                                .monospacedDigit().foregroundStyle(colors.secondaryText)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .lineLimit(1).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Start \(song.name) from the first section")
+                .accessibilityAddTraits(active ? .isSelected : [])
+                Button { editSong(song) } label: { Image(systemName: "pencil") }
+                    .buttonStyle(MacButtonStyle(colors, .plain))
+                    .accessibilityLabel("Edit \(song.name)").help("Edit song")
+                Menu { songActions(song) } label: { Image(systemName: "ellipsis.circle") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden)
+                    .frame(width: 30, height: 30).accessibilityLabel("Actions for \(song.name)")
             }
-            .foregroundColor(colors.secondaryText)
-            .frame(maxWidth: .infinity)
-            .frame(height: 60)
-            .background(colors.controlBackground)
-            .overlay(
-                Rectangle()
-                    .strokeBorder(style: StrokeStyle(lineWidth: colors.borderWidth, dash: [6, 3]))
-                    .foregroundColor(colors.border.opacity(0.5))
-            )
+            .padding(.vertical, 5)
+            .contextMenu { songActions(song) }
+            if expanded {
+                Divider().padding(.vertical, 5)
+                ForEach(Array(song.sections.enumerated()), id: \.element.id) { index, section in
+                    SongSectionRow(section: section, index: index, songID: song.id, colors: colors,
+                        active: active && sessionStore.currentSectionIndex == index,
+                        mappings: midiEngine.songTriggerMappings.filter {
+                            $0.targetSongId == song.id && $0.targetSectionIndex == index
+                        },
+                        select: { selectSection(song: song, sectionIndex: index) },
+                        edit: {
+                            midiEngine.cancelSongTriggerLearn()
+                            editingSection = SectionEdit(draft: draft(for: song), section: section)
+                        },
+                        learn: {
+                            midiEngine.startSongTriggerLearn(songId: song.id, songName: song.name,
+                                sectionIndex: index, sectionName: section.name)
+                        },
+                        clear: { midiEngine.removeSongTriggerMapping($0) })
+                }
+                HStack {
+                    Button("Add section", systemImage: "plus") { addSection(to: song) }
+                        .buttonStyle(MacButtonStyle(colors, .plain)).help("Capture the current mix in a new section")
+                    Spacer()
+                }.padding(.top, 4)
+            }
         }
-        .buttonStyle(.plain)
-        .padding(.top, 8)
+        .macPanel(colors, inset: 9)
+        .overlay { if active { RoundedRectangle(cornerRadius: ThemeStyle.radius(11)).strokeBorder(colors.accentInk, lineWidth: 1.5) } }
     }
 
-    // MARK: - Actions
+    @ViewBuilder private func songActions(_ song: MacSong) -> some View {
+        Button("Select song") { selectSong(song) }
+        Button("Add section") { addSection(to: song) }
+        Button("Edit song") { editSong(song) }
+        Divider()
+        Button("Delete song", role: .destructive) { songToDelete = song }
+    }
+
+    private func newSong() {
+        midiEngine.cancelSongTriggerLearn()
+        let intro = SongSection(name: "Intro", channelStates: audioEngine.captureChannelStates())
+        let song = MacSong(name: "", bpm: 120, sections: [intro], order: songs.count)
+        editingSong = SongDraft(song: song, mappings: [], isNew: true)
+    }
+
+    private func draft(for song: MacSong) -> SongDraft {
+        SongDraft(song: song, mappings: sessionStore.currentSession.songTriggerMappings)
+    }
+
+    private func editSong(_ song: MacSong) {
+        midiEngine.cancelSongTriggerLearn()
+        editingSong = draft(for: song)
+    }
+
+    private func saveSong(_ draft: SongDraft) {
+        draft.save(to: sessionStore, midi: midiEngine)
+        if draft.isNew { expandedSongIds.insert(draft.id) }
+    }
+
+    private func addSection(to song: MacSong) {
+        var updated = draft(for: song)
+        updated.song.addSection(mix: audioEngine.captureChannelStates())
+        saveSong(updated)
+        expandedSongIds.insert(song.id)
+    }
+
+    private func deleteSong(_ song: MacSong) {
+        if midiEngine.songTriggerLearnTarget?.songId == song.id { midiEngine.cancelSongTriggerLearn() }
+        sessionStore.currentSession.songs.removeAll { $0.id == song.id }
+        sessionStore.currentSession.songTriggerMappings.removeAll { $0.targetSongId == song.id }
+        midiEngine.songTriggerMappings.removeAll { $0.targetSongId == song.id }
+        expandedSongIds.remove(song.id)
+        if sessionStore.currentSongId == song.id {
+            sessionStore.currentSongId = nil
+            sessionStore.currentSectionIndex = nil
+        }
+        sessionStore.saveCurrentSession()
+        if !sessionStore.suppressBroadcast { sessionStore.onSectionListChanged?() }
+    }
 
     private func toggleExpand(_ song: MacSong) {
         if expandedSongIds.contains(song.id) {
+            if midiEngine.songTriggerLearnTarget?.songId == song.id { midiEngine.cancelSongTriggerLearn() }
             expandedSongIds.remove(song.id)
         } else {
             expandedSongIds.insert(song.id)
@@ -267,1857 +369,657 @@ struct PresetGridView: View {
         print("PresetGridView: Applied section '\(section.name)'")
     }
 
-    private func addSection(to song: MacSong) {
-        guard let index = sessionStore.currentSession.songs.firstIndex(where: { $0.id == song.id }) else { return }
+}
 
-        var updatedSong = song
-        let newSection = SongSection(
-            name: "Section \(song.sections.count + 1)",
-            channelStates: audioEngine.captureChannelStates(),
-            order: song.sections.count
-        )
-        updatedSong.sections.append(newSection)
-
-        var session = sessionStore.currentSession
-        session.songs[index] = updatedSong
-        sessionStore.currentSession = session
-        sessionStore.saveCurrentSession()
+private extension MacSong {
+    var summary: String {
+        var info: [String] = []
+        if let rootNote, let scale { info.append("\(rootNote.musicalName) \(scale.displayName.lowercased())") }
+        if let bpm { info.append("\(bpm.formatted(.number.precision(.fractionLength(0...2)))) BPM") }
+        info.append(sections.count == 1 ? "1 section" : "\(sections.count) sections")
+        return info.joined(separator: "   ·   ")
     }
 
-    private func updateSection(song: MacSong, sectionIndex: Int, section: SongSection) {
-        guard let songIndex = sessionStore.currentSession.songs.firstIndex(where: { $0.id == song.id }),
-              sectionIndex < song.sections.count else { return }
-
-        var updatedSong = song
-        updatedSong.sections[sectionIndex] = section
-
-        var session = sessionStore.currentSession
-        session.songs[songIndex] = updatedSong
-        sessionStore.currentSession = session
-        sessionStore.saveCurrentSession()
-    }
-
-    private func deleteSection(song: MacSong, sectionIndex: Int) {
-        guard let songIndex = sessionStore.currentSession.songs.firstIndex(where: { $0.id == song.id }),
-              sectionIndex < song.sections.count else { return }
-
-        var updatedSong = song
-        updatedSong.sections.remove(at: sectionIndex)
-
-        // Update current section index if needed
-        if sessionStore.currentSongId == song.id,
-           let currentIndex = sessionStore.currentSectionIndex {
-            if sectionIndex == currentIndex {
-                // Deleted current section - select previous or first
-                sessionStore.currentSectionIndex = max(0, sectionIndex - 1)
-            } else if sectionIndex < currentIndex {
-                // Deleted section before current - adjust index
-                sessionStore.currentSectionIndex = currentIndex - 1
-            }
-        }
-
-        var session = sessionStore.currentSession
-        session.songs[songIndex] = updatedSong
-        sessionStore.currentSession = session
-        sessionStore.saveCurrentSession()
-    }
-
-    private func deleteSong(_ song: MacSong) {
-        sessionStore.currentSession.songs.removeAll { $0.id == song.id }
-
-        if sessionStore.currentSongId == song.id {
-            sessionStore.currentSongId = sessionStore.currentSession.songs.first?.id
-            sessionStore.currentSectionIndex = nil
-        }
-
-        sessionStore.saveCurrentSession()
-    }
-
-    // MARK: - MIDI Learn (Section/Preset Level Only)
-
-    private func startMIDILearnForSection(song: MacSong, sectionIndex: Int) {
-        guard sectionIndex < song.sections.count else { return }
-        let section = song.sections[sectionIndex]
-
-        // Toggle: if already learning this section, cancel
-        if midiEngine.songTriggerLearnTarget?.songId == song.id &&
-           midiEngine.songTriggerLearnTarget?.sectionIndex == sectionIndex {
-            midiEngine.cancelSongTriggerLearn()
-        } else {
-            // Set up the callback to save the mapping when learned
-            midiEngine.onSongTriggerLearned = { [weak sessionStore] mapping in
-                guard let store = sessionStore else { return }
-                store.addSongTriggerMapping(mapping)
-            }
-            midiEngine.startSongTriggerLearn(
-                songId: song.id,
-                songName: song.name,
-                sectionIndex: sectionIndex,
-                sectionName: section.name
-            )
-        }
+    mutating func addSection(mix: [MacChannelState]) {
+        sections.append(SongSection(name: "Section \(sections.count + 1)", channelStates: mix, order: sections.count))
     }
 }
 
-// MARK: - Song Row
-
-struct SongRow: View {
-    let song: MacSong
-    let isExpanded: Bool
-    let isCurrentSong: Bool
-    let currentSectionIndex: Int?
-    let colors: ThemeColors
-    let midiEngine: MacMIDIEngine
-    let sessionStore: MacSessionStore
-    let audioEngine: MacAudioEngine
-    let existingMappings: [SongTriggerMapping]
-    let onToggleExpand: () -> Void
-    let onSelectSong: () -> Void
-    let onSelectSection: (Int) -> Void
-    let onEdit: () -> Void
-    let onDelete: () -> Void
-    let onAddSection: () -> Void
-    let onMIDILearnSection: (Int) -> Void
-    let onUpdateSection: (Int, SongSection) -> Void
-    let onDeleteSection: (Int) -> Void
-
-    @State private var isHovering = false
-
-    var body: some View {
-        VStack(spacing: 0) {
-            // Song header row
-            HStack(spacing: 0) {
-                // Expand/collapse button - larger click area
-                Button(action: onToggleExpand) {
-                    HStack {
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(TEFonts.mono(10, weight: .bold))
-                            .foregroundColor(colors.secondaryText)
-                    }
-                    .frame(width: 36, height: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                // Song name and info - larger click area
-                Button(action: onSelectSong) {
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(song.name.uppercased())
-                                .font(TEFonts.mono(13, weight: .bold))
-                                .foregroundColor(isCurrentSong ? colors.accent : colors.primaryText)
-
-                            HStack(spacing: 8) {
-                                if let bpm = song.bpm {
-                                    Text("\(Int(bpm)) BPM")
-                                        .font(TEFonts.mono(10))
-                                        .foregroundColor(colors.secondaryText)
-                                }
-                                if let scale = song.scale, let root = song.rootNote {
-                                    Text("\(root.rawValue) \(scale.shortName)")
-                                        .font(TEFonts.mono(10))
-                                        .foregroundColor(colors.secondaryText)
-                                }
-                                Text("\(song.sections.count) sections")
-                                    .font(TEFonts.mono(10))
-                                    .foregroundColor(colors.secondaryText)
-                            }
-                        }
-
-                        Spacer()
-                    }
-                    .frame(maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                // Action buttons (show on hover)
-                if isHovering {
-                    HStack(spacing: 8) {
-                        Button(action: onAddSection) {
-                            Image(systemName: "plus.circle")
-                                .font(TEFonts.mono(12))
-                                .foregroundColor(colors.accent)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Add Section")
-
-                        Button(action: onEdit) {
-                            Image(systemName: "pencil")
-                                .font(TEFonts.mono(12))
-                                .foregroundColor(colors.secondaryText)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Edit Song")
-
-                        Button(action: onDelete) {
-                            Image(systemName: "trash")
-                                .font(TEFonts.mono(12))
-                                .foregroundColor(colors.error)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Delete Song")
-                    }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
-            .background(isCurrentSong ? colors.accent.opacity(0.1) : colors.controlBackground)
-            .overlay(Rectangle().strokeBorder(isCurrentSong ? colors.accent : colors.border, lineWidth: colors.borderWidth))
-            .onHover { isHovering = $0 }
-            .contextMenu {
-                Button(action: onSelectSong) {
-                    Label("Select Song", systemImage: "play.circle")
-                }
-                Divider()
-                Button(action: onAddSection) {
-                    Label("Add Section", systemImage: "plus.circle")
-                }
-                Button(action: onEdit) {
-                    Label("Edit Song", systemImage: "pencil")
-                }
-                Divider()
-                Button(action: onDelete) {
-                    Label("Delete Song", systemImage: "trash")
-                }
-            }
-
-            // Sections (when expanded)
-            if isExpanded {
-                VStack(spacing: 0) {
-                    ForEach(Array(song.sections.enumerated()), id: \.element.id) { index, section in
-                        SectionRow(
-                            section: section,
-                            sectionIndex: index,
-                            songId: song.id,
-                            songName: song.name,
-                            isCurrentSection: isCurrentSong && currentSectionIndex == index,
-                            colors: colors,
-                            midiEngine: midiEngine,
-                            sessionStore: sessionStore,
-                            audioEngine: audioEngine,
-                            existingMappings: existingMappings,
-                            onSelect: { onSelectSection(index) },
-                            onMIDILearn: { onMIDILearnSection(index) },
-                            onUpdate: { updatedSection in onUpdateSection(index, updatedSection) },
-                            onDelete: { onDeleteSection(index) }
-                        )
-                    }
-
-                    // Add section button
-                    Button(action: onAddSection) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "plus")
-                                .font(TEFonts.mono(10))
-                            Text("ADD SECTION")
-                                .font(TEFonts.mono(10, weight: .medium))
-                        }
-                        .foregroundColor(colors.secondaryText)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .background(colors.windowBackground)
-                        .overlay(
-                            Rectangle()
-                                .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4, 2]))
-                                .foregroundColor(colors.border.opacity(0.5))
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.leading, 32)
-                    .padding(.trailing, 12)
-                    .padding(.vertical, 4)
-                }
-                .background(colors.windowBackground.opacity(0.5))
-            }
-        }
-    }
-}
-
-// MARK: - Section Row
-
-struct SectionRow: View {
+private struct SongSectionRow: View {
+    @EnvironmentObject private var midi: MacMIDIEngine
     let section: SongSection
-    let sectionIndex: Int
-    let songId: UUID
-    let songName: String
-    let isCurrentSection: Bool
+    let index: Int
+    let songID: UUID
     let colors: ThemeColors
-    let midiEngine: MacMIDIEngine
-    let sessionStore: MacSessionStore
-    let audioEngine: MacAudioEngine
-    let existingMappings: [SongTriggerMapping]
-    let onSelect: () -> Void
-    let onMIDILearn: () -> Void
-    let onUpdate: (SongSection) -> Void
-    var onDelete: (() -> Void)? = nil
+    var active = false
+    let mappings: [SongTriggerMapping]
+    var select: (() -> Void)?
+    let edit: () -> Void
+    let learn: () -> Void
+    let clear: (SongTriggerMapping) -> Void
+    var delete: (() -> Void)?
+    @State private var confirmingDelete = false
+    @State private var removing: SongTriggerMapping?
 
-    @State private var isHovering = false
-    @State private var showingEditor = false
-
-    /// Check if we're currently learning MIDI for this section
-    private var isLearning: Bool {
-        midiEngine.songTriggerLearnTarget?.songId == songId &&
-        midiEngine.songTriggerLearnTarget?.sectionIndex == sectionIndex
+    private var listening: Bool {
+        midi.songTriggerLearnTarget?.songId == songID && midi.songTriggerLearnTarget?.sectionIndex == index
     }
 
-    /// Get existing MIDI trigger mapping for this section
-    private var sectionMapping: SongTriggerMapping? {
-        existingMappings.first { $0.targetSongId == songId && $0.targetSectionIndex == sectionIndex }
+    private func toggleLearn() {
+        if listening { midi.cancelSongTriggerLearn() } else { learn() }
     }
 
     var body: some View {
-        HStack(spacing: 12) {
-            // Select button (main area)
-            Button(action: onSelect) {
-                HStack(spacing: 12) {
-                    // Section number indicator
-                    Text("\(sectionIndex + 1)")
-                        .font(TEFonts.mono(10, weight: .bold))
-                        .foregroundColor(isCurrentSection ? .white : colors.secondaryText)
-                        .frame(width: 20, height: 20)
-                        .background(isCurrentSection ? colors.accent : colors.controlBackground)
-                        .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
-
-                    // Section name
-                    Text(section.name.uppercased())
-                        .font(TEFonts.mono(11, weight: isCurrentSection ? .bold : .medium))
-                        .foregroundColor(isCurrentSection ? colors.accent : colors.primaryText)
-
-                    Spacer()
-
-                    // MIDI trigger mapping indicator
-                    if let mapping = sectionMapping {
-                        Text(mapping.triggerDescription)
-                            .font(TEFonts.mono(8, weight: .bold))
-                            .foregroundColor(colors.accent)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(colors.accent.opacity(0.1))
-                            .overlay(Rectangle().strokeBorder(colors.accent.opacity(0.3), lineWidth: 1))
+        HStack(spacing: 5) {
+            Button(action: select ?? edit) {
+                HStack(spacing: 9) {
+                    Text("\(index + 1)").font(TEFonts.mono(12, weight: .medium))
+                        .foregroundStyle(active ? colors.padText : colors.secondaryText)
+                        .frame(width: 26, height: 26)
+                        .background(active ? colors.selectedPad : colors.field, in: RoundedRectangle(cornerRadius: ThemeStyle.radius(6)))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(section.name)
+                            .panelFont(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(colors.primaryText)
+                        Text(detail)
+                            .panelFont(.callout).foregroundStyle(listening ? colors.accentInk : colors.secondaryText)
                     }
-
-                    // External MIDI indicator (for messages sent when section selected)
-                    if !section.externalMIDIMessages.isEmpty {
-                        Text("MIDI OUT")
-                            .font(TEFonts.mono(8, weight: .bold))
-                            .foregroundColor(colors.secondaryText)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(colors.controlBackground)
-                            .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
-                    }
-                }
+                    .lineLimit(1)
+                    Spacer(minLength: 0)
+                }.contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-
-            // Learning indicator
-            if isLearning {
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(Color.red)
-                        .frame(width: 6, height: 6)
-                    Text("LEARNING...")
-                        .font(TEFonts.mono(9, weight: .bold))
-                        .foregroundColor(.red)
+            .help(select == nil ? "Edit \(section.name)" : "Recall \(section.name)")
+            .accessibilityAddTraits(active ? .isSelected : [])
+            Button(action: toggleLearn) {
+                ViewThatFits(in: .horizontal) {
+                    Text(listening ? "Stop learning" : "MIDI Learn").fixedSize()
+                    Image(systemName: listening ? "stop.circle" : "antenna.radiowaves.left.and.right")
                 }
             }
-
-            // Buttons (show on hover or when learning)
-            if isHovering || isLearning {
-                HStack(spacing: 6) {
-                    // MIDI Learn button
-                    Button(action: onMIDILearn) {
-                        Image(systemName: isLearning ? "stop.circle.fill" : "antenna.radiowaves.left.and.right")
-                            .font(TEFonts.mono(11))
-                            .foregroundColor(isLearning ? .red : colors.accent)
-                    }
-                    .buttonStyle(.plain)
-                    .help(isLearning ? "Cancel MIDI Learn" : "MIDI Learn Trigger")
-
-                    // Edit button
-                    Button(action: { showingEditor = true }) {
-                        Image(systemName: "pencil")
-                            .font(TEFonts.mono(11))
-                            .foregroundColor(colors.secondaryText)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Edit Section")
-                }
+            .buttonStyle(MacButtonStyle(colors, listening ? .selected : .standard))
+            .accessibilityLabel(listening ? "Stop learning" : "Learn a MIDI trigger for \(section.name)")
+            .help(midi.isAvailable ? (listening ? "Stop listening for MIDI" : "Learn a MIDI trigger") : "MIDI unavailable")
+            .disabled(!midi.isAvailable)
+            Button(action: edit) { Image(systemName: "pencil") }
+                .buttonStyle(MacButtonStyle(colors, .plain))
+                .accessibilityLabel("Edit \(section.name)").help("Edit section")
+            if delete != nil {
+                Button { confirmingDelete = true } label: { Image(systemName: "trash") }
+                    .buttonStyle(MacButtonStyle(colors, .plain))
+                    .accessibilityLabel("Delete \(section.name)").help("Delete section")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(isCurrentSection ? colors.accent.opacity(0.05) : Color.clear)
-        .padding(.leading, 32)
-        .onHover { isHovering = $0 }
+        .padding(.horizontal, 6).padding(.vertical, 7)
+        .background(active ? colors.rowHighlight : .clear, in: RoundedRectangle(cornerRadius: ThemeStyle.radius(8)))
         .contextMenu {
-            Button(action: onSelect) {
-                Label("Select Section", systemImage: "play.circle")
+            if let select { Button("Select section", action: select) }
+            Button("Edit section", action: edit)
+            Button(listening ? "Stop learning" : "MIDI Learn", action: toggleLearn)
+                .disabled(!midi.isAvailable)
+            ForEach(mappings) { mapping in
+                Button("Clear \(mapping.triggerDescription)", role: .destructive) { removing = mapping }
             }
-            Button(action: { showingEditor = true }) {
-                Label("Edit Section", systemImage: "pencil")
-            }
-            Divider()
-            Button(action: onMIDILearn) {
-                Label(isLearning ? "Cancel MIDI Learn" : "MIDI Learn Trigger", systemImage: "antenna.radiowaves.left.and.right")
-            }
-            if sectionMapping != nil {
-                Button(action: {
-                    // Clear mapping - handled by parent via learn toggle
-                }) {
-                    Label("Clear MIDI Trigger", systemImage: "xmark.circle")
-                }
-            }
+            if delete != nil { Button("Delete section", role: .destructive) { confirmingDelete = true } }
         }
-        .sheet(isPresented: $showingEditor) {
-            SectionEditorSheet(
-                section: section,
-                sectionIndex: sectionIndex,
-                songId: songId,
-                songName: songName,
-                colors: colors,
-                audioEngine: audioEngine,
-                midiEngine: midiEngine,
-                sessionStore: sessionStore,
-                existingMappings: existingMappings,
-                onSave: onUpdate,
-                onDelete: onDelete
-            )
+        .alert("Delete section?", isPresented: $confirmingDelete) {
+            Button("Cancel", role: .cancel) {}
+            Button("Delete", role: .destructive) { delete?() }
+        } message: { Text("“\(section.name)” and its MIDI triggers will be removed from this song.") }
+        .alert("Clear MIDI trigger?", isPresented: Binding(
+            get: { removing != nil }, set: { if !$0 { removing = nil } }
+        ), presenting: removing) { mapping in
+            Button("Cancel", role: .cancel) {}
+            Button("Clear", role: .destructive) { clear(mapping) }
+        } message: { mapping in
+            Text("\(mapping.triggerDescription) will no longer recall “\(section.name)”.")
         }
     }
-}
 
-// MARK: - Song Editor Sheet
+    private var detail: String {
+        if listening { return "Waiting for MIDI…" }
+        var parts = mappings.map(\.triggerDescription)
+        if !section.externalMIDIMessages.isEmpty { parts.append("\(section.externalMIDIMessages.count) MIDI out") }
+        parts.append(section.channelStates.count == 1 ? "1 channel" : "\(section.channelStates.count) channels")
+        return parts.joined(separator: "  ·  ")
+    }
+}
 
 struct SongEditorSheet: View {
-    @Environment(\.dismiss) var dismiss
-    @EnvironmentObject var audioEngine: MacAudioEngine
-    @EnvironmentObject var sessionStore: MacSessionStore
-    @EnvironmentObject var midiEngine: MacMIDIEngine
-    @ObservedObject var themeProvider: ThemeProvider = .shared
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var audio: MacAudioEngine
+    @EnvironmentObject private var midi: MacMIDIEngine
+    @State var draft: SongDraft
+    let colors: ThemeColors
+    let onSave: (SongDraft) -> Void
+    @State private var editingSection: SongSection?
+    @State private var bpm: Double
+    @State private var useBPM: Bool
+    @State private var root: NoteName
+    @State private var scale: ScaleType
+    @State private var useScale: Bool
+    @FocusState private var nameFocused: Bool
 
-    let song: MacSong?
-    let onSave: (MacSong) -> Void
+    init(draft: SongDraft, colors: ThemeColors, onSave: @escaping (SongDraft) -> Void) {
+        _draft = State(initialValue: draft)
+        self.colors = colors
+        self.onSave = onSave
+        _bpm = State(initialValue: draft.song.bpm ?? 120)
+        _useBPM = State(initialValue: draft.song.bpm != nil)
+        _root = State(initialValue: draft.song.rootNote ?? .c)
+        _scale = State(initialValue: draft.song.scale ?? .major)
+        _useScale = State(initialValue: draft.song.scale != nil && draft.song.rootNote != nil)
+    }
 
-    @State private var name: String = ""
-    @State private var bpm: Double = 120
-    @State private var useBpm: Bool = true
-    @State private var rootNote: NoteName = .c
-    @State private var scale: ScaleType = .major
-    @State private var useScale: Bool = false
-    @State private var sections: [SongSection] = []
-    @State private var editingSectionIndex: Int?
-    @State private var editingSongId: UUID = UUID()  // Temp ID for new songs
-
-    private var colors: ThemeColors { themeProvider.colors }
-
-    /// The effective song ID (existing song or temp ID for new)
-    private var effectiveSongId: UUID {
-        song?.id ?? editingSongId
+    private var canSave: Bool {
+        !draft.song.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (!useBPM || (40...240).contains(bpm))
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header
-            headerView
-
-            // Content
+            MacSheetHeader(title: draft.isNew ? "New song" : "Edit song", colors: colors,
+                           canSave: canSave, cancel: { dismiss() }, save: save)
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    // Basic Info Section
-                    sectionContainer("SONG INFO") {
-                        VStack(alignment: .leading, spacing: 12) {
-                            // Name
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("SONG NAME")
-                                    .font(TEFonts.mono(10, weight: .bold))
-                                    .foregroundColor(colors.secondaryText)
-                                TextField("", text: $name)
-                                    .font(TEFonts.mono(14))
-                                    .textFieldStyle(.plain)
-                                    .padding(10)
-                                    .background(colors.controlBackground)
-                                    .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-                                    .onChange(of: name) { _, newValue in
-                                        let uppercased = newValue.uppercased()
-                                        if uppercased != newValue {
-                                            name = uppercased
-                                        }
-                                    }
-                            }
-
-                            // BPM
-                            VStack(alignment: .leading, spacing: 4) {
-                                Toggle(isOn: $useBpm) {
-                                    Text("SET BPM")
-                                        .font(TEFonts.mono(10, weight: .bold))
-                                        .foregroundColor(colors.secondaryText)
-                                }
-                                .toggleStyle(.checkbox)
-
-                                if useBpm {
-                                    HStack(spacing: 12) {
-                                        TEHorizontalSlider(value: $bpm, range: 40...240, colors: colors, step: 1)
-                                            .frame(height: 24)
-
-                                        TextField("", value: $bpm, format: .number.precision(.fractionLength(0)))
-                                            .font(TEFonts.mono(14, weight: .bold))
-                                            .textFieldStyle(.plain)
-                                            .frame(width: 50)
-                                            .padding(8)
-                                            .background(colors.controlBackground)
-                                            .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-
-                                        Text("BPM")
-                                            .font(TEFonts.mono(11))
-                                            .foregroundColor(colors.secondaryText)
-                                    }
-                                }
-                            }
-
-                            // Scale
-                            VStack(alignment: .leading, spacing: 4) {
-                                Toggle(isOn: $useScale) {
-                                    Text("SET KEY / SCALE")
-                                        .font(TEFonts.mono(10, weight: .bold))
-                                        .foregroundColor(colors.secondaryText)
-                                }
-                                .toggleStyle(.checkbox)
-
-                                if useScale {
-                                    HStack(spacing: 12) {
-                                        // Root note picker
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text("ROOT")
-                                                .font(TEFonts.mono(9))
-                                                .foregroundColor(colors.secondaryText)
-                                            Picker("", selection: $rootNote) {
-                                                ForEach(NoteName.allCases, id: \.self) { note in
-                                                    Text(note.rawValue).tag(note)
-                                                }
-                                            }
-                                            .labelsHidden()
-                                            .frame(width: 60)
-                                        }
-
-                                        // Scale picker
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text("SCALE")
-                                                .font(TEFonts.mono(9))
-                                                .foregroundColor(colors.secondaryText)
-                                            Picker("", selection: $scale) {
-                                                ForEach(ScaleType.allCases, id: \.self) { scaleType in
-                                                    Text(scaleType.displayName).tag(scaleType)
-                                                }
-                                            }
-                                            .labelsHidden()
-                                            .frame(width: 140)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // Sections (external MIDI is configured at the section level)
-                    sectionContainer("SECTIONS") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            if sections.isEmpty {
-                                Text("No sections yet - add intro, verse, chorus, etc.")
-                                    .font(TEFonts.mono(11))
-                                    .foregroundColor(colors.secondaryText)
-                            } else {
-                                ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
-                                    SectionEditorRow(
-                                        section: sections[index],
-                                        sectionIndex: index,
-                                        songId: effectiveSongId,
-                                        songName: name,
-                                        colors: colors,
-                                        onUpdate: { updated in sections[index] = updated },
-                                        onDelete: { sections.remove(at: index) },
-                                        audioEngine: audioEngine,
-                                        midiEngine: midiEngine,
-                                        sessionStore: sessionStore,
-                                        existingMappings: midiEngine.songTriggerMappings
-                                    )
-                                }
-                            }
-
-                            Button(action: addNewSection) {
-                                HStack(spacing: 4) {
-                                    Image(systemName: "plus")
-                                    Text("ADD SECTION")
-                                }
-                                .font(TEFonts.mono(10, weight: .bold))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 10)
-                                .foregroundColor(colors.accent)
-                                .background(colors.controlBackground)
-                                .overlay(
-                                    Rectangle()
-                                        .strokeBorder(style: StrokeStyle(lineWidth: colors.borderWidth, dash: [6, 3]))
-                                        .foregroundColor(colors.accent)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                .padding(16)
+                VStack(spacing: 12) {
+                    songInfo
+                    sections
+                }.padding(16)
             }
-            .background(colors.windowBackground)
         }
-        .frame(minWidth: 700, idealWidth: 800, minHeight: 700, idealHeight: 900)
+        .foregroundStyle(colors.primaryText)
         .background(colors.windowBackground)
-        .onAppear {
-            if let song = song {
-                name = song.name
-                sections = song.sections
-                if let songBpm = song.bpm {
-                    bpm = songBpm
-                    useBpm = true
-                } else {
-                    useBpm = false
+        .frame(minWidth: 540, idealWidth: 630, minHeight: 440, idealHeight: 610)
+        .macAppearance(colors)
+        .onAppear { if draft.isNew { nameFocused = true } }
+        .onDisappear { midi.cancelSongTriggerLearn() }
+        .sheet(item: $editingSection) { section in
+            SectionEditorSheet(draft: draft, section: section, colors: colors) { draft = $0 }
+        }
+    }
+
+    private var songInfo: some View {
+        Grid(alignment: .leading, horizontalSpacing: 15, verticalSpacing: 14) {
+            GridRow {
+                Text("Song name").fontWeight(.medium)
+                TextField("Song name", text: $draft.song.name)
+                    .macField(colors).panelFont(.system(size: 16, weight: .semibold)).focused($nameFocused)
+            }
+            GridRow {
+                Toggle("Set tempo", isOn: $useBPM)
+                HStack(spacing: 10) {
+                    Slider(value: $bpm, in: 40...240, step: 1) { Text("Tempo") }.labelsHidden()
+                    TextField("BPM", value: $bpm, format: .number.precision(.fractionLength(0...2)))
+                        .macField(colors).frame(width: 70).monospacedDigit()
+                    Text("BPM").foregroundStyle(colors.secondaryText)
+                }.disabled(!useBPM)
+            }
+            if useBPM && !(40...240).contains(bpm) {
+                GridRow {
+                    Color.clear.frame(width: 1, height: 1)
+                    Text("Enter a tempo from 40 to 240 BPM.").foregroundStyle(colors.error)
                 }
-                if let songScale = song.scale, let songRoot = song.rootNote {
-                    scale = songScale
-                    rootNote = songRoot
-                    useScale = true
-                } else {
-                    useScale = false
-                }
-            } else {
-                // New song - create default section
-                sections = [SongSection(name: "Intro", channelStates: audioEngine.captureChannelStates(), order: 0)]
             }
-        }
-    }
-
-    // MARK: - Header
-
-    private var headerView: some View {
-        HStack {
-            Button(action: { dismiss() }) {
-                Text("CANCEL")
-                    .font(TEFonts.mono(11, weight: .bold))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .foregroundColor(colors.primaryText)
-                    .background(colors.controlBackground)
-                    .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
+            GridRow {
+                Toggle("Set key", isOn: $useScale)
+                HStack {
+                    Picker("Root", selection: $root) {
+                        ForEach(NoteName.allCases, id: \.self) { note in Text(note.musicalName).tag(note) }
+                    }.labelsHidden().frame(width: 80)
+                    Picker("Scale", selection: $scale) {
+                        ForEach(ScaleType.allCases, id: \.self) { value in Text(value.displayName).tag(value) }
+                    }.labelsHidden()
+                }.disabled(!useScale)
             }
-            .buttonStyle(.plain)
-            .keyboardShortcut(.cancelAction)
+        }.toggleStyle(.checkbox).macPanel(colors)
+    }
 
-            Spacer()
 
-            Text(song == nil ? "NEW SONG" : "EDIT SONG")
-                .font(TEFonts.display(14, weight: .bold))
-                .foregroundColor(colors.primaryText)
-
-            Spacer()
-
-            Button(action: saveSong) {
-                Text("SAVE")
-                    .font(TEFonts.mono(11, weight: .bold))
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .foregroundColor(.white)
-                    .background(name.isEmpty ? colors.secondaryText : colors.accent)
-                    .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
+    private var sections: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("Sections").panelFont(.headline)
+                Text("\(draft.song.sections.count)").foregroundStyle(colors.secondaryText).monospacedDigit()
+                Spacer()
+                Button("Add section", systemImage: "plus") {
+                    draft.song.addSection(mix: audio.captureChannelStates())
+                }.buttonStyle(MacButtonStyle(colors))
             }
-            .buttonStyle(.plain)
-            .keyboardShortcut(.defaultAction)
-            .disabled(name.isEmpty)
-        }
-        .padding(16)
-        .background(colors.sectionBackground)
-        .overlay(Rectangle().frame(height: colors.borderWidth).foregroundColor(colors.border), alignment: .bottom)
+            Text("Each new section starts with the current mix. Select a section to edit its mix and MIDI messages.")
+                .foregroundStyle(colors.secondaryText).fixedSize(horizontal: false, vertical: true)
+                .padding(.bottom, 7)
+            ForEach(Array(draft.song.sections.enumerated()), id: \.element.id) { index, section in
+                Divider()
+                SongSectionRow(section: section, index: index, songID: draft.id, colors: colors,
+                    mappings: draft.assignments(at: index),
+                    edit: {
+                        midi.cancelSongTriggerLearn()
+                        editingSection = section
+                    },
+                    learn: {
+                        midi.startSongTriggerLearn(songId: draft.id, songName: draft.song.name,
+                            sectionIndex: index, sectionName: section.name) { draft.learn($0) }
+                    },
+                    clear: { draft.clear($0) },
+                    delete: {
+                        midi.cancelSongTriggerLearn()
+                        draft.removeSection(at: index)
+                    })
+            }
+        }.macPanel(colors)
     }
 
-    // MARK: - Helpers
-
-    private func sectionContainer<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title)
-                .font(TEFonts.mono(10, weight: .bold))
-                .foregroundColor(colors.secondaryText)
-
-            content()
-                .padding(12)
-                .background(colors.sectionBackground)
-                .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-        }
-    }
-
-    private func addNewSection() {
-        let newSection = SongSection(
-            name: "Section \(sections.count + 1)",
-            channelStates: audioEngine.captureChannelStates(),
-            order: sections.count
-        )
-        sections.append(newSection)
-    }
-
-    private func saveSong() {
-        // NOTE: External MIDI messages are now configured at the section level only
-        // Songs only define BPM and key/scale for all their sections
-        let newSong = MacSong(
-            id: song?.id ?? UUID(),
-            name: name,
-            bpm: useBpm ? bpm : nil,
-            rootNote: useScale ? rootNote : nil,
-            scale: useScale ? scale : nil,
-            externalMIDIMessages: [],  // Empty - external MIDI is section-level only
-            sections: sections,
-            order: song?.order ?? 0
-        )
-
-        onSave(newSong)
+    private func save() {
+        guard canSave else { return }
+        midi.cancelSongTriggerLearn()
+        draft.song.bpm = useBPM ? bpm : nil
+        draft.song.rootNote = useScale ? root : nil
+        draft.song.scale = useScale ? scale : nil
+        onSave(draft)
         dismiss()
     }
 }
 
-// MARK: - Section Editor Row
-
-struct SectionEditorRow: View {
-    let section: SongSection
-    let sectionIndex: Int
-    let songId: UUID
-    let songName: String
-    let colors: ThemeColors
-    let onUpdate: (SongSection) -> Void
-    let onDelete: () -> Void
-    let audioEngine: MacAudioEngine
-    let midiEngine: MacMIDIEngine
-    let sessionStore: MacSessionStore
-    let existingMappings: [SongTriggerMapping]
-
-    @State private var showingEditor = false
-
-    /// Check if we're currently learning MIDI for this section
-    private var isLearning: Bool {
-        midiEngine.songTriggerLearnTarget?.songId == songId &&
-        midiEngine.songTriggerLearnTarget?.sectionIndex == sectionIndex
-    }
-
-    /// Get existing MIDI trigger mapping for this section
-    private var sectionMapping: SongTriggerMapping? {
-        existingMappings.first { $0.targetSongId == songId && $0.targetSectionIndex == sectionIndex }
-    }
-
-    var body: some View {
-        HStack(spacing: 12) {
-            // Section number
-            Text("\(sectionIndex + 1)")
-                .font(TEFonts.mono(10, weight: .bold))
-                .foregroundColor(colors.secondaryText)
-                .frame(width: 20, height: 20)
-                .background(colors.controlBackground)
-                .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
-
-            // Section name and info
-            VStack(alignment: .leading, spacing: 2) {
-                Text(section.name.uppercased())
-                    .font(TEFonts.mono(12, weight: .medium))
-                    .foregroundColor(colors.primaryText)
-
-                HStack(spacing: 8) {
-                    if !section.channelStates.isEmpty {
-                        Text("\(section.channelStates.count) ch")
-                            .font(TEFonts.mono(9))
-                            .foregroundColor(colors.secondaryText)
-                    }
-                    if !section.externalMIDIMessages.isEmpty {
-                        Text("\(section.externalMIDIMessages.count) MIDI OUT")
-                            .font(TEFonts.mono(9))
-                            .foregroundColor(colors.accent)
-                    }
-                }
-            }
-
-            Spacer()
-
-            // MIDI trigger mapping
-            if let mapping = sectionMapping {
-                Text(mapping.triggerDescription)
-                    .font(TEFonts.mono(9, weight: .bold))
-                    .foregroundColor(colors.accent)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(colors.accent.opacity(0.1))
-                    .overlay(Rectangle().strokeBorder(colors.accent.opacity(0.3), lineWidth: 1))
-            }
-
-            // Learning indicator
-            if isLearning {
-                HStack(spacing: 3) {
-                    Circle()
-                        .fill(Color.red)
-                        .frame(width: 5, height: 5)
-                    Text("LEARNING")
-                        .font(TEFonts.mono(8, weight: .bold))
-                        .foregroundColor(.red)
-                }
-            }
-
-            // MIDI Learn button
-            Button(action: toggleMIDILearn) {
-                Image(systemName: isLearning ? "stop.circle.fill" : "antenna.radiowaves.left.and.right")
-                    .font(TEFonts.mono(10))
-                    .foregroundColor(isLearning ? .red : colors.accent)
-            }
-            .buttonStyle(.plain)
-            .help(isLearning ? "Cancel MIDI Learn" : "MIDI Learn Trigger")
-
-            // Edit button
-            Button(action: { showingEditor = true }) {
-                Text("EDIT")
-                    .font(TEFonts.mono(10, weight: .bold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(colors.controlBackground)
-                    .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-
-            // Delete
-            Button(action: onDelete) {
-                Image(systemName: "trash")
-                    .font(TEFonts.mono(10))
-                    .foregroundColor(colors.error)
-            }
-            .buttonStyle(.plain)
-        }
-        .padding(10)
-        .background(colors.controlBackground)
-        .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-        .sheet(isPresented: $showingEditor) {
-            SectionEditorSheet(
-                section: section,
-                sectionIndex: sectionIndex,
-                songId: songId,
-                songName: songName,
-                colors: colors,
-                audioEngine: audioEngine,
-                midiEngine: midiEngine,
-                sessionStore: sessionStore,
-                existingMappings: existingMappings,
-                onSave: onUpdate,
-                onDelete: onDelete
-            )
-        }
-    }
-
-    private func toggleMIDILearn() {
-        if isLearning {
-            midiEngine.cancelSongTriggerLearn()
-        } else {
-            midiEngine.onSongTriggerLearned = { [sessionStore] mapping in
-                sessionStore.addSongTriggerMapping(mapping)
-            }
-            midiEngine.startSongTriggerLearn(
-                songId: songId,
-                songName: songName,
-                sectionIndex: sectionIndex,
-                sectionName: section.name
-            )
-        }
-    }
-}
-
-// MARK: - Section Editor Sheet (Full Editor)
-
 struct SectionEditorSheet: View {
-    @Environment(\.dismiss) var dismiss
-
-    let section: SongSection
-    let sectionIndex: Int
-    let songId: UUID
-    let songName: String
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var audio: MacAudioEngine
+    @EnvironmentObject private var midi: MacMIDIEngine
+    @EnvironmentObject private var store: MacSessionStore
+    @State var draft: SongDraft
+    @State var section: SongSection
     let colors: ThemeColors
-    let audioEngine: MacAudioEngine
-    let midiEngine: MacMIDIEngine
-    let sessionStore: MacSessionStore
-    let existingMappings: [SongTriggerMapping]
-    let onSave: (SongSection) -> Void
-    var onDelete: (() -> Void)? = nil
-
-    @State private var name: String = ""
-    @State private var channelStates: [MacChannelState] = []
-    @State private var externalMIDIMessages: [ExternalMIDIMessage] = []
+    let onSave: (SongDraft) -> Void
+    @State private var mix: [MacChannelState] = []
+    @State private var loaded = false
     @State private var showingMIDIEditor = false
     @State private var showingHelixPicker = false
-    @State private var showingDeleteConfirmation = false
+    @State private var confirmingDelete = false
+    @State private var mixBeforeCapture: [MacChannelState]?
 
-    /// Check if we're currently learning MIDI for this section
+    private var index: Int? { draft.song.sections.firstIndex { $0.id == section.id } }
     private var isLearning: Bool {
-        midiEngine.songTriggerLearnTarget?.songId == songId &&
-        midiEngine.songTriggerLearnTarget?.sectionIndex == sectionIndex
+        midi.songTriggerLearnTarget?.songId == draft.id && midi.songTriggerLearnTarget?.sectionIndex == index
     }
-
-    /// Get existing MIDI trigger mapping for this section
-    private var sectionMapping: SongTriggerMapping? {
-        existingMappings.first { $0.targetSongId == songId && $0.targetSectionIndex == sectionIndex }
+    private var canSave: Bool {
+        index != nil && !section.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header
-            sheetHeader
-
-            // Content - two columns
-            HStack(spacing: 0) {
-                // Left column: Channel States
-                channelStatesColumn
-
-                // Divider
-                Rectangle()
-                    .fill(colors.border)
-                    .frame(width: colors.borderWidth)
-
-                // Right column: MIDI & Settings
-                midiColumn
+            MacSheetHeader(title: draft.song.name.isEmpty ? "Edit section" : "\(draft.song.name)  /  Edit section",
+                           colors: colors, canSave: canSave, cancel: { dismiss() }, save: save)
+            HStack(spacing: 12) {
+                Text("Section name").fontWeight(.medium)
+                TextField("Section name", text: $section.name)
+                    .macField(colors).panelFont(.system(size: 16, weight: .semibold))
+                Button("Delete section", systemImage: "trash") { confirmingDelete = true }
+                    .buttonStyle(MacButtonStyle(colors, .danger))
             }
+            .padding(14).background(colors.sectionBackground)
+            HStack(alignment: .top, spacing: 12) {
+                mixColumn
+                ScrollView {
+                    VStack(spacing: 12) {
+                        midiInput
+                        midiOutput
+                    }
+                }.frame(width: 300)
+            }.padding(14)
         }
-        .frame(minWidth: 900, idealWidth: 1000, minHeight: 600, idealHeight: 700)
+        .foregroundStyle(colors.primaryText)
         .background(colors.windowBackground)
+        .frame(minWidth: 740, idealWidth: 880, minHeight: 440, idealHeight: 610)
+        .macAppearance(colors)
         .onAppear {
-            name = section.name
-            externalMIDIMessages = section.externalMIDIMessages
-
-            // Always sync channel states with current mixer channels
-            // This ensures we show current channel names and pick up any new channels
-            channelStates = audioEngine.captureChannelStates().map { current in
-                // New channels start from their current mixer state
+            guard !loaded else { return }
+            loaded = true
+            mix = audio.captureChannelStates().map { current in
                 section.channelStates.first { $0.channelId == current.channelId } ?? current
             }
         }
-        .alert("Delete Section?", isPresented: $showingDeleteConfirmation) {
+        .onDisappear { if isLearning { midi.cancelSongTriggerLearn() } }
+        .sheet(isPresented: $showingMIDIEditor) {
+            TEMIDIMessageEditorSheet(colors: colors) { section.externalMIDIMessages.append($0) }
+        }
+        .sheet(isPresented: $showingHelixPicker) {
+            TEHelixSnapshotPickerSheet(colors: colors) { section.externalMIDIMessages.append(contentsOf: $0) }
+        }
+        .alert("Delete section?", isPresented: $confirmingDelete) {
             Button("Cancel", role: .cancel) {}
             Button("Delete", role: .destructive) {
-                onDelete?()
+                guard let index else { return }
+                midi.cancelSongTriggerLearn()
+                draft.removeSection(at: index)
+                onSave(draft)
                 dismiss()
             }
-        } message: {
-            Text("This will permanently delete the section '\(name)'. This action cannot be undone.")
-        }
+        } message: { Text("“\(section.name)” and its MIDI triggers will be removed from this song.") }
     }
 
-    // MARK: - Header
-
-    private var sheetHeader: some View {
-        HStack {
-            Button(action: { dismiss() }) {
-                Text("CANCEL")
-                    .font(TEFonts.mono(11, weight: .bold))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .foregroundColor(colors.primaryText)
-                    .background(colors.controlBackground)
-                    .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-            }
-            .buttonStyle(.plain)
-            .keyboardShortcut(.cancelAction)
-
-            // Delete button (only show if delete handler is provided)
-            if onDelete != nil {
-                Button(action: { showingDeleteConfirmation = true }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "trash")
-                        Text("DELETE")
-                    }
-                    .font(TEFonts.mono(11, weight: .bold))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .foregroundColor(colors.error)
-                    .background(colors.controlBackground)
-                    .overlay(Rectangle().strokeBorder(colors.error.opacity(0.5), lineWidth: colors.borderWidth))
-                }
-                .buttonStyle(.plain)
-            }
-
-            Spacer()
-
-            // Section name field
+    private var mixColumn: some View {
+        VStack(spacing: 6) {
             HStack(spacing: 8) {
-                Text("SECTION:")
-                    .font(TEFonts.mono(11, weight: .bold))
-                    .foregroundColor(colors.secondaryText)
-                TextField("", text: $name)
-                    .font(TEFonts.mono(14, weight: .bold))
-                    .textFieldStyle(.plain)
-                    .frame(width: 200)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(colors.controlBackground)
-                    .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-                    .onChange(of: name) { _, newValue in
-                        let uppercased = newValue.uppercased()
-                        if uppercased != newValue {
-                            name = uppercased
+                Text("Mix").panelFont(.headline)
+                Text("\(mix.count)").monospacedDigit().foregroundStyle(colors.secondaryText)
+                Spacer()
+                if let previous = mixBeforeCapture {
+                    Button("Undo capture") {
+                        mix = previous
+                        mixBeforeCapture = nil
+                    }.buttonStyle(MacButtonStyle(colors, .plain))
+                }
+                Button("Capture mixer", systemImage: "arrow.down.circle") {
+                    mixBeforeCapture = mix
+                    mix = audio.captureChannelStates()
+                }.buttonStyle(MacButtonStyle(colors))
+                    .disabled(audio.channelStrips.isEmpty)
+            }
+            Divider().padding(.top, 4)
+            if mix.isEmpty {
+                ContentUnavailableView("No channels", systemImage: "slider.vertical.3",
+                    description: Text("Add a channel in the mixer to save its level here."))
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 9) {
+                        ForEach($mix) { $state in
+                            let name = store.currentSession.channels.first { $0.id == state.channelId }?.name
+                                ?? audio.channelStrips.first { $0.id == state.channelId }?.name
+                                ?? "Channel"
+                            ChannelStateEditorRow(channelState: $state, channelName: name, colors: colors)
+                            Divider()
                         }
-                    }
-            }
-
-            // MIDI Learn section
-            HStack(spacing: 8) {
-                // Current mapping indicator
-                if let mapping = sectionMapping {
-                    Text(mapping.triggerDescription)
-                        .font(TEFonts.mono(10, weight: .bold))
-                        .foregroundColor(colors.accent)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
-                        .background(colors.accent.opacity(0.1))
-                        .overlay(Rectangle().strokeBorder(colors.accent.opacity(0.5), lineWidth: 1))
+                    }.padding(.top, 4)
                 }
+            }
+        }.macPanel(colors)
+    }
 
-                // Learning indicator
-                if isLearning {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 6, height: 6)
-                        Text("LEARNING...")
-                            .font(TEFonts.mono(10, weight: .bold))
-                            .foregroundColor(.red)
+    private var midiInput: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Text("MIDI in").panelFont(.headline)
+                Spacer()
+                Button(isLearning ? "Stop learning" : "MIDI Learn", action: toggleMIDILearn)
+                    .buttonStyle(MacButtonStyle(colors, isLearning ? .selected : .standard))
+                    .disabled(!midi.isAvailable)
+            }
+            Text(!midi.isAvailable ? "MIDI is unavailable. See MIDI settings."
+                 : isLearning ? "Send a note, CC or program change now." : "Recall this section from a MIDI controller.")
+                .foregroundStyle(isLearning ? colors.accentInk : colors.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
+            if let index {
+                ForEach(draft.assignments(at: index)) { mapping in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(mapping.triggerDescription).monospacedDigit()
+                            if let source = mapping.sourceName {
+                                Text(source).panelFont(.callout).foregroundStyle(colors.secondaryText)
+                            }
+                        }
+                        Spacer()
+                        Button("Clear") { draft.clear(mapping) }
+                            .accessibilityLabel("Clear \(mapping.triggerDescription)")
+                            .buttonStyle(MacButtonStyle(colors, .plain))
                     }
                 }
+            }
+        }.macPanel(colors)
+    }
 
-                // MIDI Learn button
-                Button(action: toggleMIDILearn) {
-                    HStack(spacing: 4) {
-                        Image(systemName: isLearning ? "stop.circle.fill" : "antenna.radiowaves.left.and.right")
-                        Text(isLearning ? "CANCEL" : "MIDI LEARN")
-                    }
-                    .font(TEFonts.mono(10, weight: .bold))
-                    .foregroundColor(isLearning ? .red : colors.accent)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(isLearning ? Color.red.opacity(0.1) : colors.controlBackground)
-                    .overlay(Rectangle().strokeBorder(isLearning ? Color.red : colors.accent, lineWidth: 1))
+    private var midiOutput: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("MIDI out").panelFont(.headline)
+            Text("These messages are sent in order when the section starts.")
+                .foregroundStyle(colors.secondaryText).fixedSize(horizontal: false, vertical: true)
+            ForEach(section.externalMIDIMessages) { message in
+                HStack {
+                    Text(message.displayDescription).monospacedDigit()
+                    Spacer()
+                    Button { section.externalMIDIMessages.removeAll { $0.id == message.id } } label: {
+                        Image(systemName: "minus.circle")
+                    }.buttonStyle(MacButtonStyle(colors, .plain))
+                        .accessibilityLabel("Remove \(message.displayDescription)").help("Remove message")
                 }
-                .buttonStyle(.plain)
             }
-
-            Spacer()
-
-            Button(action: saveSection) {
-                Text("SAVE")
-                    .font(TEFonts.mono(11, weight: .bold))
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .foregroundColor(.white)
-                    .background(name.isEmpty ? colors.secondaryText : colors.accent)
-                    .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-            }
-            .buttonStyle(.plain)
-            .keyboardShortcut(.defaultAction)
-            .disabled(name.isEmpty)
-        }
-        .padding(16)
-        .background(colors.sectionBackground)
-        .overlay(Rectangle().frame(height: colors.borderWidth).foregroundColor(colors.border), alignment: .bottom)
+            Button {
+                midi.cancelSongTriggerLearn()
+                showingMIDIEditor = true
+            } label: { Label("Add MIDI message", systemImage: "plus").frame(maxWidth: .infinity) }
+            Button {
+                midi.cancelSongTriggerLearn()
+                showingHelixPicker = true
+            } label: { Label("Add Helix snapshot", systemImage: "guitars").frame(maxWidth: .infinity) }
+        }.buttonStyle(MacButtonStyle(colors)).macPanel(colors)
     }
 
     private func toggleMIDILearn() {
+        guard let index else { return }
         if isLearning {
-            midiEngine.cancelSongTriggerLearn()
+            midi.cancelSongTriggerLearn()
         } else {
-            midiEngine.onSongTriggerLearned = { [sessionStore] mapping in
-                sessionStore.addSongTriggerMapping(mapping)
-            }
-            midiEngine.startSongTriggerLearn(
-                songId: songId,
-                songName: songName,
-                sectionIndex: sectionIndex,
-                sectionName: name
-            )
+            midi.startSongTriggerLearn(songId: draft.id, songName: draft.song.name,
+                sectionIndex: index, sectionName: section.name) { draft.learn($0) }
         }
     }
 
-    // MARK: - Channel States Column
-
-    private var channelStatesColumn: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Column header
-            HStack {
-                Text("CHANNEL STATES")
-                    .font(TEFonts.mono(11, weight: .bold))
-                    .foregroundColor(colors.primaryText)
-
-                Spacer()
-
-                Button(action: captureCurrentMixer) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.down.circle")
-                        Text("CAPTURE MIXER")
-                    }
-                    .font(TEFonts.mono(9, weight: .bold))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(colors.accent)
-                    .foregroundColor(.white)
-                    .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(12)
-            .background(colors.sectionBackground)
-            .overlay(Rectangle().frame(height: colors.borderWidth).foregroundColor(colors.border), alignment: .bottom)
-
-            // Channel list
-            ScrollView {
-                VStack(spacing: 1) {
-                    ForEach(Array(channelStates.enumerated()), id: \.element.id) { index, state in
-                        ChannelStateEditorRow(
-                            channelState: $channelStates[index],
-                            channelName: channelName(at: index),
-                            colors: colors
-                        )
-                    }
-                }
-                .padding(12)
-            }
-        }
-        .frame(minWidth: 500)
-    }
-
-    // MARK: - MIDI Column
-
-    private var midiColumn: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // Column header
-            Text("SECTION MIDI")
-                .font(TEFonts.mono(11, weight: .bold))
-                .foregroundColor(colors.primaryText)
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(colors.sectionBackground)
-                .overlay(Rectangle().frame(height: colors.borderWidth).foregroundColor(colors.border), alignment: .bottom)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    // Helix quick-add section
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("HELIX / SNAPSHOTS")
-                            .font(TEFonts.mono(9, weight: .bold))
-                            .foregroundColor(colors.secondaryText)
-
-                        Button(action: { showingHelixPicker = true }) {
-                            HStack(spacing: 6) {
-                                Image(systemName: "guitars")
-                                Text("ADD HELIX SNAPSHOT")
-                            }
-                            .font(TEFonts.mono(10, weight: .bold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                            .foregroundColor(colors.accent)
-                            .background(colors.controlBackground)
-                            .overlay(Rectangle().strokeBorder(colors.accent, lineWidth: 1))
-                        }
-                        .buttonStyle(.plain)
-                    }
-
-                    Divider()
-                        .background(colors.border)
-
-                    // Current MIDI messages
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("MIDI MESSAGES")
-                            .font(TEFonts.mono(9, weight: .bold))
-                            .foregroundColor(colors.secondaryText)
-
-                        if externalMIDIMessages.isEmpty {
-                            Text("No MIDI messages configured")
-                                .font(TEFonts.mono(10))
-                                .foregroundColor(colors.secondaryText)
-                                .padding(.vertical, 8)
-                        } else {
-                            ForEach(externalMIDIMessages) { message in
-                                HStack {
-                                    Text(message.displayDescription)
-                                        .font(TEFonts.mono(11))
-                                        .foregroundColor(colors.primaryText)
-                                    Spacer()
-                                    Button(action: { externalMIDIMessages.removeAll { $0.id == message.id } }) {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .foregroundColor(colors.error)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                                .padding(8)
-                                .background(colors.controlBackground)
-                                .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
-                            }
-                        }
-
-                        Button(action: { showingMIDIEditor = true }) {
-                            HStack(spacing: 4) {
-                                Image(systemName: "plus")
-                                Text("ADD CUSTOM MIDI")
-                            }
-                            .font(TEFonts.mono(10, weight: .bold))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                            .foregroundColor(colors.secondaryText)
-                            .background(colors.controlBackground)
-                            .overlay(
-                                Rectangle()
-                                    .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [4, 2]))
-                                    .foregroundColor(colors.border)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .padding(12)
-            }
-        }
-        .frame(minWidth: 350)
-        .sheet(isPresented: $showingMIDIEditor) {
-            TEMIDIMessageEditorSheet(colors: colors) { newMessage in
-                externalMIDIMessages.append(newMessage)
-            }
-        }
-        .sheet(isPresented: $showingHelixPicker) {
-            TEHelixSnapshotPickerSheet(colors: colors) { helixMessages in
-                externalMIDIMessages.append(contentsOf: helixMessages)
-            }
-        }
-    }
-
-    // MARK: - Helpers
-
-    private func channelName(at index: Int) -> String {
-        guard index < audioEngine.channelStrips.count else { return "Unknown" }
-        let channel = audioEngine.channelStrips[index]
-        // Prefer instrument name if loaded, otherwise fall back to channel name
-        if let instrumentName = channel.instrumentInfo?.name {
-            return instrumentName
-        }
-        return channel.name
-    }
-
-    private func captureCurrentMixer() {
-        channelStates = audioEngine.captureChannelStates()
-    }
-
-    private func saveSection() {
-        var updatedSection = section
-        updatedSection.name = name
-        // States whose channel cannot be identified are not shown, but are not thrown away
-        let shownIds = Set(channelStates.map(\.channelId))
-        updatedSection.channelStates = channelStates
-            + section.channelStates.filter { !shownIds.contains($0.channelId) }
-        updatedSection.externalMIDIMessages = externalMIDIMessages
-        onSave(updatedSection)
+    private func save() {
+        guard canSave, let index else { return }
+        midi.cancelSongTriggerLearn()
+        let visible = Set(mix.map(\.channelId))
+        section.channelStates = mix + section.channelStates.filter { !visible.contains($0.channelId) }
+        draft.song.sections[index] = section
+        onSave(draft)
         dismiss()
     }
 }
 
-// MARK: - Channel State Editor Row
 
-struct ChannelStateEditorRow: View {
+private struct ChannelStateEditorRow: View {
     @Binding var channelState: MacChannelState
     let channelName: String
     let colors: ThemeColors
 
-    var body: some View {
-        HStack(spacing: 12) {
-            // Channel name
-            Text(channelName.uppercased())
-                .font(TEFonts.mono(10, weight: .bold))
-                .foregroundColor(colors.primaryText)
-                .frame(width: 100, alignment: .leading)
-
-            // Mute toggle
-            Button(action: { channelState.isMuted.toggle() }) {
-                Text("M")
-                    .font(TEFonts.mono(10, weight: .bold))
-                    .foregroundColor(channelState.isMuted ? .white : colors.secondaryText)
-                    .frame(width: 24, height: 24)
-                    .background(channelState.isMuted ? colors.error : colors.controlBackground)
-                    .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-
-            // Solo toggle
-            Button(action: { channelState.isSoloed.toggle() }) {
-                Text("S")
-                    .font(TEFonts.mono(10, weight: .bold))
-                    .foregroundColor(channelState.isSoloed ? .black : colors.secondaryText)
-                    .frame(width: 24, height: 24)
-                    .background(channelState.isSoloed ? colors.accent : colors.controlBackground)
-                    .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
-            }
-            .buttonStyle(.plain)
-
-            // Volume slider
-            VStack(alignment: .leading, spacing: 2) {
-                Text("VOL")
-                    .font(TEFonts.mono(8))
-                    .foregroundColor(colors.secondaryText)
-                HStack(spacing: 8) {
-                    TEHorizontalSlider(
-                        value: Binding(
-                            get: { Double(channelState.volume) },
-                            set: { channelState.volume = Float($0) }
-                        ),
-                        range: 0...1,
-                        colors: colors
-                    )
-                    .frame(height: 16)
-
-                    Text("\(Int(channelState.volume * 100))%")
-                        .font(TEFonts.mono(9))
-                        .foregroundColor(colors.secondaryText)
-                        .frame(width: 35, alignment: .trailing)
-                }
-            }
-            .frame(maxWidth: .infinity)
-
-            // Pan slider
-            VStack(alignment: .leading, spacing: 2) {
-                Text("PAN")
-                    .font(TEFonts.mono(8))
-                    .foregroundColor(colors.secondaryText)
-                HStack(spacing: 8) {
-                    TEHorizontalSlider(
-                        value: Binding(
-                            get: { Double(channelState.pan) },
-                            set: { channelState.pan = Float($0) }
-                        ),
-                        range: -1...1,
-                        colors: colors
-                    )
-                    .frame(width: 80, height: 16)
-
-                    Text(panLabel)
-                        .font(TEFonts.mono(9))
-                        .foregroundColor(colors.secondaryText)
-                        .frame(width: 30, alignment: .trailing)
-                }
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(colors.controlBackground)
-        .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
-    }
-
     private var panLabel: String {
-        if abs(channelState.pan) < 0.05 {
-            return "C"
-        } else if channelState.pan < 0 {
-            return "L\(Int(abs(channelState.pan) * 100))"
-        } else {
-            return "R\(Int(channelState.pan * 100))"
-        }
+        let amount = Int((channelState.pan * 100).rounded())
+        return amount == 0 ? "C" : "\(amount > 0 ? "R" : "L")\(abs(amount))"
     }
-}
-
-// MARK: - TE Horizontal Slider
-
-struct TEHorizontalSlider: View {
-    @Binding var value: Double
-    let range: ClosedRange<Double>
-    let colors: ThemeColors
-    var step: Double? = nil  // Optional step for snapping to whole numbers
 
     var body: some View {
-        GeometryReader { geometry in
-            let width = max(1, geometry.size.width)
-
-            ZStack(alignment: .leading) {
-                // Track
-                Rectangle()
-                    .fill(colors.controlBackground)
-
-                // Fill
-                Rectangle()
-                    .fill(colors.accent)
-                    .frame(width: max(0, width * normalizedValue))
+        VStack(spacing: 5) {
+            HStack(spacing: 6) {
+                Text(channelName).fontWeight(.semibold).lineLimit(1).help(channelName)
+                Spacer()
+                Button("Mute") { channelState.isMuted.toggle() }
+                    .buttonStyle(MacButtonStyle(colors, channelState.isMuted ? .mute : .standard))
+                    .accessibilityLabel("Mute \(channelName)").accessibilityValue(channelState.isMuted ? "On" : "Off")
+                Button("Solo") { channelState.isSoloed.toggle() }
+                    .buttonStyle(MacButtonStyle(colors, channelState.isSoloed ? .selected : .standard))
+                    .accessibilityLabel("Solo \(channelName)").accessibilityValue(channelState.isSoloed ? "On" : "Off")
             }
-            .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { gesture in
-                        let normalized = Double(gesture.location.x / width)
-                        var newValue = range.lowerBound + (range.upperBound - range.lowerBound) * max(0, min(1, normalized))
-
-                        // Snap to step if provided
-                        if let step = step {
-                            newValue = (newValue / step).rounded() * step
-                        }
-
-                        value = max(range.lowerBound, min(range.upperBound, newValue))
-                    }
-            )
+            HStack(spacing: 12) {
+                mixSlider("Level", value: $channelState.volume, range: 0...1,
+                    label: "\(Int((channelState.volume * 100).rounded()))%")
+                mixSlider("Pan", value: $channelState.pan, range: -1...1, label: panLabel)
+            }
         }
     }
 
-    private var normalizedValue: CGFloat {
-        CGFloat((value - range.lowerBound) / (range.upperBound - range.lowerBound))
+    private func mixSlider(_ title: String, value: Binding<Float>, range: ClosedRange<Float>, label: String) -> some View {
+        HStack(spacing: 7) {
+            Text(title).foregroundStyle(colors.secondaryText)
+            Slider(value: value, in: range) { Text("\(channelName) \(title)") }
+                .labelsHidden().accessibilityValue(label)
+            Text(label).monospacedDigit().frame(width: 39, alignment: .trailing)
+        }
     }
 }
 
-// MARK: - TE MIDI Message Editor Sheet
+private struct MIDIValueRow: View {
+    let title: String
+    @Binding var value: Int
+    var offset = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title).fontWeight(.medium)
+                Spacer()
+                Stepper(value: $value, in: 0...127) {
+                    Text("\(value + offset)").monospacedDigit()
+                }
+                .accessibilityLabel(title)
+                .accessibilityValue("\(value + offset)")
+            }
+            Slider(value: Binding(get: { Double(value) }, set: { value = Int($0.rounded()) }), in: 0...127, step: 1) {
+                Text(title)
+            }.labelsHidden().accessibilityValue("\(value + offset)")
+        }
+    }
+}
+
+private struct MIDIPreview: View {
+    let messages: [ExternalMIDIMessage]
+    let colors: ThemeColors
+
+    var body: some View {
+        HStack {
+            Text("MIDI out").foregroundStyle(colors.secondaryText)
+            Spacer()
+            Text(messages.map(\.displayDescription).joined(separator: "  →  "))
+                .font(TEFonts.mono(13, weight: .semibold)).foregroundStyle(colors.accentInk)
+        }.macPanel(colors)
+    }
+}
 
 struct TEMIDIMessageEditorSheet: View {
-    @Environment(\.dismiss) var dismiss
+    @Environment(\.dismiss) private var dismiss
     let colors: ThemeColors
     let onSave: (ExternalMIDIMessage) -> Void
-
-    @State private var messageType: MIDIMessageType = .programChange
-    @State private var data1: Int = 0
-    @State private var data2: Int = 127
+    @State private var type: MIDIMessageType = .programChange
+    @State private var data1 = 0
+    @State private var data2 = 127
+    private var message: ExternalMIDIMessage { ExternalMIDIMessage(type: type, data1: data1, data2: data2) }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header
-            HStack {
-                Button("CANCEL") { dismiss() }
-                    .font(TEFonts.mono(11, weight: .bold))
-                    .buttonStyle(.plain)
-
-                Spacer()
-
-                Text("ADD MIDI MESSAGE")
-                    .font(TEFonts.display(14, weight: .bold))
-
-                Spacer()
-
-                Button("ADD") { addMessage() }
-                    .font(TEFonts.mono(11, weight: .bold))
-                    .foregroundColor(colors.accent)
-                    .buttonStyle(.plain)
+            MacSheetHeader(title: "MIDI message", colors: colors, action: "Add", cancel: { dismiss() }) {
+                onSave(message)
+                dismiss()
             }
-            .padding(16)
-            .background(colors.sectionBackground)
-
-            VStack(alignment: .leading, spacing: 16) {
-                // Type picker
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("MESSAGE TYPE")
-                        .font(TEFonts.mono(10, weight: .bold))
-                        .foregroundColor(colors.secondaryText)
-                    Picker("", selection: $messageType) {
-                        Text("Program Change").tag(MIDIMessageType.programChange)
-                        Text("Control Change").tag(MIDIMessageType.controlChange)
-                        Text("Note On").tag(MIDIMessageType.noteOn)
-                        Text("Note Off").tag(MIDIMessageType.noteOff)
+            VStack(spacing: 14) {
+                VStack(spacing: 16) {
+                    Picker("Message", selection: $type) {
+                        Text("Program change").tag(MIDIMessageType.programChange)
+                        Text("Control change").tag(MIDIMessageType.controlChange)
+                        Text("Note on").tag(MIDIMessageType.noteOn)
+                        Text("Note off").tag(MIDIMessageType.noteOff)
                     }
-                    .labelsHidden()
-                }
-
-                // Data 1
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(messageType.data1Label.uppercased())
-                        .font(TEFonts.mono(10, weight: .bold))
-                        .foregroundColor(colors.secondaryText)
-                    HStack {
-                        Stepper("\(data1)", value: $data1, in: 0...127)
-                            .font(TEFonts.mono(12))
-                        Spacer()
+                    MIDIValueRow(title: type == .controlChange ? "Controller" : type.data1Label.capitalized, value: $data1)
+                    if type.requiresData2 {
+                        MIDIValueRow(title: type.data2Label.capitalized, value: $data2)
                     }
-                }
-
-                // Data 2
-                if !messageType.data2Label.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(messageType.data2Label.uppercased())
-                            .font(TEFonts.mono(10, weight: .bold))
-                            .foregroundColor(colors.secondaryText)
-                        HStack {
-                            Stepper("\(data2)", value: $data2, in: 0...127)
-                                .font(TEFonts.mono(12))
-                            Spacer()
-                        }
-                    }
-                }
-
-                // Preview
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("PREVIEW")
-                        .font(TEFonts.mono(10, weight: .bold))
-                        .foregroundColor(colors.secondaryText)
-                    Text(ExternalMIDIMessage(type: messageType, data1: data1, data2: data2).displayDescription)
-                        .font(TEFonts.mono(12))
-                        .padding(8)
-                        .background(colors.controlBackground)
-                        .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
-                }
-            }
-            .padding(16)
-
-            Spacer()
+                }.macPanel(colors)
+                MIDIPreview(messages: [message], colors: colors)
+            }.padding(16)
         }
-        .frame(minWidth: 350, idealWidth: 400, minHeight: 350, idealHeight: 400)
+        .foregroundStyle(colors.primaryText)
         .background(colors.windowBackground)
-    }
-
-    private func addMessage() {
-        let message = ExternalMIDIMessage(type: messageType, data1: data1, data2: data2)
-        onSave(message)
-        dismiss()
+        .frame(width: 410)
+        .macAppearance(colors)
     }
 }
 
-// MARK: - TE Helix Preset Picker Sheet (for Songs - full preset selection)
+private struct HelixSnapshots: View {
+    @Binding var snapshot: Int
+    let colors: ThemeColors
+
+    var body: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 4), spacing: 8) {
+            ForEach(0..<8, id: \.self) { index in
+                Button { snapshot = index } label: {
+                    Text("\(index + 1)").monospacedDigit()
+                        .frame(maxWidth: .infinity, minHeight: 38)
+                }
+                .buttonStyle(MacButtonStyle(colors, snapshot == index ? .selected : .standard))
+                .accessibilityLabel("Snapshot \(index + 1)")
+                .accessibilityAddTraits(snapshot == index ? .isSelected : [])
+            }
+        }
+    }
+}
 
 struct TEHelixPresetPickerSheet: View {
-    @Environment(\.dismiss) var dismiss
+    @Environment(\.dismiss) private var dismiss
     let colors: ThemeColors
     let onSave: ([ExternalMIDIMessage]) -> Void
-
-    @State private var setlist: Int = 0
-    @State private var preset: Int = 0
-    @State private var snapshot: Int = 0
-    @State private var includeSetlist: Bool = true
-    @State private var includeSnapshot: Bool = false
+    @State private var setlist = 0
+    @State private var preset = 0
+    @State private var snapshot = 0
+    @State private var includeSetlist = true
+    @State private var includeSnapshot = false
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header
-            HStack {
-                Button(action: { dismiss() }) {
-                    Text("CANCEL")
-                        .font(TEFonts.mono(11, weight: .bold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .foregroundColor(colors.primaryText)
-                        .background(colors.controlBackground)
-                        .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.cancelAction)
-
-                Spacer()
-
-                Text("HELIX PRESET")
-                    .font(TEFonts.display(14, weight: .bold))
-                    .foregroundColor(colors.primaryText)
-
-                Spacer()
-
-                Button(action: { addHelixPreset() }) {
-                    Text("ADD")
-                        .font(TEFonts.mono(11, weight: .bold))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .foregroundColor(.white)
-                        .background(colors.accent)
-                        .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.defaultAction)
+            MacSheetHeader(title: "Helix preset", colors: colors, action: "Add", cancel: { dismiss() }) {
+                onSave(previewMessages)
+                dismiss()
             }
-            .padding(16)
-            .background(colors.sectionBackground)
-            .overlay(Rectangle().frame(height: colors.borderWidth).foregroundColor(colors.border), alignment: .bottom)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    // Setlist section
-                    VStack(alignment: .leading, spacing: 8) {
-                        Toggle(isOn: $includeSetlist) {
-                            Text("CHANGE SETLIST")
-                                .font(TEFonts.mono(10, weight: .bold))
-                                .foregroundColor(colors.primaryText)
-                        }
-                        .toggleStyle(.checkbox)
-
-                        if includeSetlist {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("SELECT SETLIST")
-                                    .font(TEFonts.mono(9))
-                                    .foregroundColor(colors.secondaryText)
-
-                                // Grid of setlist buttons instead of picker
-                                LazyVGrid(columns: [
-                                    GridItem(.flexible()),
-                                    GridItem(.flexible()),
-                                    GridItem(.flexible()),
-                                    GridItem(.flexible())
-                                ], spacing: 8) {
-                                    ForEach(HelixSetlist.allCases, id: \.rawValue) { s in
-                                        Button(action: { setlist = s.rawValue }) {
-                                            Text(s.shortName)
-                                                .font(TEFonts.mono(10, weight: .bold))
-                                                .frame(maxWidth: .infinity)
-                                                .padding(.vertical, 8)
-                                                .foregroundColor(setlist == s.rawValue ? .white : colors.primaryText)
-                                                .background(setlist == s.rawValue ? colors.accent : colors.controlBackground)
-                                                .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
+            VStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack {
+                        Toggle("Change setlist", isOn: $includeSetlist)
+                        Picker("Helix setlist", selection: $setlist) {
+                            ForEach(HelixSetlist.allCases, id: \.rawValue) { set in
+                                Text(set.displayName).tag(set.rawValue)
                             }
-                            .padding(12)
-                            .background(colors.controlBackground.opacity(0.5))
-                            .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
-                        }
+                        }.labelsHidden().disabled(!includeSetlist)
                     }
-
-                    // Preset section
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("PRESET NUMBER")
-                            .font(TEFonts.mono(10, weight: .bold))
-                            .foregroundColor(colors.primaryText)
-
-                        HStack(spacing: 12) {
-                            // Preset number input
-                            HStack(spacing: 8) {
-                                Button(action: { if preset > 0 { preset -= 1 } }) {
-                                    Image(systemName: "minus")
-                                        .font(TEFonts.mono(12, weight: .bold))
-                                        .frame(width: 30, height: 30)
-                                        .background(colors.controlBackground)
-                                        .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
-                                }
-                                .buttonStyle(.plain)
-
-                                Text("\(preset + 1)")
-                                    .font(TEFonts.mono(20, weight: .bold))
-                                    .foregroundColor(colors.accent)
-                                    .frame(width: 60)
-
-                                Button(action: { if preset < 127 { preset += 1 } }) {
-                                    Image(systemName: "plus")
-                                        .font(TEFonts.mono(12, weight: .bold))
-                                        .frame(width: 30, height: 30)
-                                        .background(colors.controlBackground)
-                                        .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
-                                }
-                                .buttonStyle(.plain)
-                            }
-
-                            Text("(PC \(preset))")
-                                .font(TEFonts.mono(11))
-                                .foregroundColor(colors.secondaryText)
-
-                            Spacer()
-
-                            // Slider for quick selection
-                            TEHorizontalSlider(
-                                value: Binding(
-                                    get: { Double(preset) },
-                                    set: { preset = Int($0) }
-                                ),
-                                range: 0...127,
-                                colors: colors
-                            )
-                            .frame(width: 200, height: 20)
-                        }
-                    }
-
-                    // Snapshot section
-                    VStack(alignment: .leading, spacing: 8) {
-                        Toggle(isOn: $includeSnapshot) {
-                            Text("INCLUDE SNAPSHOT")
-                                .font(TEFonts.mono(10, weight: .bold))
-                                .foregroundColor(colors.primaryText)
-                        }
-                        .toggleStyle(.checkbox)
-
-                        if includeSnapshot {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("SELECT SNAPSHOT")
-                                    .font(TEFonts.mono(9))
-                                    .foregroundColor(colors.secondaryText)
-
-                                // Grid of snapshot buttons
-                                HStack(spacing: 6) {
-                                    ForEach(0..<8, id: \.self) { s in
-                                        Button(action: { snapshot = s }) {
-                                            Text("\(s + 1)")
-                                                .font(TEFonts.mono(12, weight: .bold))
-                                                .frame(width: 40, height: 36)
-                                                .foregroundColor(snapshot == s ? .white : colors.primaryText)
-                                                .background(snapshot == s ? colors.accent : colors.controlBackground)
-                                                .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                            }
-                            .padding(12)
-                            .background(colors.controlBackground.opacity(0.5))
-                            .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
-                        }
-                    }
-
-                    // Preview section
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("MIDI MESSAGES TO SEND")
-                            .font(TEFonts.mono(10, weight: .bold))
-                            .foregroundColor(colors.primaryText)
-
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(previewMessages, id: \.displayDescription) { msg in
-                                HStack {
-                                    Image(systemName: "arrow.right.circle.fill")
-                                        .foregroundColor(colors.accent)
-                                    Text(msg.displayDescription)
-                                        .font(TEFonts.mono(11))
-                                        .foregroundColor(colors.primaryText)
-                                }
-                            }
-                        }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(colors.controlBackground)
-                        .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
-                    }
-                }
-                .padding(20)
-            }
+                    MIDIValueRow(title: "Preset", value: $preset, offset: 1)
+                    Divider()
+                    Toggle("Include snapshot", isOn: $includeSnapshot)
+                    HelixSnapshots(snapshot: $snapshot, colors: colors).disabled(!includeSnapshot)
+                }.macPanel(colors)
+                MIDIPreview(messages: previewMessages, colors: colors)
+            }.toggleStyle(.checkbox).padding(16)
         }
-        .frame(minWidth: 500, idealWidth: 550, minHeight: 500, idealHeight: 550)
+        .foregroundStyle(colors.primaryText)
         .background(colors.windowBackground)
+        .frame(width: 500)
+        .macAppearance(colors)
     }
 
     private var previewMessages: [ExternalMIDIMessage] {
         var messages: [ExternalMIDIMessage] = []
-        if includeSetlist {
-            messages.append(.helixSetlist(setlist))
-        }
+        if includeSetlist { messages.append(.helixSetlist(setlist)) }
         messages.append(.helixPreset(preset))
-        if includeSnapshot {
-            messages.append(.helixSnapshot(snapshot))
-        }
+        if includeSnapshot { messages.append(.helixSnapshot(snapshot)) }
         return messages
-    }
-
-    private func addHelixPreset() {
-        onSave(previewMessages)
-        dismiss()
     }
 }
 
-// MARK: - TE Helix Snapshot Picker Sheet (for Sections - snapshot only)
-
 struct TEHelixSnapshotPickerSheet: View {
-    @Environment(\.dismiss) var dismiss
+    @Environment(\.dismiss) private var dismiss
     let colors: ThemeColors
     let onSave: ([ExternalMIDIMessage]) -> Void
-
-    @State private var snapshot: Int = 0
+    @State private var snapshot = 0
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header
-            HStack {
-                Button(action: { dismiss() }) {
-                    Text("CANCEL")
-                        .font(TEFonts.mono(11, weight: .bold))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .foregroundColor(colors.primaryText)
-                        .background(colors.controlBackground)
-                        .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.cancelAction)
-
-                Spacer()
-
-                Text("HELIX SNAPSHOT")
-                    .font(TEFonts.display(14, weight: .bold))
-                    .foregroundColor(colors.primaryText)
-
-                Spacer()
-
-                Button(action: { addSnapshot() }) {
-                    Text("ADD")
-                        .font(TEFonts.mono(11, weight: .bold))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .foregroundColor(.white)
-                        .background(colors.accent)
-                        .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.defaultAction)
+            MacSheetHeader(title: "Helix snapshot", colors: colors, action: "Add", cancel: { dismiss() }) {
+                onSave([.helixSnapshot(snapshot)])
+                dismiss()
             }
-            .padding(16)
-            .background(colors.sectionBackground)
-            .overlay(Rectangle().frame(height: colors.borderWidth).foregroundColor(colors.border), alignment: .bottom)
-
-            VStack(alignment: .leading, spacing: 20) {
-                Text("Select a Helix snapshot to recall when this section is selected.")
-                    .font(TEFonts.mono(11))
-                    .foregroundColor(colors.secondaryText)
-
-                // Snapshot grid - 2 rows of 4
-                VStack(spacing: 8) {
-                    HStack(spacing: 8) {
-                        ForEach(0..<4, id: \.self) { s in
-                            snapshotButton(s)
-                        }
-                    }
-                    HStack(spacing: 8) {
-                        ForEach(4..<8, id: \.self) { s in
-                            snapshotButton(s)
-                        }
-                    }
-                }
-
-                // Preview
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("MIDI MESSAGE")
-                        .font(TEFonts.mono(9, weight: .bold))
-                        .foregroundColor(colors.secondaryText)
-
-                    HStack {
-                        Image(systemName: "arrow.right.circle.fill")
-                            .foregroundColor(colors.accent)
-                        Text(ExternalMIDIMessage.helixSnapshot(snapshot).displayDescription)
-                            .font(TEFonts.mono(11))
-                            .foregroundColor(colors.primaryText)
-                    }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(colors.controlBackground)
-                    .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
-                }
-            }
-            .padding(20)
-
-            Spacer()
+            VStack(spacing: 12) {
+                HelixSnapshots(snapshot: $snapshot, colors: colors).macPanel(colors)
+                MIDIPreview(messages: [.helixSnapshot(snapshot)], colors: colors)
+            }.padding(16)
         }
-        .frame(minWidth: 400, idealWidth: 420, minHeight: 320, idealHeight: 350)
+        .foregroundStyle(colors.primaryText)
         .background(colors.windowBackground)
-    }
-
-    private func snapshotButton(_ index: Int) -> some View {
-        Button(action: { snapshot = index }) {
-            VStack(spacing: 4) {
-                Text("\(index + 1)")
-                    .font(TEFonts.mono(18, weight: .bold))
-                Text("SNAPSHOT")
-                    .font(TEFonts.mono(8))
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 60)
-            .foregroundColor(snapshot == index ? .white : colors.primaryText)
-            .background(snapshot == index ? colors.accent : colors.controlBackground)
-            .overlay(Rectangle().strokeBorder(snapshot == index ? colors.accent : colors.border, lineWidth: 2))
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func addSnapshot() {
-        onSave([.helixSnapshot(snapshot)])
-        dismiss()
+        .frame(width: 430)
+        .macAppearance(colors)
     }
 }
-
-// MARK: - ScaleType Extension
 
 extension ScaleType {
     var shortName: String {

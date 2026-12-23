@@ -7,9 +7,18 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		4B4655491000000000000002 /* MacRehearsal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B4655491000000000000001 /* MacRehearsal.swift */; };
 		0DDF463C0572DE8BBC5B81E3 /* TEDesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002022 /* TEDesignSystem.swift */; };
 		1D9DFCE54D3626104765A480 /* LayoutDebugger.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002023 /* LayoutDebugger.swift */; };
 		212B8D2BB3741F8FE008DC1F /* MacAudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002002 /* MacAudioEngine.swift */; };
+		0D23865FBA24E4AF6C273F31 /* EffectVariants.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F33 /* EffectVariants.swift */; };
+		0D23865FBA24E4AF6C273FA1 /* PluginLoadMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273FA3 /* PluginLoadMessage.swift */; };
+		0D23865FBA24E4AF6C273F91 /* ThemeParts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F93 /* ThemeParts.swift */; };
+		0D23865FBA24E4AF6C273F71 /* ThemePicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F73 /* ThemePicker.swift */; };
+		0D23865FBA24E4AF6C273F61 /* ThemeLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F63 /* ThemeLibrary.swift */; };
+		0D23865FBA24E4AF6C273F51 /* InstrumentTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F53 /* InstrumentTheme.swift */; };
+		0D23865FBA24E4AF6C273F41 /* ThemeColor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F43 /* ThemeColor.swift */; };
+		0D23865FBA24E4AF6C273F11 /* SignalMeter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F13 /* SignalMeter.swift */; };
 		250CA870C9993BEB32F6BE39 /* PluginWindowManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002012 /* PluginWindowManager.swift */; };
 		287918DF46438D510197E011 /* MacMIDIEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002004 /* MacMIDIEngine.swift */; };
 		2F2C4FAA2AB01119764B99C2 /* MixerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002008 /* MixerView.swift */; };
@@ -23,6 +32,10 @@
 		8992F9D18211EE2F1957623A /* ChannelDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002013 /* ChannelDetailView.swift */; };
 		8B0DB05A16C0F99B68634F44 /* KeyframeDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002024 /* KeyframeDiscovery.swift */; };
 		948C6892EED05049D549BCD0 /* MacAudioTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBDC5F90C75153A736846FDE /* MacAudioTests.swift */; };
+		0D23865FBA24E4AF6C273F21 /* SignalMeterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F22 /* SignalMeterTests.swift */; };
+		0D23865FBA24E4AF6C273F81 /* InstrumentThemeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F82 /* InstrumentThemeTests.swift */; };
+		0D23865FBA24E4AF6C273FB1 /* PluginLoadMessageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273FB2 /* PluginLoadMessageTests.swift */; };
+		668C6892EED0543DD549BCDA /* MacWalkthroughTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 86DC5F90C75153A736846FD8 /* MacWalkthroughTests.swift */; };
 		B081547B4D80B9B74644CF4E /* SetlistEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002018 /* SetlistEditorView.swift */; };
 		BB6B2E46032528CBD27F111A /* SetlistView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002017 /* SetlistView.swift */; };
 		C037E12FEB05E15BDCD7E052 /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1B571CD567A5D04BA90558F1 /* Cocoa.framework */; };
@@ -36,6 +49,14 @@
 		FCD1DD786448628F1ABB3779 /* MacPluginManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002005 /* MacPluginManager.swift */; };
 		MAC001001 /* KeyframeMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002001 /* KeyframeMacApp.swift */; };
 		MAC001002 /* MacAudioEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002002 /* MacAudioEngine.swift */; };
+		0D23865FBA24E4AF6C273F32 /* EffectVariants.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F33 /* EffectVariants.swift */; };
+		0D23865FBA24E4AF6C273FA2 /* PluginLoadMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273FA3 /* PluginLoadMessage.swift */; };
+		0D23865FBA24E4AF6C273F92 /* ThemeParts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F93 /* ThemeParts.swift */; };
+		0D23865FBA24E4AF6C273F72 /* ThemePicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F73 /* ThemePicker.swift */; };
+		0D23865FBA24E4AF6C273F62 /* ThemeLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F63 /* ThemeLibrary.swift */; };
+		0D23865FBA24E4AF6C273F52 /* InstrumentTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F53 /* InstrumentTheme.swift */; };
+		0D23865FBA24E4AF6C273F42 /* ThemeColor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F43 /* ThemeColor.swift */; };
+		0D23865FBA24E4AF6C273F12 /* SignalMeter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F13 /* SignalMeter.swift */; };
 		MAC001003 /* MacChannelStrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002003 /* MacChannelStrip.swift */; };
 		MAC001004 /* MacMIDIEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002004 /* MacMIDIEngine.swift */; };
 		MAC001005 /* MacPluginManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002005 /* MacPluginManager.swift */; };
@@ -60,6 +81,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		4B4655491000000000000001 /* MacRehearsal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacRehearsal.swift; sourceTree = "<group>"; };
 		13F492CE89AEFD9DD0212514 /* SessionRecovery.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SessionRecovery.swift; sourceTree = "<group>"; };
 		1B571CD567A5D04BA90558F1 /* Cocoa.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Cocoa.framework; path = Platforms/MacOSX.platform/Developer/SDKs/MacOSX10.15.sdk/System/Library/Frameworks/Cocoa.framework; sourceTree = DEVELOPER_DIR; };
 		3B32D85B642EB78B5B05359E /* MacMIDITests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MacMIDITests.swift; sourceTree = "<group>"; };
@@ -67,8 +89,20 @@
 		6FF6F7622AEFEAD007E8839E /* SmokeTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SmokeTests.swift; sourceTree = "<group>"; };
 		D710672A16732C7B056F4DB6 /* KeyframeMacTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = KeyframeMacTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		FBDC5F90C75153A736846FDE /* MacAudioTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MacAudioTests.swift; sourceTree = "<group>"; };
+		0D23865FBA24E4AF6C273F22 /* SignalMeterTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SignalMeterTests.swift; path = "../Shared/Tests/SignalMeterTests.swift"; sourceTree = SOURCE_ROOT; };
+		0D23865FBA24E4AF6C273F82 /* InstrumentThemeTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = InstrumentThemeTests.swift; path = "../Shared/Tests/InstrumentThemeTests.swift"; sourceTree = SOURCE_ROOT; };
+		0D23865FBA24E4AF6C273FB2 /* PluginLoadMessageTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = PluginLoadMessageTests.swift; path = "../Shared/Tests/PluginLoadMessageTests.swift"; sourceTree = SOURCE_ROOT; };
+		86DC5F90C75153A736846FD8 /* MacWalkthroughTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = MacWalkthroughTests.swift; sourceTree = "<group>"; };
 		MAC002001 /* KeyframeMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyframeMacApp.swift; sourceTree = "<group>"; };
 		MAC002002 /* MacAudioEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacAudioEngine.swift; sourceTree = "<group>"; };
+		0D23865FBA24E4AF6C273F33 /* EffectVariants.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = EffectVariants.swift; path = "../Shared/EffectVariants.swift"; sourceTree = SOURCE_ROOT; };
+		0D23865FBA24E4AF6C273FA3 /* PluginLoadMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PluginLoadMessage.swift; path = "../Shared/PluginLoadMessage.swift"; sourceTree = SOURCE_ROOT; };
+		0D23865FBA24E4AF6C273F93 /* ThemeParts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ThemeParts.swift; path = "../Shared/ThemeParts.swift"; sourceTree = SOURCE_ROOT; };
+		0D23865FBA24E4AF6C273F73 /* ThemePicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ThemePicker.swift; path = "../Shared/ThemePicker.swift"; sourceTree = SOURCE_ROOT; };
+		0D23865FBA24E4AF6C273F63 /* ThemeLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ThemeLibrary.swift; path = "../Shared/ThemeLibrary.swift"; sourceTree = SOURCE_ROOT; };
+		0D23865FBA24E4AF6C273F53 /* InstrumentTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = InstrumentTheme.swift; path = "../Shared/InstrumentTheme.swift"; sourceTree = SOURCE_ROOT; };
+		0D23865FBA24E4AF6C273F43 /* ThemeColor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ThemeColor.swift; path = "../Shared/ThemeColor.swift"; sourceTree = SOURCE_ROOT; };
+		0D23865FBA24E4AF6C273F13 /* SignalMeter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SignalMeter.swift; path = "../Shared/SignalMeter.swift"; sourceTree = SOURCE_ROOT; };
 		MAC002003 /* MacChannelStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacChannelStrip.swift; sourceTree = "<group>"; };
 		MAC002004 /* MacMIDIEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacMIDIEngine.swift; sourceTree = "<group>"; };
 		MAC002005 /* MacPluginManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacPluginManager.swift; sourceTree = "<group>"; };
@@ -137,6 +171,10 @@
 				680759BD2D1F3AAD9D33EF15 /* MacDocumentTests.swift */,
 				3B32D85B642EB78B5B05359E /* MacMIDITests.swift */,
 				FBDC5F90C75153A736846FDE /* MacAudioTests.swift */,
+				0D23865FBA24E4AF6C273F22 /* SignalMeterTests.swift */,
+				0D23865FBA24E4AF6C273F82 /* InstrumentThemeTests.swift */,
+				0D23865FBA24E4AF6C273FB2 /* PluginLoadMessageTests.swift */,
+				86DC5F90C75153A736846FD8 /* MacWalkthroughTests.swift */,
 			);
 			name = KeyframeMacTests;
 			path = KeyframeMacTests;
@@ -173,6 +211,14 @@
 			isa = PBXGroup;
 			children = (
 				MAC002002 /* MacAudioEngine.swift */,
+				0D23865FBA24E4AF6C273F33 /* EffectVariants.swift */,
+				0D23865FBA24E4AF6C273FA3 /* PluginLoadMessage.swift */,
+				0D23865FBA24E4AF6C273F93 /* ThemeParts.swift */,
+				0D23865FBA24E4AF6C273F73 /* ThemePicker.swift */,
+				0D23865FBA24E4AF6C273F63 /* ThemeLibrary.swift */,
+				0D23865FBA24E4AF6C273F53 /* InstrumentTheme.swift */,
+				0D23865FBA24E4AF6C273F43 /* ThemeColor.swift */,
+				0D23865FBA24E4AF6C273F13 /* SignalMeter.swift */,
 				MAC002003 /* MacChannelStrip.swift */,
 				MAC002004 /* MacMIDIEngine.swift */,
 				MAC002005 /* MacPluginManager.swift */,
@@ -221,6 +267,7 @@
 		MAC005006 /* Debug */ = {
 			isa = PBXGroup;
 			children = (
+				4B4655491000000000000001 /* MacRehearsal.swift */,
 				MAC002023 /* LayoutDebugger.swift */,
 			);
 			path = Debug;
@@ -331,6 +378,14 @@
 			files = (
 				DEBBA13D6B617A413344BCEB /* SmokeTests.swift in Sources */,
 				212B8D2BB3741F8FE008DC1F /* MacAudioEngine.swift in Sources */,
+				0D23865FBA24E4AF6C273F31 /* EffectVariants.swift in Sources */,
+				0D23865FBA24E4AF6C273FA1 /* PluginLoadMessage.swift in Sources */,
+				0D23865FBA24E4AF6C273F91 /* ThemeParts.swift in Sources */,
+				0D23865FBA24E4AF6C273F71 /* ThemePicker.swift in Sources */,
+				0D23865FBA24E4AF6C273F61 /* ThemeLibrary.swift in Sources */,
+				0D23865FBA24E4AF6C273F51 /* InstrumentTheme.swift in Sources */,
+				0D23865FBA24E4AF6C273F41 /* ThemeColor.swift in Sources */,
+				0D23865FBA24E4AF6C273F11 /* SignalMeter.swift in Sources */,
 				5446DFC4AE4320E922A0F891 /* MacChannelStrip.swift in Sources */,
 				287918DF46438D510197E011 /* MacMIDIEngine.swift in Sources */,
 				FCD1DD786448628F1ABB3779 /* MacPluginManager.swift in Sources */,
@@ -354,6 +409,10 @@
 				D7727D4D9C3085625046E9C5 /* MacDocumentTests.swift in Sources */,
 				6EEC5EF91A1DAA3AC87F0958 /* MacMIDITests.swift in Sources */,
 				948C6892EED05049D549BCD0 /* MacAudioTests.swift in Sources */,
+				0D23865FBA24E4AF6C273F21 /* SignalMeterTests.swift in Sources */,
+				0D23865FBA24E4AF6C273F81 /* InstrumentThemeTests.swift in Sources */,
+				0D23865FBA24E4AF6C273FB1 /* PluginLoadMessageTests.swift in Sources */,
+				668C6892EED0543DD549BCDA /* MacWalkthroughTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -363,6 +422,14 @@
 			files = (
 				MAC001001 /* KeyframeMacApp.swift in Sources */,
 				MAC001002 /* MacAudioEngine.swift in Sources */,
+				0D23865FBA24E4AF6C273F32 /* EffectVariants.swift in Sources */,
+				0D23865FBA24E4AF6C273FA2 /* PluginLoadMessage.swift in Sources */,
+				0D23865FBA24E4AF6C273F92 /* ThemeParts.swift in Sources */,
+				0D23865FBA24E4AF6C273F72 /* ThemePicker.swift in Sources */,
+				0D23865FBA24E4AF6C273F62 /* ThemeLibrary.swift in Sources */,
+				0D23865FBA24E4AF6C273F52 /* InstrumentTheme.swift in Sources */,
+				0D23865FBA24E4AF6C273F42 /* ThemeColor.swift in Sources */,
+				0D23865FBA24E4AF6C273F12 /* SignalMeter.swift in Sources */,
 				MAC001003 /* MacChannelStrip.swift in Sources */,
 				MAC001004 /* MacMIDIEngine.swift in Sources */,
 				MAC001005 /* MacPluginManager.swift in Sources */,
@@ -380,6 +447,7 @@
 				MAC001018 /* BackingTrackView.swift in Sources */,
 				MAC001019 /* AppearanceManager.swift in Sources */,
 				MAC001020 /* TEDesignSystem.swift in Sources */,
+				4B4655491000000000000002 /* MacRehearsal.swift in Sources */,
 				MAC001021 /* LayoutDebugger.swift in Sources */,
 				MAC001022 /* KeyframeDiscovery.swift in Sources */,
 				C83ECFC8985880A0EA6CD7BC /* SessionRecovery.swift in Sources */,

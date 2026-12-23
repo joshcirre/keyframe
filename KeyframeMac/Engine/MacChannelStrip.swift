@@ -209,14 +209,19 @@ final class MacChannelStrip: ObservableObject, Identifiable {
 
     @Published var peakLevel: Float = -60.0
     private var meterTap: Bool = false
-    private var pendingPeakLevel: Float = -60.0
+    private let meter = SignalMeter()
     private var meterUpdateTimer: Timer?
 
     // MARK: - State
 
     var isInstrumentLoaded: Bool { instrument != nil }
-    @Published private var loadsInFlight = 0
-    var isLoading: Bool { loadsInFlight > 0 }
+    private struct PluginRequest {
+        let name: String
+        let finish: (Result<AVAudioUnit, Error>) -> Void
+    }
+    @Published private var pending: [UUID: PluginRequest] = [:]
+    var isLoading: Bool { !pending.isEmpty }
+    var pendingPluginNames: [String] { pending.values.map(\.name) }
 
     // MARK: - Host Musical Context
 
@@ -260,8 +265,9 @@ final class MacChannelStrip: ObservableObject, Identifiable {
         // Only updates if we have a metering tap installed
         meterUpdateTimer = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] _ in
             guard let self = self, self.meterTap else { return }
-            let pending = self.pendingPeakLevel
-            let newLevel = max(pending, self.peakLevel - 6.0)
+            let pending = self.meter.takeDecibels()
+            let silent = self.isMuted || self.isSilencedBySolo
+            let newLevel = max(silent ? SignalMeter.floor : pending, self.peakLevel - 6.0)
             // Only update if changed significantly to reduce SwiftUI updates
             if abs(self.peakLevel - newLevel) > 2.0 {
                 self.peakLevel = newLevel.isFinite ? newLevel : -60
@@ -271,12 +277,12 @@ final class MacChannelStrip: ObservableObject, Identifiable {
 
     /// Install metering tap only when needed (when instrument is loaded)
     private func installMeteringTapIfNeeded() {
-        guard !meterTap, let engine = engine else { return }
+        guard !meterTap, engine != nil else { return }
 
         let format = mixer.outputFormat(forBus: 0)
         if format.sampleRate > 0 {
-            mixer.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buffer, _ in
-                self?.processMeterData(buffer)
+            mixer.installTap(onBus: 0, bufferSize: 2048, format: format) { [meter] buffer, _ in
+                meter.observe(buffer)
             }
             meterTap = true
             print("MacChannelStrip \(index): Installed metering tap")
@@ -288,58 +294,40 @@ final class MacChannelStrip: ObservableObject, Identifiable {
         guard meterTap else { return }
         mixer.removeTap(onBus: 0)
         meterTap = false
-        peakLevel = -60
+        resetMeter()
     }
 
-    private func processMeterData(_ buffer: AVAudioPCMBuffer) {
-        // Skip processing if muted (no audio to meter)
-        guard !isMuted else {
-            pendingPeakLevel = -60
-            return
-        }
-
-        guard let channelData = buffer.floatChannelData else { return }
-
-        let frameCount = Int(buffer.frameLength)
-        var maxSample: Float = 0
-
-        // Sample every 32nd frame for efficiency (still accurate enough for meters)
-        let stride = max(1, frameCount / 32)
-        var frame = 0
-        while frame < frameCount {
-            let sample = abs(channelData[0][frame])
-            if sample > maxSample {
-                maxSample = sample
-            }
-            frame += stride
-        }
-
-        let db: Float
-        if maxSample > 0.0001 && maxSample.isFinite {  // Threshold to avoid log(0)
-            db = 20 * log10(maxSample)
-        } else {
-            db = -60
-        }
-        pendingPeakLevel = db.isFinite ? db : -60
+    func resetMeter() {
+        _ = meter.takeDecibels()
+        peakLevel = SignalMeter.floor
     }
 
     // MARK: - Plugin Loading
 
     /// Create an audio unit and return on the main thread.
-    private func instantiate(_ description: AudioComponentDescription, completion: @escaping (Result<AVAudioUnit, Error>) -> Void) {
-        loadsInFlight += 1
-        loadAudioUnit(description) { [weak self] audioUnit, error in
-            DispatchQueue.main.async {
-                self?.loadsInFlight -= 1
+    /// Keep the callback here so a stalled Audio Unit cannot retain the show
+    /// after the performer moves on. Late callbacks must never attach a unit.
+    private func instantiate(_ plugin: MacPluginConfiguration, settling: TimeInterval = 0,
+                             completion: @escaping (Result<AVAudioUnit, Error>) -> Void) {
+        let id = UUID()
+        pending[id] = PluginRequest(name: plugin.name, finish: completion)
+        loadAudioUnit(plugin.audioComponentDescription) { [weak self] audioUnit, error in
+            let delay = audioUnit == nil ? 0 : settling
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                guard let request = self?.pending.removeValue(forKey: id) else { return }
                 if let error {
-                    completion(.failure(error))
+                    request.finish(.failure(error))
                 } else if let audioUnit {
-                    completion(.success(audioUnit))
+                    request.finish(.success(audioUnit))
                 } else {
-                    completion(.failure(MacPluginLoadError.missingAudioUnit))
+                    request.finish(.failure(MacPluginLoadError.missingAudioUnit))
                 }
             }
         }
+    }
+
+    func abandonPendingRestore() {
+        pending.removeAll()
     }
 
     /// Load every configured plugin, one at a time and in the configured order.
@@ -384,10 +372,10 @@ final class MacChannelStrip: ObservableObject, Identifiable {
         }
 
         print("MacChannelStrip \(index): Loading instrument '\(plugin.name)'")
-        unloadInstrument()
-        let token = instrumentLoadToken
+        let token = UUID()
+        instrumentLoadToken = token
 
-        instantiate(plugin.audioComponentDescription) { [weak self] result in
+        instantiate(plugin) { [weak self] result in
             guard let self, let engine = self.engine, !self.isRemoved, self.instrumentLoadToken == token else {
                 completion(false, MacPluginLoadError.superseded)
                 return
@@ -404,6 +392,9 @@ final class MacChannelStrip: ObservableObject, Identifiable {
                 return
             }
 
+            // A replacement can fail or take time. Keep the original playable
+            // until the new unit is ready to join the graph.
+            self.unloadInstrument()
             engine.attach(audioUnit)
             if audioUnit.auAudioUnit.scheduleMIDIEventBlock == nil {
                 print("MacChannelStrip \(self.index): WARNING - scheduleMIDIEventBlock is nil!")
@@ -425,6 +416,8 @@ final class MacChannelStrip: ObservableObject, Identifiable {
         }
     }
 
+    var instrumentWindowId: String { "instrument-\(id)" }
+
     func unloadInstrument() {
         // Also abandons a load that has not finished
         instrumentLoadToken = UUID()
@@ -432,7 +425,7 @@ final class MacChannelStrip: ObservableObject, Identifiable {
 
         // Close any open plugin window for this channel's instrument
         // This ensures the window is recreated with the new instrument's UI
-        PluginWindowManager.shared.closeWindow(id: "instrument-\(id)")
+        PluginWindowManager.shared.closeWindow(id: instrumentWindowId)
 
         instrument.auAudioUnit.musicalContextBlock = nil
         instrument.auAudioUnit.transportStateBlock = nil
@@ -513,7 +506,8 @@ final class MacChannelStrip: ObservableObject, Identifiable {
             return
         }
 
-        instantiate(plugin.audioComponentDescription) { [weak self] result in
+        // Keep the effect pending during its short initialization delay.
+        instantiate(plugin, settling: 0.05) { [weak self] result in
             let audioUnit: AVAudioUnit
             switch result {
             case .success(let loaded):
@@ -524,26 +518,22 @@ final class MacChannelStrip: ObservableObject, Identifiable {
                 return
             }
 
-            // Small delay to let the audio unit initialize before rebuilding chain
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                // The slot is gone when the effect or its channel was removed meanwhile
-                guard let self, let engine = self.engine, !self.isRemoved,
-                      let slotIndex = self.effectSlots.firstIndex(where: { $0.id == plugin.id }) else {
-                    completion(false, MacPluginLoadError.superseded)
-                    return
-                }
-
-                engine.attach(audioUnit)
-                self.applyMusicalContext(to: audioUnit.auAudioUnit)
-                self.effectSlots[slotIndex].unit = audioUnit
-                self.rebuildAudioChain()
-                self.effectSlots[slotIndex].keepsSavedState = !self.restoreState(plugin.presetData, to: audioUnit)
-                // Last, because restoring state can change the plugin's own bypass
-                self.effectSlots[slotIndex].applyBypass()
-
-                print("MacChannelStrip \(self.index): Loaded effect '\(plugin.name)'")
-                completion(true, nil)
+            guard let self, let engine = self.engine, !self.isRemoved,
+                  let slotIndex = self.effectSlots.firstIndex(where: { $0.id == plugin.id }) else {
+                completion(false, MacPluginLoadError.superseded)
+                return
             }
+
+            engine.attach(audioUnit)
+            self.applyMusicalContext(to: audioUnit.auAudioUnit)
+            self.effectSlots[slotIndex].unit = audioUnit
+            self.rebuildAudioChain()
+            self.effectSlots[slotIndex].keepsSavedState = !self.restoreState(plugin.presetData, to: audioUnit)
+            // Last, because restoring state can change the plugin's own bypass
+            self.effectSlots[slotIndex].applyBypass()
+
+            print("MacChannelStrip \(self.index): Loaded effect '\(plugin.name)'")
+            completion(true, nil)
         }
     }
 
@@ -883,7 +873,7 @@ final class MacChannelStrip: ObservableObject, Identifiable {
 
         instrument.auAudioUnit.requestViewController { viewController in
             DispatchQueue.main.async {
-                completion(viewController as? NSViewController)
+                completion(viewController)
             }
         }
     }
@@ -897,7 +887,7 @@ final class MacChannelStrip: ObservableObject, Identifiable {
 
         effect.auAudioUnit.requestViewController { viewController in
             DispatchQueue.main.async {
-                completion(viewController as? NSViewController)
+                completion(viewController)
             }
         }
     }
@@ -909,6 +899,9 @@ final class MacChannelStrip: ObservableObject, Identifiable {
 
         // Loads still in flight check this and drop their result
         isRemoved = true
+        let requests = pending.values
+        pending.removeAll()
+        for request in requests { request.finish(.failure(MacPluginLoadError.superseded)) }
 
         // Channel ids survive reopening a show, so a window left behind here would be
         // mistaken for the new instance's editor

@@ -13,10 +13,42 @@ class AppDelegate: NSObject, UIApplicationDelegate {
 #endif
 struct KeyframeApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+    @Environment(\.scenePhase) private var scenePhase
+
+    init() {
+        #if DEBUG && targetEnvironment(simulator)
+        if Walkthrough.enabled { _ = Walkthrough.preferences }
+        if Walkthrough.scenario == "variants" { Walkthrough.registerEffectVariants() }
+        #endif
+        // The saved stage orientation applies before the first window is shown.
+        _ = OrientationManager.shared
+    }
+
+    static var preferences: UserDefaults {
+        #if DEBUG && targetEnvironment(simulator)
+        if Walkthrough.enabled { return Walkthrough.preferences }
+        #endif
+        return .standard
+    }
 
     var body: some Scene {
         WindowGroup {
             ModeSelectionView()
+                .panelFont(.body)
+                .tint(ThemeColors.editor.accent)
+                .defaultAppStorage(KeyframeApp.preferences)
+        }
+        // On every screen, so a setlist also arrives before anyone taps Play
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .active { OrientationManager.shared.restoreLock() }
+            #if DEBUG && targetEnvironment(simulator)
+            if Walkthrough.enabled { return }
+            #endif
+            switch phase {
+            case .active: MacSync.shared.start()
+            case .background: MacSync.shared.stop()
+            default: break
+            }
         }
     }
 }
@@ -49,6 +81,10 @@ final class PerformanceCoordinator {
     /// False until the first session has been restored.
     private(set) var isReady = false
 
+    /// Saving edits, removing a preset or resetting the list does not switch audio.
+    /// Keep the last recall for the stage readout until a pad, MIDI or a remote recalls another.
+    private(set) var lastRecalledSong: PerformanceSong?
+
     private(set) var isFreeModeEnabled: Bool {
         didSet { defaults.set(isFreeModeEnabled, forKey: "performFreeModeEnabled") }
     }
@@ -60,7 +96,7 @@ final class PerformanceCoordinator {
     @ObservationIgnored private let midiEngine = MIDIEngine.shared
     @ObservationIgnored private let sessionStore: SessionStore
     @ObservationIgnored private let remoteHost = KeyframeRemoteHost.shared
-    @ObservationIgnored private let defaults = UserDefaults.standard
+    @ObservationIgnored private let defaults = KeyframeApp.preferences
     @ObservationIgnored private var hasLaunched = false
     @ObservationIgnored private var activation = 0
     @ObservationIgnored private var backgroundSave: BackgroundSave?
@@ -160,6 +196,13 @@ final class PerformanceCoordinator {
         activateSession(.load)
     }
 
+    /// Choose what `launchIfNeeded` starts with. Unlike a normal launch, someone picked it, so
+    /// Free Mode from the last performance does not carry over.
+    func prepareSession(_ session: Session) {
+        leaveFreeMode()
+        sessionStore.loadSession(session)
+    }
+
     /// Rebuild every channel from the current session and apply its active song.
     /// External MIDI is not sent, because nobody chose a song.
     func activateSession(_ reason: SessionActivation) {
@@ -180,6 +223,8 @@ final class PerformanceCoordinator {
             }
             if let song = session.activeSong {
                 self.apply(song)
+            } else {
+                self.lastRecalledSong = nil
             }
             if reason == .recovery {
                 self.audioEngine.performMixerBatch {
@@ -300,6 +345,7 @@ final class PerformanceCoordinator {
         audioEngine.performMixerBatch {
             audioEngine.applyChannelStates(song.channelStates)
         }
+        lastRecalledSong = song
     }
 
     /// Key, scale, ChordPad and tempo, without touching the mixer.
