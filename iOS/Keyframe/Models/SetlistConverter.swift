@@ -3,7 +3,7 @@ import KeyframeKit
 
 /// Turns a setlist from a Mac into a session, with one preset for each section.
 ///
-/// Fades, chords and notes cannot be played yet, so they are left out.
+/// Guitar detection runs before the dry fader. No chord chart is needed.
 struct SetlistConverter {
 
     struct Result {
@@ -15,7 +15,8 @@ struct SetlistConverter {
     private struct AddedChannel: Hashable {
         let plugin: String
         /// Kept apart, or the performer's keys would also play the part of Bloom.
-        let isForBloom: Bool
+        let slot: Int?
+        let patch: SoundPatch?
     }
 
     private let template: Session
@@ -23,6 +24,7 @@ struct SetlistConverter {
     private var channels: [ChannelConfiguration]
     private var added: [AddedChannel: UUID] = [:]
     private var problems: [String] = []
+    private var guitar: BloomScene?
 
     private init(template: Session, plugins: [DeviceInventory.Plugin]) {
         self.template = template
@@ -38,6 +40,11 @@ struct SetlistConverter {
         plugins: [DeviceInventory.Plugin]
     ) -> Result {
         var converter = SetlistConverter(template: template, plugins: plugins)
+
+        let included = Set(setlist.items.map(\.songID))
+        if songs.contains(where: { included.contains($0.id) && $0.usesBloom }) {
+            converter.prepareGuitar(setlist.guitar ?? GuitarSetup())
+        }
 
         // All channels first, because every preset has to mute the ones that other songs add
         var parts: [(item: SetlistItem, song: LibrarySong, channelIDs: [String: UUID])] = []
@@ -82,11 +89,65 @@ struct SetlistConverter {
 
     // MARK: - Channels
 
+    /// Work on the imported copy only. Never double the dry signal, discard
+    /// the player's effects, or switch to another input on a naming mismatch.
+    private mutating func prepareGuitar(_ setup: GuitarSetup) {
+        guard let plugin = plugins.first(where: { $0.id == GuitarSetup.bloomID && $0.kind == .effect }) else {
+            report("Install Bloom on the iPad, then open Keyframe to get the guitar setup.")
+            return
+        }
+        let inputs = channels.indices.filter { channels[$0].kind == .audioInput }
+        let index: Int
+        if let name = setup.channel {
+            let named = inputs.filter { channels[$0].name.caseInsensitiveCompare(name) == .orderedSame }
+            guard named.count == 1, let match = named.first else {
+                report("Choose a unique guitar input for Bloom. Check “\(name)”.")
+                return
+            }
+            index = match
+        } else if inputs.isEmpty {
+            index = channels.count
+            channels.append(ChannelConfiguration(kind: .audioInput, name: "Acoustic", isMuted: true))
+        } else if inputs.count == 1 {
+            index = inputs[0]
+        } else {
+            report("Choose the audio input for Bloom on the Mac.")
+            return
+        }
+        var input = channels[index]
+        let existing = input.effects.indices.filter { input.effects[$0].inventoryID == plugin.id }
+        guard existing.count <= 1 else {
+            report("There are multiple Bloom inserts on \(input.name). Keep one for the guitar.")
+            return
+        }
+        let effect: PluginConfiguration
+        if let match = existing.first {
+            input.effects[match].isBypassed = false
+            effect = input.effects[match]
+        } else {
+            guard input.effects.count < 4, let codes = DeviceInventory.Plugin.Codes(id: plugin.id) else {
+                report("Free an effect slot on \(input.name) for Bloom.")
+                return
+            }
+            effect = PluginConfiguration(name: plugin.name, manufacturerName: plugin.manufacturer,
+                                         componentType: codes.type, componentSubType: codes.subtype,
+                                         componentManufacturer: codes.manufacturer)
+            input.effects.insert(effect, at: 0)
+        }
+        if let level = setup.level {
+            input.volume = Float(level)
+            input.isMuted = level == 0
+        }
+        channels[index] = input
+        guitar = BloomScene(inputID: input.id, effectID: effect.id, setup: setup, lanes: [])
+    }
+
     /// The channel of each element, by element name.
     private mutating func mapElements(of song: LibrarySong) -> [String: UUID] {
         var channelIDs: [String: UUID] = [:]
+        let slots = (try? song.bloomSlots()) ?? [:]
         for element in song.elements ?? [] {
-            guard let id = channel(for: element, in: song) else { continue }
+            guard let id = channel(for: element, in: song, slot: slots[element.name]) else { continue }
             if let other = channelIDs.first(where: { $0.value == id })?.key {
                 report("\"\(other)\" and \"\(element.name)\" in \(song.title) use the same channel. It plays at the louder of their levels.")
             }
@@ -95,7 +156,7 @@ struct SetlistConverter {
         return channelIDs
     }
 
-    private mutating func channel(for element: KeyframeKit.Element, in song: LibrarySong) -> UUID? {
+    private mutating func channel(for element: KeyframeKit.Element, in song: LibrarySong, slot: Int?) -> UUID? {
         let label = "\"\(element.name)\" in \(song.title)"
 
         if let name = element.channel {
@@ -107,6 +168,23 @@ struct SetlistConverter {
                     report("\(label) uses the channel \"\(name)\", which does not have the plugin \(plugin).")
                 } else if channel.kind == .instrument && channel.instrument == nil {
                     report("\(label) uses the channel \"\(name)\", which has no instrument.")
+                }
+                if let slot {
+                    guard channel.kind == .instrument, let instrument = channel.instrument else {
+                        report("\(label) needs an instrument for Bloom to play.")
+                        return nil
+                    }
+                    // Keep the player's keyboard routing intact on the original channel.
+                    let key = AddedChannel(plugin: channel.id.uuidString, slot: slot, patch: nil)
+                    if let id = added[key] { return id }
+                    var copy = ChannelConfiguration(name: element.name.unique(among: channels.map(\.name)),
+                        instrument: instrument, effects: channel.effects, volume: channel.volume, pan: channel.pan,
+                        isMuted: true, midiSourceName: "__none__", scaleFilterEnabled: false,
+                        audioOutputPairIndex: channel.audioOutputPairIndex)
+                    copy.bloomSlot = slot
+                    channels.append(copy)
+                    added[key] = copy.id
+                    return copy.id
                 }
                 return channel.id
             }
@@ -122,7 +200,10 @@ struct SetlistConverter {
         let plugin = plugins.first { $0.id == id }
         if plugin == nil { report("\(label) needs the plugin \(id), which is not on this iPad.") }
 
-        let hosts = template.channels.filter { $0.kind == .instrument && $0.instrument?.inventoryID == id }
+        let hosts = template.channels.filter {
+            $0.kind == .instrument && $0.instrument?.inventoryID == id && $0.bloomSlot == slot &&
+                $0.instrument?.patch == element.patch
+        }
         if hosts.count == 1 { return hosts[0].id }
 
         guard let plugin, let codes = DeviceInventory.Plugin.Codes(id: id) else { return nil }
@@ -130,16 +211,16 @@ struct SetlistConverter {
             report("\(label) uses \(plugin.name), which is not an instrument.")
             return nil
         }
-        return addChannel(for: plugin, codes: codes, isForBloom: element.bloomPart != nil)
+        return addChannel(for: plugin, codes: codes, slot: slot, patch: element.patch, name: element.name)
     }
 
-    private mutating func addChannel(for plugin: DeviceInventory.Plugin, codes: DeviceInventory.Plugin.Codes, isForBloom: Bool) -> UUID {
-        let key = AddedChannel(plugin: plugin.id, isForBloom: isForBloom)
+    private mutating func addChannel(for plugin: DeviceInventory.Plugin, codes: DeviceInventory.Plugin.Codes,
+                                     slot: Int?, patch: SoundPatch?, name: String) -> UUID {
+        let key = AddedChannel(plugin: plugin.id, slot: slot, patch: patch)
         if let id = added[key] { return id }
 
-        let channel = ChannelConfiguration(
-            // A Mac finds channels by name
-            name: plugin.name.unique(among: channels.map(\.name)),
+        var channel = ChannelConfiguration(
+            name: (patch != nil ? name : plugin.name).unique(among: channels.map(\.name)),
             instrument: PluginConfiguration(
                 name: plugin.name,
                 manufacturerName: plugin.manufacturer,
@@ -149,8 +230,11 @@ struct SetlistConverter {
             ),
             // Silent in every song that does not ask for it
             isMuted: true,
-            midiSourceName: isForBloom ? "__none__" : nil
+            midiSourceName: slot != nil ? "__none__" : nil,
+            scaleFilterEnabled: slot == nil
         )
+        channel.bloomSlot = slot
+        channel.instrument?.patch = patch
         channels.append(channel)
         added[key] = channel.id
         return channel.id
@@ -159,7 +243,7 @@ struct SetlistConverter {
     // MARK: - Presets
 
     private mutating func presets(for song: LibrarySong, item: SetlistItem, channelIDs: [String: UUID]) -> [PerformanceSong] {
-        var preset = PerformanceSong(name: song.title)
+        var preset = PerformanceSong(name: item.stageTitle ?? song.title)
 
         if let key = item.key ?? song.key {
             preset.rootNote = key.pitchClass
@@ -178,6 +262,15 @@ struct SetlistConverter {
             report("\(song.title) has no tempo, so it keeps the tempo of the song before it.")
         }
 
+        if var scene = guitar, song.usesBloom {
+            let slots = (try? song.bloomSlots()) ?? [:]
+            scene.lanes = (song.elements ?? []).compactMap { element in
+                guard let slot = slots[element.name], let id = channelIDs[element.name], let part = element.bloomPart else { return nil }
+                return BloomScene.Lane(slot: slot, channelID: id, part: part,
+                                       style: element.bloomStyle ?? .simple, velocity: element.bloomVelocity ?? 70)
+            }
+            preset.bloom = scene
+        }
         let sections = song.sections ?? []
         guard !sections.isEmpty else {
             preset.channelStates = channelStates(for: song, channelIDs: channelIDs, levels: nil)
@@ -189,7 +282,7 @@ struct SetlistConverter {
             let levels = Dictionary((section.elements ?? []).map { ($0.element, $0.level) }, uniquingKeysWith: max)
             var copy = PerformanceSong(
                 name: section.name,
-                songName: song.title,
+                songName: item.stageTitle ?? song.title,
                 rootNote: preset.rootNote,
                 scaleType: preset.scaleType,
                 filterMode: preset.filterMode,
@@ -197,6 +290,8 @@ struct SetlistConverter {
                 transposeBaseNote: preset.transposeBaseNote,
                 bpm: preset.bpm
             )
+            copy.bloom = preset.bloom
+            copy.bloom?.fadeSeconds = section.fadeSeconds ?? 0
             copy.channelStates = channelStates(for: song, channelIDs: channelIDs, levels: hasLevels ? levels : nil)
             return copy
         }
@@ -213,6 +308,8 @@ struct SetlistConverter {
     private func channelStates(for song: LibrarySong, channelIDs: [String: UUID], levels: [String: Double]?) -> [ChannelPresetState] {
         let hasElements = !(song.elements ?? []).isEmpty
         return channels.map { channel in
+            // Dry fader and mute stay exactly where the player left them on stage.
+            if channel.id == guitar?.inputID { return ChannelPresetState(channelId: channel.id) }
             var state = ChannelPresetState(channelId: channel.id, volume: channel.volume, muted: channel.isMuted)
             let elements = channelIDs.filter { $0.value == channel.id }.keys
             if elements.isEmpty {
@@ -244,6 +341,17 @@ extension SetlistConverter {
         }
 
         let heard = heardChannels(in: session)
+        let scenes = session.songs.compactMap(\.bloom)
+        let bloomChannels = Set(scenes.flatMap { $0.lanes.map(\.channelID) })
+        if !scenes.isEmpty {
+            if !installed.contains(GuitarSetup.bloomID) { problems.append("Bloom is missing from the iPad.") }
+            if scenes.contains(where: { scene in
+                !session.channels.contains { channel in
+                    channel.id == scene.inputID && channel.kind == .audioInput &&
+                    channel.effects.contains { $0.id == scene.effectID && $0.inventoryID == GuitarSetup.bloomID && !$0.isBypassed }
+                }
+            }) { problems.append("Check the Bloom insert on the guitar input.") }
+        }
         for channel in session.channels where channel.kind == .instrument && heard.contains(where: { $0.channelIDs.contains(channel.id) }) {
             if let instrument = channel.instrument {
                 if !installed.contains(instrument.inventoryID) {
@@ -252,7 +360,7 @@ extension SetlistConverter {
             } else {
                 problems.append("The channel \"\(channel.name)\" has no instrument.")
             }
-            if channel.midiSourceName == "__none__" {
+            if channel.midiSourceName == "__none__" && !bloomChannels.contains(channel.id) {
                 problems.append("The channel \"\(channel.name)\" gets no notes, because its MIDI input is NONE.")
             }
         }

@@ -7,6 +7,7 @@ struct SetlistView: View {
     @EnvironmentObject var audioEngine: MacAudioEngine
     @EnvironmentObject var midiEngine: MacMIDIEngine
     @ObservedObject var themeProvider: ThemeProvider = .shared
+    @Environment(\.openWindow) private var openWindow
     @State private var showingPicker = false
     @State private var editAfterPicker = false
     @State private var editor: Editor?
@@ -73,6 +74,9 @@ struct SetlistView: View {
             }
             .buttonStyle(MacButtonStyle(colors))
             Spacer()
+            Button { openWindow(id: "ipad-sounds") } label: { Label("iPad sounds", systemImage: "ipad") }
+                .buttonStyle(MacButtonStyle(colors))
+                .help("Browse the instruments and effects on your iPad")
             Button { editor = .manage } label: { Label("Edit setlists", systemImage: "pencil") }
                 .buttonStyle(MacButtonStyle(colors))
             Button { editor = .create } label: { Label("New", systemImage: "plus") }

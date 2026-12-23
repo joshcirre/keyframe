@@ -24,6 +24,9 @@ export default function PrivacyPage() {
             <h2>iCloud and Mac setlists</h2>
             <p>If Keyframe has access to iCloud Drive, your Apple Account can store the songs, notes, links and setlists you send using KeyframeKit. The app also shares a device report through iCloud so your Mac can check a set before you play.</p>
             <p>The report includes a device name and identifier, installed Audio Unit plug-ins, the current session’s channels and delivery receipts. Receipts identify received setlists and can include the session name and any setup problems.</p>
+            <p>If you scan plug-ins under Sounds, the report can also include plug-in versions, factory and user preset names, parameter names, ranges and values, and audio and MIDI capabilities. Larger catalogs use iCloud Drive.</p>
+            <p>If you choose to make previews, Keyframe saves short audio samples to your iCloud Drive. It generates test notes for instruments and effects without recording your microphone or guitar. A Mac with access to this folder can play the samples.</p>
+            <p>If you connect KeyframeKit to an assistant, it can request your library, device reports and individual audio previews. The service you choose handles that information under its own privacy policy.</p>
             <p>Apple handles iCloud storage under its privacy policy. To stop using iCloud for this data, turn off iCloud Drive access for Keyframe in your device settings.</p>
           </section>
           <section>

@@ -212,7 +212,7 @@ struct ChannelDetailView: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(inputTitle)
                         .panelFont(.subheadline.bold())
-                        .foregroundStyle((padInput?.notice.isWarning ?? (config.midiSourceName == "__none__" || inputOffline))
+                        .foregroundStyle((config.bloomSlot == nil && (padInput?.notice.isWarning ?? (config.midiSourceName == "__none__" || inputOffline)))
                                          ? ThemeColors.editor.accent : ThemeColors.editor.ink)
                     Text(inputSummary)
                         .panelFont(.subheadline)
@@ -253,12 +253,14 @@ struct ChannelDetailView: View {
     }
 
     private var inputTitle: String {
+        if let slot = config.bloomSlot { return "Bloom · Part \(slot)" }
         if let padInput { return padInput.notice.rawValue }
         if config.midiSourceName == "__none__" { return "MIDI input off" }
         return inputOffline ? "MIDI input offline" : "MIDI input"
     }
 
     private var inputSummary: String {
+        if config.bloomSlot != nil { return "Follows the guitar when Bloom is on." }
         if let padInput { return padHelp(padInput) }
         if config.midiSourceName == "__none__" { return "Choose an input to play this instrument." }
         let name = config.midiSourceName ?? "All sources"
@@ -551,6 +553,10 @@ struct ChannelDetailView: View {
 
     @ViewBuilder
     private var midiSection: some View {
+        if let slot = config.bloomSlot {
+            PanelTitle("Bloom · Part \(slot)")
+            EditorHelp("Guitar tracking plays this instrument directly. Keyboard input is optional.")
+        }
         if let failure = midiEngine.startupFailure { MIDIStartupWarning(failure: failure) }
         VStack(alignment: .leading, spacing: 6) {
             PanelTitle("Play this instrument")
@@ -562,7 +568,7 @@ struct ChannelDetailView: View {
                     channel.midiSourceName = value
                 }
             ), orderedOptions: sourceOptions(saved: config.midiSourceName))
-            if padInput == nil && config.midiSourceName == "__none__" {
+            if config.bloomSlot == nil && padInput == nil && config.midiSourceName == "__none__" {
                 EditorHelp("Choose All sources or a connected keyboard to receive notes.", color: ThemeColors.editor.accent)
             } else if padInput == nil && inputOffline {
                 EditorHelp("Reconnect the saved keyboard or choose another input.", color: ThemeColors.editor.accent)

@@ -60,6 +60,8 @@ final class AudioEngine {
     static let shared = AudioEngine()
     #endif
 
+    let bloom = BloomRouter()
+
     // MARK: - Observable Properties
 
     /// An activated output is prepared before restoring the first session.
@@ -653,6 +655,7 @@ final class AudioEngine {
     private func handleMediaServicesReset() {
         print("AudioEngine: Media services were reset")
         stopMetering()
+        bloom.discard()
         channelStrips.forEach { $0.discard() }
         channelStrips.removeAll()
         if status == .running {
@@ -811,6 +814,7 @@ final class AudioEngine {
 
     /// Stop rendering without changing what the performer asked for.
     private func pauseEngine(_ newStatus: EngineStatus = .restarting) {
+        bloom.setEnabled(false)
         engine.stop()
         status = newStatus
         stopMetering()
@@ -858,6 +862,7 @@ final class AudioEngine {
         )
         channel.onChainRebuilt = { [weak self] in
             self?.ensureChannelConnections()
+            if let self { self.bloom.graphChanged(self.channelStrips) }
         }
         channel.onMixerStateChanged = { [weak self, weak channel] in
             guard let self, let channel, !self.isBatchingMixerChanges else { return }
@@ -878,6 +883,7 @@ final class AudioEngine {
 
         withEngineStopped {
             let channel = channelStrips.remove(at: index)
+            bloom.graphChanged(channelStrips)
             channel.cleanup()
 
             // Re-index remaining channels
@@ -890,6 +896,7 @@ final class AudioEngine {
 
     /// Remove all channels (for session reset)
     func removeAllChannels() {
+        bloom.disconnect()
         deferredInputUID = nil
         withEngineStopped {
             for channel in channelStrips {
@@ -1038,6 +1045,7 @@ final class AudioEngine {
         // Separate slower timer for CPU load (expensive to compute)
         cpuTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
+                self?.bloom.reconcile()
                 self?.updateCPUUsage()
             }
         }
@@ -1104,24 +1112,29 @@ final class AudioEngine {
     
     // MARK: - Preset Application
     
+    func recall(_ song: PerformanceSong) {
+        performMixerBatch {
+            let fade = isRunning && bloom.scene != nil ? (song.bloom?.fadeSeconds ?? 0) : 0
+            applyChannelStates(song.channelStates, fade: fade)
+            bloom.recall(song, strips: channelStrips)
+        }
+    }
+
     /// Apply a song's channel states directly (no MIDI CC needed!)
-    func applyChannelStates(_ states: [ChannelPresetState]) {
+    func applyChannelStates(_ states: [ChannelPresetState], fade: Double = 0) {
         for state in states {
             if let channel = channel(id: state.channelId) {
-                applyStateToChannel(state, channel: channel)
+                applyStateToChannel(state, channel: channel, fade: channel.bloomSlot == nil ? 0 : fade)
             }
         }
     }
     
-    private func applyStateToChannel(_ state: ChannelPresetState, channel: ChannelStrip) {
-        if let volume = state.volume {
-            channel.volume = volume
+    private func applyStateToChannel(_ state: ChannelPresetState, channel: ChannelStrip, fade: Double = 0) {
+        if state.volume != nil || state.muted != nil {
+            channel.transition(volume: state.volume, mute: state.muted, seconds: fade)
         }
         if let pan = state.pan {
             channel.pan = pan
-        }
-        if let muted = state.muted {
-            channel.isMuted = muted
         }
         if let bypasses = state.effectBypasses {
             channel.applyEffectBypasses(bypasses)

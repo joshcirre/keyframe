@@ -55,7 +55,22 @@ private let songFields: [Schema.Field] = [
         .required("name", .string("Unique in this song, such as Warm pad")),
         .optional("plugin", .string("Plugin id from list_plugins. Give a plugin or a channel, not both.")),
         .optional("channel", .string("Name of an existing iPad channel from get_ipad, to reuse its sound")),
-        .optional("bloomPart", .choice(BloomPart.allCases.map(\.rawValue), "The part Bloom plays on it. Leave out if the performer plays it."))
+        .optional("bloomPart", .choice(BloomPart.allCases.map(\.rawValue), "Play from the acoustic guitar through Bloom. Omit for a keyboard.")),
+        .optional("bloomSlot", .integer("Optional fixed slot 1 to 6. One per element. Defaults to the part's usual channel.")),
+        .optional("bloomStyle", .choice(BloomStyle.allCases.map(\.rawValue), "Steel only uses simple. movingLine needs pad or strings.")),
+        .optional("bloomVelocity", .integer("Bloom MIDI velocity from 1 to 127 before guitar dynamics")),
+        .optional("patch", .object([
+            .optional("voice", .choice(SoundPatch.Voice.allCases.map(\.rawValue), "Program for aumu/samp/appl. Use list_patches for the names.")),
+            .optional("attack", .number("Keyframe voice attack, 0.001 to 4 seconds")),
+            .optional("release", .number("Keyframe voice release, 0.02 to 6 seconds")),
+            .optional("tone", .number("Keyframe voice brightness from 0 to 1")),
+            .optional("preset", .string("Exact AU preset name from list_patches")),
+            .optional("number", .integer("AU preset number to disambiguate identical names")),
+            .optional("parameters", .array(.object([
+                .required("path", .string("Unique writable parameter path from list_patches")),
+                .required("value", .number("Value in the native units and range of the AU"))
+            ], ""), "Applied in this order after selecting the AU preset."))
+        ], "Dial in a new instance of plugin. Never combine a patch with an existing channel."))
     ], ""), "The sounds this song uses. Replaces the whole list. In a song with elements, every instrument channel that none of them uses is silent, so also list what the performer plays, such as their piano. Audio inputs stay on.")),
     .optional("sections", .array(.object([
         .required("name", .string("Such as Verse 1")),
@@ -159,10 +174,19 @@ extension Tool {
             .optional("name", .string("Such as Sunday morning. Required for a new setlist.")),
             .optional("date", .string("The day it is played, as 2027-01-03")),
             .optional("notes", .string("Notes for the performer")),
+            .optional("guitar", .object([
+                .optional("channel", .string("Existing audio input for the Bloom insert, such as AUD 1. Optional with one input.")),
+                .optional("level", .number("Dry acoustic level, 0 to 1. 0 keeps detection on and silences the dry return. Omit to preserve the current level and mute.")),
+                .optional("dynamics", .number("How much Bloom follows the guitar, 0 to 100 percent")),
+                .optional("gate", .number("Bloom gate, -80 to -25 dBFS")),
+                .optional("fade", .number("Fade time for a ringing last chord, 1 to 20 seconds")),
+                .optional("capo", .integer("Capo fret 0 to 11. The song key is always the sounding key."))
+            ], "Applies to a setlist containing Bloom parts. One dry guitar signal flows through Keyframe.")),
             .optional("songs", .array(.object([
                 .required("song", songReference),
                 .optional("key", .string("\(keyText). Only if it differs from the song in this setlist.")),
                 .optional("bpm", .number("Only if it differs from the song in this setlist")),
+                .optional("stageTitle", .string("Short title to show on stage in this setlist, without renaming the song.")),
                 .optional("notes", .string("Notes for this setlist only"))
             ], ""), "Songs in the order they are played. Replaces the whole list."))
         ]) { library, arguments in
@@ -177,7 +201,7 @@ extension Tool {
                 }
                 base = try object(LibrarySetlist(name: name))
             }
-            for key in ["name", "date", "notes"] {
+            for key in ["name", "date", "notes", "guitar"] {
                 if let value = arguments[key] { base[key] = value }
             }
             if let value = arguments["songs"] {
@@ -202,13 +226,24 @@ extension Tool {
             return ["deleted": setlist.name]
         },
 
-        Tool(name: "check_setlist", summary: "Checks every song in a setlist against the iPad: missing plugins, channels, keys, tempos and Bloom chords. It also says whether the iPad has received the latest version, and which session to open there.", effect: .reads, fields: [
+        Tool(name: "check_setlist", summary: "Checks every song in a setlist against the iPad: missing plugins, channels, keys, tempos, patch choices and Bloom routing. It also says whether the iPad has received the latest version, and which session to open there.", effect: .reads, fields: [
             .required("setlist", setlistReference),
             .optional("ipad", .string("iPad id or name. Defaults to the one that sent its plugins last."))
         ]) { library, arguments in
             let setlist = try find(arguments["setlist"], in: library.setlists(), name: \.name, kind: "setlist")
-            let device = try findDevice(arguments["ipad"], in: library)
-            return try object(Readiness(setlist, songs: library.songs().items, device: device))
+            var device = try findDevice(arguments["ipad"], in: library)
+            let songs = try library.songs().items
+            if let cloud = CloudFolder.standard, let id = device?.id, let summaries = device?.sounds {
+                let used = Set(setlist.items.map(\.songID))
+                let needed = Set(songs.filter { used.contains($0.id) }.flatMap { song in
+                    (song.elements ?? []).compactMap { $0.patch != nil && $0.patch?.voice == nil ? $0.plugin : nil }
+                })
+                device?.sounds = summaries.map { item in
+                    guard item.separate == true, needed.contains(item.plugin) else { return item }
+                    return (try? cloud.loadSounds(item, device: id)) ?? item
+                }
+            }
+            return try object(Readiness(setlist, songs: songs, device: device))
         },
 
         Tool(name: "list_plugins", summary: "Lists the plugins installed on the iPad, as last sent by the iPad.", effect: .reads, fields: [
@@ -220,7 +255,41 @@ extension Tool {
             let plugins = device.plugins.filter {
                 matches(arguments["query"], [$0.name, $0.manufacturer]) && (arguments["kind"] as? String ?? $0.kind.rawValue) == $0.kind.rawValue
             }
-            return ["ipad": device.name, "publishedAt": device.publishedAt.formatted(.iso8601), "plugins": try plugins.map(object)]
+            let rows = try plugins.map { plugin -> JSONObject in
+                var row = try object(plugin)
+                if let scan = device.sounds?.first(where: { $0.plugin == plugin.id }) {
+                    row["previews"] = scan.rendered
+                    row["presets"] = scan.presetCount
+                    row["parameters"] = scan.parameterCount
+                    row["scanIssue"] = scan.issue
+                }
+                return row
+            }
+            return ["ipad": device.name, "publishedAt": device.publishedAt.formatted(.iso8601), "plugins": rows]
+        },
+
+        Tool(name: "list_patches", summary: "Inspect AU presets, controls, ranges, MIDI, and private iCloud preview paths from the iPad. Query or page through large catalogs. Never guess proprietary preset names.", effect: .reads, fields: [
+            .required("plugin", .string("Plugin id from list_plugins")),
+            .optional("ipad", .string("iPad id or name")),
+            .optional("query", .string("Filter by preset, control name or parameter path")),
+            .optional("offset", .integer("Skip this many matches of each kind")),
+            .optional("limit", .integer("Per kind. 1 to 250. Defaults to 50."))
+        ]) { library, arguments in
+            try patchList(arguments, device: requireDevice(arguments["ipad"], in: library))
+        },
+
+        Tool(name: "get_preview", summary: "Audition a short instrument or effect clip from list_patches. Send its preview id and plugin id together. Returns a local M4A path and an audio attachment over MCP.", effect: .reads, fields: [
+            .required("plugin", .string("Installed plugin id from list_plugins")),
+            .required("preview", .string("Preview id from a preset, voice or default sound in list_patches")),
+            .optional("ipad", .string("iPad id or name"))
+        ]) { library, arguments in
+            let device = try requireDevice(arguments["ipad"], in: library)
+            guard let plugin = arguments["plugin"] as? String, let rawID = arguments["preview"] as? String,
+                  let id = UUID(uuidString: rawID), let cloud = CloudFolder.standard else {
+                throw LibraryError("Use a preview id from list_patches and enable iCloud Drive.")
+            }
+            let clip = try cloud.audition(id, plugin: plugin, device: device)
+            return ["path": clip.path, "mimeType": "audio/mp4", "preview": id.uuidString, "plugin": plugin]
         },
 
         Tool(name: "get_ipad", summary: "Returns the channels that are set up on the iPad, with the plugins on each.", effect: .reads, fields: [
@@ -232,6 +301,8 @@ extension Tool {
                 "id": device.id.uuidString,
                 "name": device.name,
                 "publishedAt": device.publishedAt.formatted(.iso8601),
+                "soundDesignVersion": device.soundDesignVersion ?? 0,
+                "scannedPlugins": device.sounds?.count ?? 0,
                 "receivedSetlists": (device.receipts ?? []).filter { $0.isDeleted != true }.map { ["setlist": $0.setlistID.uuidString, "session": $0.sessionName, "receivedAt": $0.receivedAt.formatted(.iso8601)] },
                 "channels": device.channels.map { ["name": $0.name, "kind": $0.kind?.rawValue ?? "unknown", "plugins": $0.plugins.map { ["id": $0, "name": names[$0] ?? "Not installed"] }] as JSONObject }
             ]
@@ -377,6 +448,76 @@ private func list(_ name: String, _ items: [JSONObject], _ problems: [String]) -
     return result
 }
 
+private func patchList(_ arguments: JSONObject, device: DeviceInventory) throws -> JSONObject {
+    guard let id = arguments["plugin"] as? String, let plugin = device.plugins.first(where: { $0.id == id }) else {
+        throw LibraryError("Use an installed plugin id from list_plugins.")
+    }
+    let offset = arguments["offset"] as? Int ?? 0
+    let limit = arguments["limit"] as? Int ?? 50
+    guard offset >= 0, (1...250).contains(limit) else { throw LibraryError("Use offset >= 0 and a limit of 1 to 250.") }
+    var result = try object(plugin)
+    result["ipad"] = device.name
+    result["soundDesignVersion"] = device.soundDesignVersion ?? 0
+    if id == SoundPatch.samplerID {
+        result["voices"] = SoundPatch.Voice.allCases.filter {
+            matches(arguments["query"], [$0.rawValue, $0.name])
+        }.map { ["voice": $0.rawValue, "name": $0.name] }
+    }
+    guard var scan = device.sounds?.first(where: { $0.plugin == id }) else {
+        result["status"] = "No AU report yet. On iPad open Mac setlists, then Sounds and scan \(plugin.name)."
+        return result
+    }
+    let cloud = CloudFolder.standard
+    if scan.separate == true {
+        guard let cloud else { throw LibraryError("This catalog is stored in iCloud Drive. Enable it on the Mac.") }
+        scan = try cloud.loadSounds(scan, device: device.id)
+    }
+    func preview(_ item: PluginSounds.Preview) throws -> JSONObject {
+        var row = try object(item)
+        guard let file = cloud?.previewURL(device: device.id, id: item.id) else {
+            row["status"] = "Preview needs iCloud Drive."
+            return row
+        }
+        if let status = try? file.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]).ubiquitousItemDownloadingStatus,
+           status != .current && status != .downloaded {
+            try? FileManager.default.startDownloadingUbiquitousItem(at: file)
+            row["status"] = "Downloading. Check again shortly."
+        } else if FileManager.default.isReadableFile(atPath: file.path) {
+            row["path"] = file.path
+        } else {
+            row["status"] = "Waiting for the preview in iCloud Drive."
+        }
+        return row
+    }
+    let presets = scan.presets.filter { matches(arguments["query"], [$0.name]) }
+    let controls = scan.parameters.filter { matches(arguments["query"], [$0.name, $0.path]) }
+    var details = try object(scan.summary)
+    for key in ["id", "plugin", "formatVersion", "separate", "parameters", "presets"] { details[key] = nil }
+    if let sample = scan.defaultPreview { details["defaultPreview"] = try preview(sample) }
+    details["voicePreviews"] = nil
+    details["previewCount"] = scan.rendered
+    if let voices = result["voices"] as? [JSONObject] {
+        result["voices"] = try voices.map { voice in
+            var row = voice
+            if let name = voice["voice"] as? String, let sample = scan.voicePreviews?[name] {
+                row["preview"] = try preview(sample)
+            }
+            return row
+        }
+    }
+    result["report"] = details
+    result["matchingPresets"] = presets.count
+    result["matchingParameters"] = controls.count
+    result["presets"] = try presets.dropFirst(offset).prefix(limit).map { item in
+        var row = try object(item)
+        if let sample = item.preview { row["preview"] = try preview(sample) }
+        return row
+    }
+    result["parameters"] = try controls.dropFirst(offset).prefix(limit).map(object)
+    if max(presets.count, controls.count) - offset > limit { result["nextOffset"] = offset + limit }
+    return result
+}
+
 private func outline(_ song: LibrarySong) -> JSONObject {
     var result: JSONObject = ["id": song.id.uuidString, "title": song.title, "sections": (song.sections ?? []).map(\.name)]
     result["artist"] = song.artist
@@ -396,6 +537,7 @@ private func describe(_ setlist: LibrarySetlist, in library: Library) throws -> 
         entry["key"] = item.key?.name ?? song?.key?.name
         entry["bpm"] = item.bpm ?? song?.bpm
         entry["notes"] = item.notes
+        entry["stageTitle"] = item.stageTitle
         return entry
     }
     return result

@@ -1,0 +1,361 @@
+import AVFoundation
+@testable import KeyframeKit
+import XCTest
+
+@MainActor
+final class AcousticTests: XCTestCase {
+    let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
+
+    func testEveryVoiceMakesSoundAndReleases() async throws {
+        for voice in SoundPatch.Voice.allCases {
+            let sampler = try await PatchLoader.sampler(SoundPatch(voice: voice))
+            let graph = AVAudioEngine()
+            try graph.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 512)
+            graph.attach(sampler)
+            graph.connect(sampler, to: graph.mainMixerNode, format: format)
+            try graph.start()
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512))
+            func peak(_ frames: Int) throws -> Float {
+                var value: Float = 0
+                for _ in 0..<frames {
+                    let result = try graph.renderOffline(512, to: buffer)
+                    XCTAssertEqual(result, .success)
+                    let data = buffer.floatChannelData![0]
+                    for frame in 0..<Int(buffer.frameLength) {
+                        value = max(value, abs(data[frame]))
+                    }
+                }
+                return value
+            }
+            let note: UInt8 = voice == .bass ? 40 : 64
+            sampler.startNote(note, withVelocity: 92, onChannel: 0)
+            let sound = try peak(90)
+            sampler.stopNote(note, onChannel: 0)
+            _ = try peak(160)
+            let release = try peak(20)
+            print("Voice test \(voice) peak \(sound) release \(release)")
+            XCTAssertGreaterThan(sound, 0.005, voice.rawValue)
+            XCTAssertLessThan(sound, 1.0, voice.rawValue)
+            XCTAssertLessThan(release, 0.0001, voice.rawValue)
+            graph.stop()
+        }
+    }
+}
+
+extension AcousticTests {
+    private var instruments: [DeviceInventory.Plugin] {
+        [ .init(id: GuitarSetup.bloomID, name: "Bloom", manufacturer: "Bloom", kind: .effect),
+          .init(id: SoundPatch.samplerID, name: "AUSampler", manufacturer: "Apple", kind: .instrument) ]
+    }
+
+    private func show() throws -> Session {
+        let items: [(BloomPart, SoundPatch.Voice)] = [(.pad, .halo), (.strings, .strings), (.synth, .pulse),
+                                                     (.steel, .steel), (.bass, .bass), (.pad, .felt)]
+        let elements = items.enumerated().map { i, item in
+            Element(name: item.1.name, plugin: SoundPatch.samplerID, bloomPart: item.0, bloomSlot: i + 1,
+                    bloomStyle: item.0 == .synth ? .eighths : .simple, patch: SoundPatch(voice: item.1))
+        }
+        let levels = elements.map { ElementLevel(element: $0.name, level: 0.72) }
+        let one = LibrarySong(title: "Acoustic", key: try MusicalKey("G"), bpm: 90, elements: elements,
+                              sections: [SongSection(name: "Small", elements: [levels[0]]), SongSection(name: "Lift", elements: levels)])
+        let two = LibrarySong(title: "Coda", key: try MusicalKey("D"), bpm: 75, elements: [elements[0]])
+        let list = LibrarySetlist(name: "Test", guitar: GuitarSetup(channel: "Pickup", level: 0.74, dynamics: 45),
+                                  items: [SetlistItem(songID: one.id), SetlistItem(songID: two.id)])
+        let original = Session(channels: [ChannelConfiguration(kind: .audioInput, name: "Pickup", isMuted: true)])
+        let result = SetlistConverter.convert(list, songs: [one, two], template: original, plugins: instruments)
+        XCTAssertEqual(result.problems, [])
+        XCTAssertTrue(original.channels[0].effects.isEmpty)
+        XCTAssertTrue(original.channels[0].isMuted)
+        return result.session
+    }
+
+    func testAcousticSessionRoundTripAndNoDryRecall() throws {
+        let s = try show()
+        let read = try JSONDecoder().decode(Session.self, from: JSONEncoder().encode(s))
+        XCTAssertEqual(read, s)
+        XCTAssertEqual(s.channels[0].effects.map(\.inventoryID), [GuitarSetup.bloomID])
+        XCTAssertEqual(s.channels[0].volume, 0.74)
+        XCTAssertFalse(s.channels[0].isMuted)
+        XCTAssertEqual(s.channels.dropFirst().compactMap(\.bloomSlot), Array(1...6))
+        XCTAssertTrue(s.channels.dropFirst().allSatisfy { !$0.scaleFilterEnabled && $0.midiSourceName == "__none__" })
+        XCTAssertEqual(s.songs.map { $0.bloom?.lanes.count }, [6,6,1])
+        XCTAssertTrue(s.songs.allSatisfy { $0.channelStates[0].muted == nil && $0.channelStates[0].volume == nil })
+        XCTAssertEqual(SetlistConverter.problems(in: s, expected: [:], installed: Set(instruments.map(\.id))), [])
+    }
+
+    /// Also runs on a clean simulator without a test-only plug-in bundled in the app.
+    func testInstalledBloomFromAudioToIndependentSamplerLayers() async throws {
+        let installed = DeviceInventory.Plugin.installed()
+        try XCTSkipUnless(installed.contains { $0.id == GuitarSetup.bloomID }, "Install the Bloom app on this test device.")
+        let s = try show()
+        let graph = AVAudioEngine()
+        try graph.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 512)
+        let input = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096))
+        // G triad, same chord repeated at decreasing sweep levels. No recorded audio.
+        let cycle = (0..<48000).map { frame -> Float in
+            let t = 2 * Double.pi * Double(frame) / 48000
+            var v = 0.0
+            for frequency in [196, 247, 294] {
+                for h in 1...4 { v += 0.038 / Double(h) * sin(t * Double(frequency * h)) }
+            }
+            return Float(v)
+        }
+        var cursor = 0
+        XCTAssertTrue(graph.inputNode.setManualRenderingInputPCMFormat(format) { count in
+            input.frameLength = count
+            for f in 0..<Int(count) {
+                let value = cycle[cursor % cycle.count]
+                cursor += 1
+                input.floatChannelData![0][f] = value
+                input.floatChannelData![1][f] = value
+            }
+            return UnsafePointer(input.audioBufferList)
+        })
+        let engine = AudioEngine(engine: graph, usesAudioSession: false)
+        await withCheckedContinuation { continuation in
+            engine.restorePlugins(from: s.channels) { continuation.resume() }
+        }
+        defer { engine.stop() }
+        XCTAssertTrue(engine.channelStrips.flatMap(\.failedSlots).isEmpty)
+        XCTAssertEqual(engine.channelStrips.map(\.name), s.channels.map(\.name))
+        engine.recall(s.songs[0])
+        XCTAssertNil(engine.bloom.issue)
+        let effect = try XCTUnwrap(engine.channelStrips[0].effects.first?.auAudioUnit)
+        let tree = try XCTUnwrap(effect.parameterTree)
+        engine.start()
+        XCTAssertTrue(engine.isRunning)
+        let output = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512))
+        func render(_ cycles: Int) throws -> Float {
+            var peak: Float = 0
+            for _ in 0..<cycles {
+                guard try graph.renderOffline(512, to: output) == .success else { throw LibraryError("Render failed.") }
+                for f in 0..<Int(output.frameLength) { peak = max(peak, abs(output.floatChannelData![0][f])) }
+            }
+            return peak
+        }
+        let dry = try render(32)
+        XCTAssertGreaterThan(dry, 0.01)
+        XCTAssertFalse(engine.bloom.isEnabled)
+        engine.channelStrips[0].isMuted = true
+        _ = try render(12)
+        XCTAssertLessThan(try render(8), 0.0001)
+        engine.bloom.setEnabled(true)
+        try await Task.sleep(for: .milliseconds(200))
+        let onlyPad = try render(120)
+        try await Task.sleep(for: .milliseconds(100))
+        let sustained = try render(60)
+        print("Acoustic test dry \(dry), pad \(onlyPad), sustained \(sustained), events \(engine.bloom.output?.eventCount ?? 0)")
+        XCTAssertEqual(tree.parameter(withAddress: 35)?.value, 90)
+        XCTAssertEqual(tree.parameter(withAddress: 42)?.value, 45)
+        XCTAssertEqual(tree.parameter(withAddress: 49)?.value, 2)
+        XCTAssertGreaterThan(engine.bloom.output?.eventCount ?? 0, 0)
+        XCTAssertGreaterThan(max(onlyPad, sustained), 0.001)
+        engine.recall(s.songs[1])
+        XCTAssertTrue(engine.channelStrips[0].isMuted)
+        XCTAssertGreaterThan(try render(30), 0.001)
+        engine.recall(s.songs[2])
+        try await Task.sleep(for: .milliseconds(200))
+        _ = try render(90)
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(tree.parameter(withAddress: 4)?.value, 3)
+        XCTAssertEqual(tree.parameter(withAddress: 35)?.value, 75)
+        XCTAssertEqual(tree.parameter(withAddress: 1)?.value, 1)
+        engine.bloom.panic()
+        XCTAssertFalse(engine.bloom.isEnabled)
+        _ = try render(160)
+        XCTAssertLessThan(try render(15), 0.0001)
+    }
+}
+
+extension AcousticTests {
+    func testSamplerPreviewsArePlayableAndResumeWhenReopened() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cloud = CloudFolder(directory: root.appending(path: "Exchange"))
+        let directory = root.appending(path: "Catalog")
+        let device = UUID()
+        let library = SoundLibrary(directory: directory, device: device)
+        await library.open()
+        let sampler = try XCTUnwrap(DeviceInventory.Plugin.installed().first { $0.id == SoundPatch.samplerID })
+        try await library.scan(sampler, previews: true, cloud: cloud) { _ in }
+        let report = try XCTUnwrap(library.report(sampler))
+        XCTAssertEqual(report.rendered, 8)
+        for voice in SoundPatch.Voice.allCases {
+            let preview = try XCTUnwrap(report.voicePreviews?[voice.rawValue])
+            XCTAssertGreaterThan(preview.peakDB, -70)
+            let file = try AVAudioFile(forReading: cloud.previewURL(device: device, id: preview.id))
+            let duration = Double(file.length) / file.processingFormat.sampleRate
+            XCTAssertEqual(duration, 2.60, accuracy: 0.1)
+            XCTAssertEqual(file.processingFormat.channelCount, 1)
+        }
+        print("Patch test \(report.rendered) verified AAC clips, \(report.parameterCount) sampler controls")
+        let next = SoundLibrary(directory: directory, device: device)
+        let inventory = await next.inventory([sampler])
+        XCTAssertEqual(inventory.first?.voicePreviews, report.voicePreviews)
+        var changed = sampler
+        changed.version = "123.2.1"
+        XCTAssertNil(next.report(changed))
+        try await next.scan(sampler, previews: true, cloud: cloud) { _ in XCTFail("Should resume without repeating a render") }
+        XCTAssertEqual(next.report(sampler)?.voicePreviews, report.voicePreviews)
+    }
+
+    func testInspectBloomAndChangePublicControlOnIsolatedCopy() async throws {
+        guard let bloom = DeviceInventory.Plugin.installed().first(where: { $0.id == GuitarSetup.bloomID }) else {
+            throw XCTSkip("Install Bloom to exercise an effect with MIDI out.")
+        }
+        let unit = try await SoundInspector.load(bloom)
+        let report = SoundInspector.report(unit.auAudioUnit, plugin: bloom)
+        XCTAssertEqual(bloom.version, report.version)
+        XCTAssertFalse(report.midiOutputs.isEmpty)
+        XCTAssertGreaterThan(report.parameterCount, 30)
+        let control = try XCTUnwrap(report.parameters.first { $0.writable && $0.path.localizedCaseInsensitiveContains("tempo") })
+        let patch = SoundPatch(parameters: [.init(path: control.path, value: 93)])
+        try report.validate(patch)
+        try PatchLoader.apply(patch, to: unit.auAudioUnit)
+        let after = SoundInspector.report(unit.auAudioUnit, plugin: bloom)
+        XCTAssertEqual(after.parameters.first { $0.path == control.path }?.value, 93)
+        XCTAssertThrowsError(try PatchLoader.apply(SoundPatch(preset: "Absent"), to: unit.auAudioUnit))
+        XCTAssertThrowsError(try PatchLoader.apply(SoundPatch(parameters: [.init(path: control.path, value: control.max + 1)]), to: unit.auAudioUnit))
+        print("Patch test \(report.parameterCount) actual Bloom controls, \(report.presetCount) exposed presets, tempo \(control.path)")
+    }
+}
+
+extension AcousticTests {
+    func testSectionFadeCanBeReversedAndInterruptedWithoutMovingSavedFader() async throws {
+        let graph = AVAudioEngine()
+        let strip = ChannelStrip(engine: graph, index: 0, pluginLoader: { _, _ in })
+        strip.volume = 1
+        strip.transition(volume: 0.5, mute: true, seconds: 0.35)
+        XCTAssertTrue(strip.isMuted)
+        XCTAssertEqual(strip.volume, 0.5)
+        XCTAssertEqual(strip.audibleGain, 1, accuracy: 0.01)
+        try await Task.sleep(for: .milliseconds(110))
+        let between = strip.audibleGain
+        XCTAssertGreaterThan(between, 0)
+        XCTAssertLessThan(between, 1)
+        strip.transition(volume: 1, mute: false, seconds: 0.1)
+        XCTAssertEqual(strip.audibleGain, between, accuracy: 0.01)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(strip.audibleGain, 1, accuracy: 0.01)
+        strip.transition(volume: 0, mute: false, seconds: 0.15)
+        strip.volume = 0.72
+        try await Task.sleep(for: .milliseconds(220))
+        XCTAssertEqual(strip.audibleGain, pow(Float(0.72), 2.2), accuracy: 0.01)
+        strip.transition(volume: 1, mute: false, seconds: 0.3)
+        strip.isMuted = true
+        XCTAssertEqual(strip.audibleGain, 0)
+        strip.discard()
+    }
+
+    func testGuitarSwitchUsesOnePressOnOnePortAndSurvivesRestart() throws {
+        let suite = "Acoustic-" + UUID().uuidString
+        let root = URL.temporaryDirectory.appending(path: suite)
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            prefs.removePersistentDomain(forName: suite)
+        }
+        let store = SessionStore(directory: root)
+        store.currentSession = try show()
+        let editor = MIDIEngine(defaults: prefs, sessionStore: store)
+        let button = ControlMIDIInput(messageType: .controlChange, number: 81, channel: 2, sourceName: "Board")
+        let note = ControlMIDIInput(messageType: .noteOn, number: 48, channel: 2, sourceName: "Board")
+        XCTAssertNil(editor.mapGuitarAction(.next, input: button))
+        XCTAssertNotNil(editor.mapGuitarAction(.bloom, input: button))
+        XCTAssertNil(editor.mapGuitarAction(.bloom, input: note))
+        editor.panicCC = 82
+        XCTAssertNotNil(editor.mapGuitarAction(.previous, input: .init(messageType: .controlChange, number: 82, channel: 2, sourceName: "Board")))
+        let midi = MIDIEngine(defaults: prefs, sessionStore: store)
+        midi.updateSourceNames([1: "Board", 2: "Keys"])
+        var presses: [MIDIEngine.GuitarAction] = []
+        midi.onGuitarAction = { presses.append($0) }
+        func step(_ status: UInt8, _ number: UInt8, _ value: UInt8, _ port: MIDIEndpointRef = 1) {
+            midi.receive([.init(status: status, data1: number, data2: value)], from: port)
+        }
+        step(0xb1, 81, 127, 2)
+        step(0xb0, 81, 127)
+        step(0xb1, 81, 63)
+        XCTAssertEqual(presses, [])
+        step(0xb1, 81, 127)
+        step(0xb1, 81, 127)
+        step(0xb1, 81, 0)
+        step(0xb1, 81, 99)
+        step(0xb1, 81, 0)
+        step(0x91, 48, 20)
+        step(0x91, 48, 0)
+        step(0x91, 48, 110)
+        step(0x81, 48, 0)
+        XCTAssertEqual(presses, [.next, .next, .bloom, .bloom])
+        store.currentSession.songs[0].bloom = nil
+        step(0xb1, 81, 127)
+        XCTAssertEqual(presses.count, 4)
+    }
+}
+
+extension AcousticTests {
+    func testSixLanesDeliverImmediatelyAndPreserveSteelBendsAndReleaseBothOctaves() {
+        final class Recorder: @unchecked Sendable {
+            var events: [(AUEventSampleTime, [UInt8])] = []
+        }
+        let lanes = (1...6).map { BloomScene.Lane(slot: $0, channelID: UUID(), part: $0 == 4 ? .steel : .pad,
+                                                 style: .simple, velocity: 80) }
+        let sinks = lanes.map { _ in Recorder() }
+        let output = BloomOutput(zip(lanes, sinks).map { lane, sink in
+            BloomOutput.Destination(id: lane.channelID) { time, _, count, raw in
+                sink.events.append((time, Array(UnsafeBufferPointer(start: raw, count: count))))
+            }
+        })
+        let callback = output.block()
+        func send(_ bytes: [UInt8], _ time: AUEventSampleTime = 1025) {
+            bytes.withUnsafeBufferPointer { p in
+                XCTAssertEqual(callback(time, 0, p.count, p.baseAddress!), noErr)
+            }
+        }
+        send([0x90, 60, 100])
+        XCTAssertTrue(sinks[0].events.isEmpty, "Starts disarmed")
+        output.select(lanes)
+        for i in 0..<6 { send([0x90 + UInt8(i), UInt8(60 + i), 91]) }
+        send([0xe3, 44, 80], 1057)
+        send([0xb3, 11, 117], 1088)
+        send([0x96, 67, 110])
+        send([0xf8])
+        send([0x90, 180, 110])
+        output.select(lanes)
+        XCTAssertEqual(output.eventCount, 8)
+        for i in 0..<6 {
+            XCTAssertEqual(sinks[i].events.first?.1, [0x90, UInt8(60 + i), 91])
+            XCTAssertEqual(sinks[i].events.first?.0, AUEventSampleTimeImmediate)
+            XCTAssertEqual(sinks[i].events.count, i == 3 ? 3 : 1)
+        }
+        XCTAssertEqual(sinks[3].events[1].1, [0xe0, 44, 80])
+        XCTAssertEqual(sinks[3].events[1].0, AUEventSampleTimeImmediate)
+        XCTAssertEqual(sinks[3].events[2].1, [0xb0, 11, 117])
+        output.select([])
+        for i in 0..<6 {
+            XCTAssertTrue(sinks[i].events.contains { $0.1 == [0x80, UInt8(60 + i), 0] })
+            XCTAssertTrue(sinks[i].events.contains { $0.1 == [0xe0, 0, 64] })
+            XCTAssertTrue(sinks[i].events.contains { $0.1 == [0xb0, 120, 0] })
+            XCTAssertTrue(sinks[i].events.contains { $0.1 == [0xb0, 11, 127] })
+        }
+    }
+
+    func testBuiltInEffectCanPreviewFactoryPresetsWithGeneratedAudio() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let device = UUID()
+        let cloud = CloudFolder(directory: root.appending(path: "Exchange"))
+        let catalog = SoundLibrary(directory: root.appending(path: "Scans"), device: device)
+        await catalog.open()
+        let effect = try XCTUnwrap(DeviceInventory.Plugin.installed().first { $0.id == "aufx/dcmp/appl" })
+        try await catalog.scan(effect, previews: true, cloud: cloud) { _ in }
+        let item = try XCTUnwrap(catalog.report(effect))
+        XCTAssertGreaterThan(item.presetCount, 0)
+        XCTAssertEqual(item.rendered, item.presetCount, item.issue ?? "")
+        XCTAssertTrue(item.presets.allSatisfy { $0.source == "factory" && $0.preview?.input == "Keyframe felt keys" })
+        let clip = try XCTUnwrap(item.presets.first?.preview)
+        var tablet = DeviceInventory(id: device, name: "Show", publishedAt: .now, plugins: [effect], channels: [])
+        tablet.sounds = [item]
+        let url = try cloud.audition(clip.id, plugin: effect.id, device: tablet)
+        XCTAssertGreaterThan(try AVAudioFile(forReading: url).length, 100_000)
+    }
+}
