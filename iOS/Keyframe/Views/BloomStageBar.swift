@@ -1,3 +1,4 @@
+import AVFAudio
 import SwiftUI
 
 /// The acoustic path stays open while the player brings the arrangement in
@@ -16,6 +17,15 @@ struct BloomStageBar: View {
         }
     }
 
+    private var unavailable: String? {
+        if audio.isRestoringPlugins { return "Loading sounds…" }
+        if audio.inputPermission == .denied { return "Mic access off" }
+        if audio.isInputSilenced { return "Feedback protection" }
+        if !audio.isRunning { return "Audio off" }
+        if bloom.issue != nil { return "Check Bloom" }
+        return audio.canArmBloom ? nil : "Check guitar input"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 7) {
@@ -32,8 +42,12 @@ struct BloomStageBar: View {
                 .accessibilityIdentifier("bloom.arm")
 
                 ViewThatFits(in: .horizontal) {
-                    Text(active.isEmpty ? "Dry guitar" : (bloom.isEnabled ? "" : "Ready  ·  ") + active.joined(separator: "  ·  "))
-                    Text("\(active.count) parts")
+                    if let unavailable {
+                        Text(unavailable).accessibilityIdentifier("bloom.unavailable")
+                    } else {
+                        Text(active.isEmpty ? "Dry guitar" : (bloom.isEnabled ? "" : "Ready  ·  ") + active.joined(separator: "  ·  "))
+                        Text("\(active.count) parts")
+                    }
                     Color.clear.frame(width: 0)
                 }
                 .panelFont(.footnote.weight(.medium))
@@ -143,9 +157,9 @@ private struct BloomControls: View {
                 } else {
                     notice = nil
                     learning = action
-                    midi.startControlBindingLearn { message in
+                    midi.startGuitarActionLearn(action) { issue in
                         learning = nil
-                        notice = midi.mapGuitarAction(action, input: message)
+                        notice = issue
                     }
                 }
             }

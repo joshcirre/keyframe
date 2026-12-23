@@ -559,7 +559,7 @@ final class MIDIEngine {
                (panicCCSourceName == nil || panicCCSourceName == input.sourceName) {
                 return "This switch is mapped to Panic."
             }
-            if let other = GuitarAction.allCases.first(where: { $0 != action && guitarInputs[$0.rawValue] == input }) {
+            if let other = guitarAction(for: input), other != action {
                 return "This switch is mapped to \(other.name)."
             }
             if sessionStore.controlBindings.contains(where: { binding in
@@ -582,36 +582,70 @@ final class MIDIEngine {
         return nil
     }
 
+    private func guitarAction(for input: ControlMIDIInput) -> GuitarAction? {
+        GuitarAction.allCases.first { guitarInputs[$0.rawValue] == input }
+    }
+
     /// One step per press. A learned switch belongs to its port and channel,
     /// and remains available for ordinary keyboard work outside guitar sets.
     private func guitarSwitch(_ type: ControlMIDIMessageType, _ number: UInt8, _ value: UInt8,
                               _ channel: Int, _ source: String?) -> Bool {
-        guard !guitarInputs.isEmpty, !isLearningMode, !isCCLearningMode,
-              let onGuitarAction, sessionStore.currentSession.activeSong?.bloom != nil else { return false }
+        guard !guitarInputs.isEmpty else { return false }
         let input = ControlMIDIInput(messageType: type, number: Int(number), channel: channel, sourceName: source)
-        guard let action = GuitarAction.allCases.first(where: { guitarInputs[$0.rawValue] == input }) else { return false }
+        guard let action = guitarAction(for: input) else { return false }
         let down = type == .noteOn ? value > 0 : value >= 64
         if !down { heldGuitarActions.remove(action) }
-        else if heldGuitarActions.insert(action).inserted { onGuitarAction(action) }
+        guard !isLearningMode, !isCCLearningMode,
+              let onGuitarAction, sessionStore.currentSession.activeSong?.bloom != nil else { return false }
+        if down && heldGuitarActions.insert(action).inserted { onGuitarAction(action) }
         return true
     }
 
     // MARK: - Unified Control Binding Learn
 
-    var isControlBindingLearning = false
-    @ObservationIgnored var onControlBindingInputLearned: ((ControlMIDIInput) -> Void)?
+    private enum ControlLearn {
+        case binding((ControlMIDIInput) -> Void)
+        case guitar(GuitarAction, (String?) -> Void)
+    }
+
+    private var controlLearn: ControlLearn?
+    var isControlBindingLearning: Bool { controlLearn != nil }
     @ObservationIgnored var onPluginVisibilityRequested: ((UUID, UUID, Bool) -> Void)?
     @ObservationIgnored private var controlToggleStates: [UUID: Bool] = [:]
     @ObservationIgnored private var controlInputHighStates: [UUID: Bool] = [:]
 
     func startControlBindingLearn(_ completion: @escaping (ControlMIDIInput) -> Void) {
-        onControlBindingInputLearned = completion
-        isControlBindingLearning = true
+        controlLearn = .binding(completion)
+    }
+
+    func startGuitarActionLearn(_ action: GuitarAction, completion: @escaping (String?) -> Void) {
+        controlLearn = .guitar(action, completion)
     }
 
     func cancelControlBindingLearn() {
-        isControlBindingLearning = false
-        onControlBindingInputLearned = nil
+        controlLearn = nil
+    }
+
+    private func learn(_ input: ControlMIDIInput, value: UInt8) {
+        switch controlLearn {
+        case .binding(let completion):
+            controlLearn = nil
+            completion(input)
+        case .guitar(let action, let completion):
+            // A stray release should neither assign a switch nor leave it held.
+            if input.messageType == .controlChange && value < 64 {
+                if let mapped = guitarAction(for: input) { heldGuitarActions.remove(mapped) }
+                return
+            }
+            controlLearn = nil
+            let issue = mapGuitarAction(action, input: input)
+            // The entire press belongs to Learn. Some pedals repeat their high
+            // value before release, even when this switch was already assigned.
+            if let mapped = guitarAction(for: input) { heldGuitarActions.insert(mapped) }
+            completion(issue)
+        case nil:
+            break
+        }
     }
 
     // MARK: - CoreMIDI
@@ -810,6 +844,8 @@ final class MIDIEngine {
 
     /// Release the notes and pedals of a source that can no longer release them itself
     private func releaseEverythingHeld(by sourceName: String) {
+        // A disconnected footswitch cannot send its release.
+        heldGuitarActions = heldGuitarActions.filter { guitarInputs[$0.rawValue]?.sourceName != sourceName }
         for sourceKey in activeNotes.keys where sourceKey.hasPrefix("\(sourceName)|") {
             releaseTrackedNotes(for: sourceKey)
         }
@@ -1652,10 +1688,7 @@ final class MIDIEngine {
 
         if isControlBindingLearning {
             let input = ControlMIDIInput(messageType: .noteOn, number: Int(note), channel: midiChannel, sourceName: sourceName)
-            isControlBindingLearning = false
-            let completion = onControlBindingInputLearned
-            onControlBindingInputLearned = nil
-            completion?(input)
+            learn(input, value: velocity)
             return
         }
 
@@ -1821,10 +1854,7 @@ final class MIDIEngine {
 
         if isControlBindingLearning {
             let input = ControlMIDIInput(messageType: .controlChange, number: Int(cc), channel: midiChannel, sourceName: sourceName)
-            isControlBindingLearning = false
-            let completion = onControlBindingInputLearned
-            onControlBindingInputLearned = nil
-            completion?(input)
+            learn(input, value: value)
             return
         }
 

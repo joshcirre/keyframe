@@ -75,4 +75,6 @@ Run `keyframe check-setlist --setlist "Soundcheck"` on the real library, then `k
 
 Save the current session before opening the incoming show under **Mac setlists**. Start audio, check the dry signal and choose a cue. Tap **Guitar only** to bring in the layers on your next chord. Tap **Bloom on** to return to guitar alone. **Panic** releases notes and disarms the accompaniment. Stopping audio also disarms Bloom.
 
-The sliders beside the stage controls open **Bloom parts and footswitches**. Tap **Learn** and press a momentary MIDI switch for Previous, Next or Bloom. Use a note or a CC that sends 127 on press and 0 on release. Check these actions, transitions and the loudest chord with the real pickup and interface before the show.
+If **Guitar only** is disabled, read the message next to it. For **Mic access off**, allow microphone access for Keyframe. For **Feedback protection**, connect headphones or an interface and check the input and output routes.
+
+The sliders beside the stage controls open **Bloom parts and footswitches**. Tap **Learn** for Previous, Next or Bloom, then press and release a momentary MIDI switch. Use a note or a CC that sends 127 on press and 0 on release. The first press assigns the switch. Press again to test it. Check cue transitions and the loudest chord with the real pickup and interface before the show.
