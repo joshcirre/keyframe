@@ -75,56 +75,61 @@ final class MacSessionStore: ObservableObject {
 
     // MARK: - Singleton
 
+    #if DEBUG && KEYFRAME_REHEARSAL
+    static let shared = MacRehearsal.makeStore()
+    #else
     static let shared = MacSessionStore()
+    #endif
 
     // MARK: - Published Properties
 
     @Published var currentSession: MacSession
     @Published var savedSessions: [MacSession] = []
+    // The Mac setlist indexes legacy presets. The remote indexes flattened
+    // sections. These positions are unrelated, even for identically named songs.
     @Published var currentPresetIndex: Int? {
         didSet {
-            // Broadcast to iOS when preset changes (unless suppressed)
-            if let index = currentPresetIndex, !suppressBroadcast {
-                onPresetChanged?(index)
-            }
+            guard currentPresetIndex != nil else { return }
+            currentSongId = nil
+            currentSectionIndex = nil
+            if !suppressBroadcast { onSectionListChanged?() }
         }
     }
 
-    /// Current song ID (for Song→Section model)
     @Published var currentSongId: UUID? {
         didSet {
-            if !suppressBroadcast {
-                notifySectionChanged()
-            }
+            if currentSongId != nil, currentPresetIndex != nil { currentPresetIndex = nil }
+            // Wait for the matching section index. Broadcasting here would
+            // briefly select the previous song’s section in the new song.
         }
     }
 
-    /// Current section index within the current song
     @Published var currentSectionIndex: Int? {
         didSet {
-            if !suppressBroadcast {
-                notifySectionChanged()
-            }
+            if !suppressBroadcast { notifySectionChanged() }
         }
     }
 
-    /// Callback when preset index changes - used for iOS sync
-    var onPresetChanged: ((Int) -> Void)?
+    /// Update the remote's bank after edits or when no section is selected.
+    var onSectionListChanged: (() -> Void)?
 
     /// Callback when section changes - used for iOS sync (passes global index)
     var onSectionChanged: ((Int) -> Void)?
 
     /// Calculate and broadcast global section index
     private func notifySectionChanged() {
-        guard let songId = currentSongId,
-              let sectionIndex = currentSectionIndex else { return }
+        guard let songId = currentSongId else { return }
+        guard let sectionIndex = currentSectionIndex else {
+            onSectionListChanged?()
+            return
+        }
 
         // Calculate global index
         var globalIndex = 0
         for song in currentSession.songs {
             if song.id == songId {
-                globalIndex += sectionIndex
-                onSectionChanged?(globalIndex)
+                guard song.sections.indices.contains(sectionIndex) else { return }
+                onSectionChanged?(globalIndex + sectionIndex)
                 return
             }
             globalIndex += song.sections.count
@@ -460,6 +465,12 @@ final class MacSessionStore: ObservableObject {
         saveCurrentSession()
     }
 
+    private func recalledPreset(for entry: SetlistEntry) -> MacPreset? {
+        guard let index = currentSession.presets.firstIndex(where: { $0.id == entry.presetId }) else { return nil }
+        currentPresetIndex = index
+        return currentSession.presets[index]
+    }
+
     /// Navigate to next song in active setlist, returns the preset to activate
     func nextSetlistEntry() -> MacPreset? {
         guard let setlistId = currentSession.activeSetlistId,
@@ -472,7 +483,7 @@ final class MacSessionStore: ObservableObject {
             saveCurrentSession()
         }
 
-        return currentSession.presets.first { $0.id == entry.presetId }
+        return recalledPreset(for: entry)
     }
 
     /// Navigate to previous song in active setlist, returns the preset to activate
@@ -487,7 +498,7 @@ final class MacSessionStore: ObservableObject {
             saveCurrentSession()
         }
 
-        return currentSession.presets.first { $0.id == entry.presetId }
+        return recalledPreset(for: entry)
     }
 
     /// Jump to specific position in setlist
@@ -502,7 +513,7 @@ final class MacSessionStore: ObservableObject {
             saveCurrentSession()
         }
 
-        return currentSession.presets.first { $0.id == entry.presetId }
+        return recalledPreset(for: entry)
     }
 }
 
@@ -1064,6 +1075,9 @@ struct MIDICCMapping: Codable, Identifiable, Equatable, Hashable {
 
 /// Represents the target being learned during MIDI Learn
 struct MIDILearnTarget: Equatable {
+    // These three transient targets identify a single listening request. Two
+    // consecutive attempts for the same control must reject each other's replies.
+    let requestID = UUID()
     var target: MIDIMappingTarget
     var channelId: UUID?
     var pluginId: UUID?
@@ -1185,6 +1199,7 @@ struct PresetTriggerMapping: Codable, Identifiable, Equatable, Hashable {
 
 /// Represents what we're learning during preset trigger MIDI Learn
 struct PresetTriggerLearnTarget: Equatable {
+    let requestID = UUID()
     var presetIndex: Int
     var presetName: String
 }
@@ -1271,6 +1286,7 @@ struct SongTriggerMapping: Codable, Identifiable, Equatable, Hashable {
 
 /// Represents what we're learning during song trigger MIDI Learn
 struct SongTriggerLearnTarget: Equatable {
+    let requestID = UUID()
     var songId: UUID
     var songName: String
     var sectionIndex: Int?
@@ -1279,7 +1295,7 @@ struct SongTriggerLearnTarget: Equatable {
 
 // MARK: - AudioComponentDescription Codable
 
-extension AudioComponentDescription: Codable {
+extension AudioComponentDescription: @retroactive Codable {
     enum CodingKeys: String, CodingKey {
         case componentType, componentSubType, componentManufacturer, componentFlags, componentFlagsMask
     }
@@ -1305,7 +1321,7 @@ extension AudioComponentDescription: Codable {
     }
 }
 
-extension AudioComponentDescription: Equatable {
+extension AudioComponentDescription: @retroactive Equatable {
     public static func == (lhs: AudioComponentDescription, rhs: AudioComponentDescription) -> Bool {
         lhs.componentType == rhs.componentType &&
         lhs.componentSubType == rhs.componentSubType &&

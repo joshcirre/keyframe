@@ -10,19 +10,14 @@ struct KeyframeMacApp: App {
     @StateObject private var midiEngine = MacMIDIEngine.shared
     @StateObject private var sessionStore = MacSessionStore.shared
     @StateObject private var pluginManager = MacPluginManager.shared
-    @StateObject private var appearanceManager = AppearanceManager.shared
+    @StateObject private var themeProvider = ThemeProvider.shared
     @StateObject private var discovery = KeyframeDiscovery.shared
     @StateObject private var pluginWindows = PluginWindowManager.shared
 
     // App delegate for handling app termination
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
 
-    // File dialog state
-    @State private var isShowingOpenPanel = false
-    @State private var isShowingSavePanel = false
-
-    // Setlist window state
-    @State private var showingSetlistWindow = false
+    @Environment(\.openWindow) private var openWindow
 
     init() {
         // Creating the show controller connects the session, audio and MIDI engines
@@ -33,10 +28,8 @@ struct KeyframeMacApp: App {
             KeyframeDiscovery.shared.broadcastChannelState()
         }
 
-        // Set up preset change broadcast to iOS (legacy)
-        MacSessionStore.shared.onPresetChanged = { presetIndex in
-            // Broadcast via TCP to connected iOS devices
-            KeyframeDiscovery.shared.broadcastActivePreset(presetIndex)
+        MacSessionStore.shared.onSectionListChanged = {
+            KeyframeDiscovery.shared.broadcastState()
         }
 
         // Set up section change broadcast to iOS (new song→section model)
@@ -63,7 +56,7 @@ struct KeyframeMacApp: App {
                 let audioEngine = MacAudioEngine.shared
                 let midiEngine = MacMIDIEngine.shared
 
-                if presetIndex < sessionStore.currentSession.presets.count {
+                if sessionStore.currentSession.presets.indices.contains(presetIndex) {
                     // Smooth note-off: release all active notes before switching
                     midiEngine.releaseAllActiveNotes()
 
@@ -100,7 +93,7 @@ struct KeyframeMacApp: App {
                 let audioEngine = MacAudioEngine.shared
                 let midiEngine = MacMIDIEngine.shared
 
-                if presetIndex < sessionStore.currentSession.presets.count {
+                if sessionStore.currentSession.presets.indices.contains(presetIndex) {
                     // Smooth note-off: release all active notes before switching
                     midiEngine.releaseAllActiveNotes()
 
@@ -229,12 +222,25 @@ struct KeyframeMacApp: App {
             }
         }
 
+        #if DEBUG && KEYFRAME_REHEARSAL
+        if CommandLine.arguments.contains("--check") { MacRehearsal.check() }
+        #endif
         // Plugin scan happens automatically in MacPluginManager.init()
     }
 
     var body: some Scene {
         WindowGroup {
             MixerView()
+                #if DEBUG && KEYFRAME_REHEARSAL
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    Text("Offline rehearsal · No speakers, hardware MIDI or network · Use copies for file edits")
+                        .font(.callout.weight(.medium))
+                        .padding(6)
+                        .frame(maxWidth: .infinity)
+                        .background(.bar)
+                }
+                #endif
+                .environmentObject(discovery)
                 .environmentObject(audioEngine)
                 .environmentObject(midiEngine)
                 .environmentObject(sessionStore)
@@ -259,7 +265,7 @@ struct KeyframeMacApp: App {
 
                 Divider()
 
-                Button("Open...") {
+                Button("Open…") {
                     MacShowController.shared.openShow()
                 }
                 .keyboardShortcut("o", modifiers: .command)
@@ -289,7 +295,7 @@ struct KeyframeMacApp: App {
                 .keyboardShortcut("s", modifiers: .command)
                 .disabled(!sessionStore.isDocumentDirty && !pluginWindows.mayHaveUnsavedEdits && sessionStore.currentFileURL != nil)
 
-                Button("Save As...") {
+                Button("Save As…") {
                     MacShowController.shared.saveAs()
                 }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
@@ -316,7 +322,7 @@ struct KeyframeMacApp: App {
 
             // MIDI menu
             CommandMenu("MIDI") {
-                Button("Panic All Notes Off") {
+                Button("Panic (All Notes Off)") {
                     audioEngine.panicAllNotesOff()
                 }
                 .keyboardShortcut(".", modifiers: [.command, .shift])
@@ -332,24 +338,23 @@ struct KeyframeMacApp: App {
 
             // Setlist menu
             CommandMenu("Setlist") {
-                Button("Open Setlist View") {
-                    showingSetlistWindow = true
+                Button("Show Setlist") {
+                    openWindow(id: "setlist")
                 }
-                .keyboardShortcut("l", modifiers: .command)
 
                 Divider()
 
-                Button("Next Song") {
+                Button("Next Preset") {
                     nextSetlistSong()
                 }
                 .keyboardShortcut(.rightArrow, modifiers: .command)
-                .disabled(sessionStore.currentSession.activeSetlist == nil)
+                .disabled(sessionStore.currentSession.activeSetlist?.hasNext != true)
 
-                Button("Previous Song") {
+                Button("Previous Preset") {
                     previousSetlistSong()
                 }
                 .keyboardShortcut(.leftArrow, modifiers: .command)
-                .disabled(sessionStore.currentSession.activeSetlist == nil)
+                .disabled(sessionStore.currentSession.activeSetlist?.hasPrevious != true)
 
                 Divider()
 
@@ -358,30 +363,29 @@ struct KeyframeMacApp: App {
                     Text("No Setlists")
                         .foregroundColor(.secondary)
                 } else {
-                    Menu("Select Setlist") {
-                        Button("None") {
-                            sessionStore.setActiveSetlist(nil)
+                    Picker("Select Setlist", selection: Binding(
+                        get: { sessionStore.currentSession.activeSetlist?.id },
+                        set: { id in
+                            let next = sessionStore.currentSession.setlists.first { $0.id == id }
+                            sessionStore.setActiveSetlist(next)
                         }
-
+                    )) {
+                        Text("None").tag(UUID?.none)
                         Divider()
-
                         ForEach(sessionStore.currentSession.setlists) { setlist in
-                            Button(setlist.name) {
-                                sessionStore.setActiveSetlist(setlist)
-                            }
+                            Text(setlist.name).tag(Optional(setlist.id))
                         }
                     }
+                    .pickerStyle(.menu)
                 }
             }
 
-            // View menu additions
-            CommandMenu("View") {
+            // Keep the standard View menu and its native window commands.
+            CommandGroup(after: .toolbar) {
                 Button("Show Setlist") {
-                    showingSetlistWindow = true
+                    openWindow(id: "setlist")
                 }
-                .keyboardShortcut("l", modifiers: .command)
             }
-
         }
 
         // Setlist performance window
@@ -398,6 +402,8 @@ struct KeyframeMacApp: App {
         // Settings window
         Settings {
             SettingsView()
+                .environmentObject(sessionStore)
+                .environmentObject(discovery)
                 .environmentObject(midiEngine)
                 .environmentObject(audioEngine)
         }

@@ -1,0 +1,86 @@
+{
+  "formatVersion": 1,
+  "macID": "7948214E-DFAA-4BBA-8D14-82AEC5F01329",
+  "macName": "Studio",
+  "sentAt": "2026-12-22T09:58:39.641Z",
+  "setlists": [
+    {
+      "formatVersion": 1,
+      "id": "83DB282B-9A43-4EE1-89B7-6246C958CEE7",
+      "items": [
+        {
+          "songID": "4A34D9B6-3767-44B2-B304-0D41BBE0F6B7"
+        },
+        {
+          "bpm": 112,
+          "key": "Db",
+          "songID": "ECDB0F47-970E-4BF1-9B20-179492550392"
+        }
+      ],
+      "modifiedAt": "2026-12-22T09:58:39.603Z",
+      "name": "Friday soundcheck"
+    }
+  ],
+  "songs": [
+    {
+      "bpm": 68,
+      "elements": [
+        {
+          "channel": "Grand piano",
+          "name": "Keys"
+        }
+      ],
+      "formatVersion": 1,
+      "id": "4A34D9B6-3767-44B2-B304-0D41BBE0F6B7",
+      "key": "C",
+      "modifiedAt": "2026-12-22T09:58:39.562Z",
+      "sections": [
+        {
+          "elements": [
+            {
+              "element": "Keys",
+              "level": 0.5
+            }
+          ],
+          "name": "Intro"
+        },
+        {
+          "elements": [
+            {
+              "element": "Keys",
+              "level": 0.9
+            }
+          ],
+          "name": "Chorus"
+        }
+      ],
+      "title": "River"
+    },
+    {
+      "bpm": 90,
+      "elements": [
+        {
+          "name": "Solo",
+          "plugin": "aumu/samp/appl"
+        }
+      ],
+      "formatVersion": 1,
+      "id": "ECDB0F47-970E-4BF1-9B20-179492550392",
+      "key": "G",
+      "modifiedAt": "2026-12-22T09:58:39.583Z",
+      "playedKey": "C",
+      "sections": [
+        {
+          "elements": [
+            {
+              "element": "Solo",
+              "level": 0.75
+            }
+          ],
+          "name": "Refrain"
+        }
+      ],
+      "title": "Skylark"
+    }
+  ]
+}

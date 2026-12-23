@@ -1,300 +1,227 @@
 import SwiftUI
 
-/// Large performance-oriented setlist view with current/next song display
+/// The Mac performance window recalls presets from the open document. The
+/// library that sends setlists to iPad is separate from this window.
 struct SetlistView: View {
     @EnvironmentObject var sessionStore: MacSessionStore
     @EnvironmentObject var audioEngine: MacAudioEngine
     @EnvironmentObject var midiEngine: MacMIDIEngine
+    @ObservedObject var themeProvider: ThemeProvider = .shared
+    @State private var showingPicker = false
+    @State private var editAfterPicker = false
+    @State private var editor: Editor?
 
-    @State private var showingSetlistPicker = false
-    @State private var showingSetlistEditor = false
+    private enum Editor: Identifiable { case manage, create
+        var id: Self { self }
+    }
+    private var colors: ThemeColors { themeProvider.colors }
+    private var session: MacSession { sessionStore.currentSession }
+    private var active: Setlist? { session.activeSetlist }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header with setlist selector
-            headerSection
-
+            header
             Divider()
-
-            if let setlist = activeSetlist {
-                // Current song display
-                currentSongSection(setlist: setlist)
-
-                Divider()
-
-                // Navigation controls
-                navigationSection(setlist: setlist)
-
-                Divider()
-
-                // Song list
-                songListSection(setlist: setlist)
+            if let setlist = active, !setlist.entries.isEmpty {
+                GeometryReader { proxy in
+                    HStack(spacing: 0) {
+                        VStack(spacing: 0) {
+                            selection(setlist)
+                            navigation(setlist)
+                        }
+                        .padding(20)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        Divider()
+                        runningOrder(setlist)
+                            .frame(width: max(240, min(440, proxy.size.width * 0.41)))
+                    }
+                }
             } else {
-                // No setlist selected
-                emptyStateView
+                empty
             }
         }
-        .sheet(isPresented: $showingSetlistPicker) {
-            SetlistPickerView(
-                setlists: sessionStore.currentSession.setlists,
-                onSelect: { setlist in
-                    sessionStore.setActiveSetlist(setlist)
-                    showingSetlistPicker = false
-                },
-                onEdit: {
-                    showingSetlistPicker = false
-                    showingSetlistEditor = true
-                }
-            )
+        .foregroundStyle(colors.primaryText)
+        .background(colors.windowBackground)
+        .macAppearance(colors)
+        .sheet(isPresented: $showingPicker, onDismiss: {
+            if editAfterPicker {
+                editAfterPicker = false
+                editor = .manage
+            }
+        }) {
+            SetlistPickerView(setlists: session.setlists, activeID: active?.id, onSelect: { set in
+                sessionStore.setActiveSetlist(set)
+                showingPicker = false
+            }, onEdit: {
+                editAfterPicker = true
+                showingPicker = false
+            })
         }
-        .sheet(isPresented: $showingSetlistEditor) {
-            SetlistEditorView()
-                .environmentObject(sessionStore)
+        .sheet(item: $editor) { destination in
+            SetlistEditorView(startWithNew: destination == .create)
         }
     }
 
-    // MARK: - Computed Properties
-
-    private var activeSetlist: Setlist? {
-        sessionStore.currentSession.activeSetlist
-    }
-
-    private func presetFor(entry: SetlistEntry) -> MacPreset? {
-        sessionStore.currentSession.presets.first { $0.id == entry.presetId }
-    }
-
-    // MARK: - Header
-
-    private var headerSection: some View {
-        HStack {
-            // Setlist name/selector
-            Button(action: { showingSetlistPicker = true }) {
-                HStack {
-                    Image(systemName: "list.bullet.rectangle")
-                    Text(activeSetlist?.name ?? "Select Setlist")
-                        .font(.headline)
-                    Image(systemName: "chevron.down")
-                        .font(.caption)
+    private var header: some View {
+        HStack(spacing: 10) {
+            Button { showingPicker = true } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "list.number")
+                    Text(active?.name ?? "Choose setlist").lineLimit(1)
+                    Image(systemName: "chevron.down").panelFont(.caption.bold())
                 }
             }
-            .buttonStyle(.plain)
-
+            .buttonStyle(MacButtonStyle(colors))
             Spacer()
-
-            // Edit button
-            Button(action: { showingSetlistEditor = true }) {
-                Image(systemName: "pencil")
-            }
-            .buttonStyle(.borderless)
-            .help("Edit Setlists")
-
-            // Create new setlist
-            Button(action: createNewSetlist) {
-                Image(systemName: "plus")
-            }
-            .buttonStyle(.borderless)
-            .help("Create New Setlist")
+            Button { editor = .manage } label: { Label("Edit setlists", systemImage: "pencil") }
+                .buttonStyle(MacButtonStyle(colors))
+            Button { editor = .create } label: { Label("New", systemImage: "plus") }
+                .buttonStyle(MacButtonStyle(colors, .primary))
+                .accessibilityLabel("New setlist")
         }
-        .padding()
+        .padding(14)
+        .background(colors.sectionBackground)
     }
 
-    // MARK: - Current Song
-
-    private func currentSongSection(setlist: Setlist) -> some View {
-        VStack(spacing: 16) {
-            if let entry = setlist.currentEntry,
-               let preset = presetFor(entry: entry) {
-
-                // Large song name
-                Text(preset.songName ?? preset.name)
-                    .font(.system(size: 48, weight: .bold))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.5)
-
-                // Preset name (if different from song)
-                if preset.songName != nil {
-                    Text(preset.name)
-                        .font(.title2)
-                        .foregroundColor(.secondary)
-                }
-
-                // Song info row
-                HStack(spacing: 24) {
-                    // Key
-                    if let rootNote = preset.rootNote, let scale = preset.scale {
-                        HStack(spacing: 4) {
-                            Image(systemName: "music.note")
-                            Text("\(rootNote.displayName) \(scale.shortName)")
-                        }
-                        .font(.title3)
-                    }
-
-                    // BPM
-                    if let bpm = preset.bpm {
-                        HStack(spacing: 4) {
-                            Image(systemName: "metronome")
-                            Text("\(Int(bpm)) BPM")
-                        }
-                        .font(.title3)
-                    }
-
-                    // Position
-                    Text("\(setlist.currentIndex + 1) / \(setlist.entries.count)")
-                        .font(.title3)
-                        .foregroundColor(.secondary)
-                }
-
-                // Performance notes
-                if !entry.notes.isEmpty {
-                    Text(entry.notes)
-                        .font(.body)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal)
-                }
-            } else {
-                Text("No Song Selected")
-                    .font(.title)
-                    .foregroundColor(.secondary)
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 32)
-        .background(Color(nsColor: .controlBackgroundColor))
+    private func preset(_ entry: SetlistEntry) -> MacPreset? {
+        session.presets.first { $0.id == entry.presetId }
     }
 
-    // MARK: - Navigation
-
-    private func navigationSection(setlist: Setlist) -> some View {
-        HStack(spacing: 32) {
-            // Previous
-            Button(action: previousSong) {
-                VStack {
-                    Image(systemName: "chevron.left.circle.fill")
-                        .font(.system(size: 48))
-                    Text("Previous")
-                        .font(.caption)
+    private func selection(_ setlist: Setlist) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let entry = setlist.currentEntry {
+                HStack {
+                    Text("\(setlist.currentIndex + 1) of \(setlist.entries.count)").monospacedDigit()
+                    if entry.pauseAfter { Label("Pause after", systemImage: "pause.circle.fill") }
                 }
-            }
-            .buttonStyle(.plain)
-            .disabled(!setlist.hasPrevious)
-            .opacity(setlist.hasPrevious ? 1 : 0.3)
-            .keyboardShortcut(.leftArrow, modifiers: [])
-
-            // Next song preview
-            if setlist.hasNext,
-               let nextIndex = setlist.currentIndex + 1 < setlist.entries.count ? setlist.currentIndex + 1 : nil,
-               let nextEntry = setlist.entries[safe: nextIndex],
-               let nextPreset = presetFor(entry: nextEntry) {
-                VStack(spacing: 4) {
-                    Text("NEXT")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    Text(nextPreset.songName ?? nextPreset.name)
-                        .font(.title3)
+                .panelFont(.headline)
+                .foregroundStyle(colors.accentInk)
+                if let current = preset(entry) {
+                    Text(current.title)
+                        .panelFont(.system(size: 45, weight: .bold))
+                        .minimumScaleFactor(0.55)
+                        .lineLimit(2)
+                        .help(current.title)
+                    if current.songName != nil {
+                        Text(current.name).panelFont(.title2.weight(.medium)).lineLimit(1)
+                    }
+                    Text(current.details)
+                        .panelFont(.system(size: 18, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(colors.secondaryText)
                         .lineLimit(1)
+                } else {
+                    Label("Preset unavailable", systemImage: "exclamationmark.triangle")
+                        .panelFont(.title3.bold())
+                    Text("The saved preset is missing from this session. Choose a different entry or edit the setlist.")
+                        .foregroundStyle(colors.secondaryText)
                 }
-                .frame(minWidth: 200)
+                if !entry.notes.isEmpty {
+                    Divider()
+                    ScrollView {
+                        Text(entry.notes)
+                            .panelFont(.system(size: 16))
+                            .lineSpacing(4)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                    }
+                    .frame(minHeight: 36)
+                }
             } else {
-                VStack(spacing: 4) {
-                    Text("NEXT")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    Text("End of Setlist")
-                        .font(.title3)
-                        .foregroundColor(.secondary)
-                }
-                .frame(minWidth: 200)
+                Text("Select an entry").panelFont(.title.bold())
             }
-
-            // Next
-            Button(action: nextSong) {
-                VStack {
-                    Image(systemName: "chevron.right.circle.fill")
-                        .font(.system(size: 48))
-                    Text("Next")
-                        .font(.caption)
-                }
-            }
-            .buttonStyle(.plain)
-            .disabled(!setlist.hasNext)
-            .opacity(setlist.hasNext ? 1 : 0.3)
-            .keyboardShortcut(.rightArrow, modifiers: [])
+            Spacer(minLength: 6)
         }
-        .padding(.vertical, 24)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    // MARK: - Song List
+    private func navigation(_ setlist: Setlist) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Divider()
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Up next").foregroundStyle(colors.secondaryText)
+                if setlist.hasNext, setlist.entries.indices.contains(setlist.currentIndex + 1) {
+                    Text(preset(setlist.entries[setlist.currentIndex + 1])?.title ?? "Preset unavailable")
+                        .panelFont(.title3.bold()).lineLimit(1)
+                } else {
+                    Text("End of setlist").panelFont(.title3.bold())
+                }
+            }
+            HStack(spacing: 10) {
+                Button(action: previousSong) {
+                    Label("Previous", systemImage: "chevron.left").frame(maxWidth: .infinity, minHeight: 42)
+                }
+                .buttonStyle(MacButtonStyle(colors))
+                .keyboardShortcut(.leftArrow, modifiers: [])
+                .disabled(!setlist.hasPrevious)
+                Button(action: nextSong) {
+                    HStack { Text("Next"); Image(systemName: "chevron.right") }
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                }
+                .buttonStyle(MacButtonStyle(colors, .selected))
+                .keyboardShortcut(.rightArrow, modifiers: [])
+                .disabled(!setlist.hasNext)
+            }
+        }
+    }
 
-    private func songListSection(setlist: Setlist) -> some View {
-        ScrollViewReader { proxy in
-            List {
-                ForEach(Array(setlist.entries.enumerated()), id: \.element.id) { index, entry in
-                    if let preset = presetFor(entry: entry) {
-                        SetlistRowView(
-                            index: index,
-                            entry: entry,
-                            preset: preset,
-                            isCurrent: index == setlist.currentIndex,
-                            onSelect: { goToSong(at: index) }
-                        )
+    private func runningOrder(_ setlist: Setlist) -> some View {
+        ScrollViewReader { scroll in
+            ScrollView {
+                LazyVStack(spacing: 6) {
+                    ForEach(Array(setlist.entries.enumerated()), id: \.element.id) { index, entry in
+                        let selected = index == setlist.currentIndex
+                        Button { goToSong(at: index) } label: {
+                            HStack(spacing: 10) {
+                                Text(String(format: "%02d", index + 1))
+                                    .font(TEFonts.mono(12, weight: .semibold))
+                                    .foregroundStyle(selected ? colors.padText : colors.secondaryText)
+                                SetlistEntryTitle(preset: preset(entry), selected: selected, colors: colors)
+                                Spacer(minLength: 0)
+                                if entry.pauseAfter {
+                                    Image(systemName: "pause.circle").help("Pause after this entry")
+                                }
+                                if selected { Image(systemName: "play.fill").panelFont(.caption) }
+                            }
+                            .padding(12)
+                            .foregroundStyle(selected ? colors.padText : colors.primaryText)
+                            .background(selected ? colors.selectedPad : colors.sectionBackground, in: RoundedRectangle(cornerRadius: ThemeStyle.radius(8)))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(preset(entry) == nil)
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                         .id(entry.id)
                     }
                 }
+                .padding(10)
             }
-            .onChange(of: setlist.currentIndex) { oldValue, newValue in
-                if let entry = setlist.entries[safe: newValue] {
-                    withAnimation {
-                        proxy.scrollTo(entry.id, anchor: .center)
-                    }
-                }
+            .background(colors.sectionBackground)
+            .onChange(of: setlist.currentEntry?.id, initial: true) { _, id in
+                if let id { scroll.scrollTo(id) }
             }
         }
     }
 
-    // MARK: - Empty State
-
-    private var emptyStateView: some View {
-        VStack(spacing: 16) {
-            Spacer()
-
-            Image(systemName: "list.bullet.rectangle")
-                .font(.system(size: 64))
-                .foregroundColor(.secondary)
-
-            Text("No Setlist Selected")
-                .font(.title2)
-
-            Text("Create or select a setlist to use performance mode.")
-                .font(.body)
-                .foregroundColor(.secondary)
+    private var empty: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "music.note.list").panelFont(.system(size: 32)).foregroundStyle(colors.accentInk)
+            Text(active == nil ? "Choose a setlist" : "This setlist is empty").panelFont(.title2.bold())
+            Text(session.presets.isEmpty ? MacPreset.emptyLibrary : "Use presets from this session to build a running order.")
+                .foregroundStyle(colors.secondaryText)
                 .multilineTextAlignment(.center)
-
-            HStack(spacing: 16) {
-                Button("Create Setlist") {
-                    createNewSetlist()
+                .frame(maxWidth: 390)
+            HStack {
+                if !session.setlists.isEmpty {
+                    Button("Choose setlist") { showingPicker = true }.buttonStyle(MacButtonStyle(colors))
                 }
-                .buttonStyle(.borderedProminent)
-
-                if !sessionStore.currentSession.setlists.isEmpty {
-                    Button("Select Setlist") {
-                        showingSetlistPicker = true
-                    }
-                }
+                Button(active == nil ? "Create setlist" : "Edit setlist") {
+                    editor = active == nil ? .create : .manage
+                }.buttonStyle(MacButtonStyle(colors, .primary))
             }
-
-            Spacer()
         }
         .padding()
-    }
-
-    // MARK: - Actions
-
-    private func createNewSetlist() {
-        let newSetlist = Setlist(name: "New Setlist")
-        sessionStore.addSetlist(newSetlist)
-        sessionStore.setActiveSetlist(newSetlist)
-        showingSetlistEditor = true
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func nextSong() {
@@ -349,138 +276,93 @@ struct SetlistView: View {
     }
 }
 
-// MARK: - Setlist Row View
+extension MacPreset {
+    static let emptyLibrary = "This setlist uses presets saved in a Mac session. Open a session with presets, or use Songs to play song sections."
+    var title: String {
+        guard let songName, !songName.isEmpty else { return name }
+        return songName
+    }
 
-struct SetlistRowView: View {
-    let index: Int
-    let entry: SetlistEntry
-    let preset: MacPreset
-    let isCurrent: Bool
-    let onSelect: () -> Void
-
-    var body: some View {
-        HStack {
-            // Index
-            Text("\(index + 1)")
-                .font(.headline)
-                .foregroundColor(.secondary)
-                .frame(width: 30)
-
-            // Song info
-            VStack(alignment: .leading, spacing: 2) {
-                Text(preset.songName ?? preset.name)
-                    .font(.headline)
-                    .foregroundColor(isCurrent ? .accentColor : .primary)
-
-                HStack(spacing: 12) {
-                    if let rootNote = preset.rootNote, let scale = preset.scale {
-                        Text("\(rootNote.displayName) \(scale.shortName)")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-
-                    if let bpm = preset.bpm {
-                        Text("\(Int(bpm)) BPM")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                }
-            }
-
-            Spacer()
-
-            // Current indicator
-            if isCurrent {
-                Image(systemName: "play.fill")
-                    .foregroundColor(.accentColor)
-            }
-
-            // Pause indicator
-            if entry.pauseAfter {
-                Image(systemName: "pause.circle")
-                    .foregroundColor(.orange)
-                    .help("Pause after this song")
-            }
-        }
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
-        .onTapGesture { onSelect() }
-        .background(isCurrent ? Color.accentColor.opacity(0.1) : Color.clear)
+    var details: String {
+        var values = [String]()
+        if let rootNote { values.append([rootNote.musicalName, scale?.shortName].compactMap { $0 }.joined(separator: " ")) }
+        if let bpm { values.append("\(Int(bpm)) BPM") }
+        return values.joined(separator: "    ")
     }
 }
 
-// MARK: - Setlist Picker View
+extension Setlist {
+    var countLabel: String {
+        entries.count == 1 ? "1 entry" : "\(entries.count) entries"
+    }
+}
+
+struct SetlistEntryTitle: View {
+    @Environment(\.backgroundProminence) private var prominence
+    let preset: MacPreset?
+    var selected = false
+    let colors: ThemeColors
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let preset {
+                Text(preset.title).panelFont(.system(size: 14, weight: .semibold)).lineLimit(1).help(preset.title)
+                    .foregroundStyle(prominence == .increased ? Color(nsColor: .alternateSelectedControlTextColor) : (selected ? colors.padText : colors.primaryText))
+                let details = [preset.songName != nil ? preset.name : nil, preset.details]
+                    .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+                if !details.isEmpty {
+                    Text(details).panelFont(.system(size: 12, weight: .medium)).monospacedDigit()
+                        .foregroundStyle(prominence == .increased ? Color(nsColor: .alternateSelectedControlTextColor) : (selected ? colors.padText : colors.secondaryText))
+                        .lineLimit(1).help(details)
+                }
+            } else {
+                Label("Preset unavailable", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(selected ? colors.padText : colors.warning)
+            }
+        }
+    }
+}
 
 struct SetlistPickerView: View {
     let setlists: [Setlist]
+    var activeID: UUID?
     let onSelect: (Setlist) -> Void
     let onEdit: () -> Void
-
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+    private var colors: ThemeColors { ThemeColors(isDarkMode: scheme == .dark) }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header
-            HStack {
-                Text("Select Setlist")
-                    .font(.headline)
-                Spacer()
-                Button("Edit All") { onEdit() }
-                    .buttonStyle(.borderless)
-            }
-            .padding()
-
-            Divider()
-
+            MacSheetHeader(title: "Choose setlist", colors: colors, action: "Edit all", cancel: { dismiss() }, save: onEdit)
             if setlists.isEmpty {
-                VStack(spacing: 8) {
-                    Spacer()
-                    Text("No Setlists")
-                        .font(.headline)
-                    Text("Create a setlist to organize your songs.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                    Spacer()
-                }
+                ContentUnavailableView("No setlists yet", systemImage: "music.note.list",
+                                       description: Text("Choose Edit all to create a setlist."))
             } else {
-                List(setlists) { setlist in
-                    Button(action: { onSelect(setlist) }) {
-                        HStack {
-                            VStack(alignment: .leading) {
-                                Text(setlist.name)
-                                    .font(.headline)
-                                Text("\(setlist.entries.count) songs")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
+                ScrollView {
+                    LazyVStack(spacing: 8) {
+                        ForEach(setlists) { setlist in
+                            Button { onSelect(setlist) } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: setlist.id == activeID ? "checkmark.circle.fill" : "circle")
+                                        .foregroundStyle(setlist.id == activeID ? colors.accentInk : colors.secondaryText)
+                                    Text(setlist.name).panelFont(.headline).lineLimit(2)
+                                    Spacer()
+                                    Text(setlist.countLabel).foregroundStyle(colors.secondaryText)
+                                }
+                                .macPanel(colors)
+                                .contentShape(Rectangle())
                             }
-                            Spacer()
-                            Image(systemName: "chevron.right")
-                                .foregroundColor(.secondary)
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(setlist.id == activeID ? .isSelected : [])
                         }
                     }
-                    .buttonStyle(.plain)
+                    .padding(14)
                 }
             }
-
-            Divider()
-
-            // Footer
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-            }
-            .padding()
         }
-        .frame(minWidth: 400, idealWidth: 450, minHeight: 400, idealHeight: 500)
-    }
-}
-
-// MARK: - Array Safe Subscript
-
-extension Array {
-    subscript(safe index: Int) -> Element? {
-        guard index >= 0 && index < count else { return nil }
-        return self[index]
+        .frame(minWidth: 400, idealWidth: 445, minHeight: 320, idealHeight: 440)
+        .foregroundStyle(colors.primaryText)
+        .background(colors.windowBackground)
     }
 }

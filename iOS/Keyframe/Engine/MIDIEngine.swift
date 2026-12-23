@@ -96,6 +96,21 @@ final class MIDIEngine {
 
     // MARK: - Observable Properties
 
+    enum StartupFailure: Equatable {
+        case service(OSStatus)
+        case input(OSStatus)
+        case output(OSStatus)
+
+        var message: String {
+            switch self {
+            case .service(let status): "Couldn’t connect to the MIDI service (\(status))."
+            case .input(let status): "Couldn’t open the MIDI input (\(status))."
+            case .output(let status): "Couldn’t open the MIDI output (\(status))."
+            }
+        }
+    }
+
+    private(set) var startupFailure: StartupFailure?
     private(set) var isInitialized = false
     private(set) var connectedSources: [MIDISourceInfo] = []
     private(set) var lastReceivedMessage: String?
@@ -556,7 +571,12 @@ final class MIDIEngine {
         }
     }
     @ObservationIgnored private var isRestoringDestination = false
-    @ObservationIgnored private var savedDestinationName: String?  // Keep saved name even if device not available yet
+    private var savedDestinationName: String?
+    /// A missing port and an explicit choice of None both have no endpoint.
+    /// Expose the remembered name so the picker can distinguish them.
+    var offlineDestinationName: String? {
+        selectedDestinationEndpoint == nil ? savedDestinationName : nil
+    }
     var externalMIDIChannel: Int = 1 {  // 1-16
         didSet { scheduleSettingsSave(.output) }
     }
@@ -791,6 +811,42 @@ final class MIDIEngine {
     // MARK: - Initialization
 
     private convenience init() {
+        #if DEBUG && targetEnvironment(simulator)
+        if Walkthrough.enabled {
+            self.init(defaults: Walkthrough.preferences, sessionStore: .shared)
+            if Walkthrough.scenario == "midi-unavailable" {
+                startupFailure = .service(-304)
+                return
+            }
+            if Walkthrough.keyboardProbe || ["settings", "controller", "thousand"].contains(Walkthrough.scenario) {
+                connectedSources = [
+                    MIDISourceInfo(endpoint: 1, name: "Stage keys", isConnected: true),
+                    MIDISourceInfo(endpoint: 2, name: "Foot controller", isConnected: true)
+                ]
+                if Walkthrough.scenario != "settings" {
+                    Walkthrough.useTestControllers(self)
+                    if Walkthrough.keyboardProbe {
+                        let sources = connectedSources
+                        Walkthrough.onSignal("keys-unplug") { [weak self] in
+                            self?.updateSourceNames([2: "Foot controller"])
+                            self?.connectedSources = sources.filter { $0.endpoint != 1 }
+                        }
+                        Walkthrough.onSignal("keys-reconnect") { [weak self] in
+                            self?.updateSourceNames([1: "Stage keys", 2: "Foot controller"])
+                            self?.connectedSources = sources
+                        }
+                    }
+                    return
+                }
+                availableDestinations = [MIDIDestinationInfo(endpoint: 3, name: "Stage rack")]
+                selectedDestinationEndpoint = 3
+                isExternalTempoSyncEnabled = true
+                chordPadSourceName = "Stage keys"
+                globalExpressionSourceName = "Foot controller"
+            }
+            return
+        }
+        #endif
         self.init(defaults: .standard, sessionStore: .shared)
         setupMIDI()
         startRampTimer()
@@ -813,7 +869,8 @@ final class MIDIEngine {
     /// Start the expression ramp timer (runs at 60Hz for smooth updates)
     private func startRampTimer() {
         rampTimer = Timer.scheduledTimer(withTimeInterval: 1.0/60.0, repeats: true) { [weak self] _ in
-            self?.updateRampedValues()
+            // scheduledTimer installs on the main run loop from this main-actor method.
+            MainActor.assumeIsolated { self?.updateRampedValues() }
         }
     }
     
@@ -1138,6 +1195,7 @@ final class MIDIEngine {
         }
         
         guard status == noErr else {
+            startupFailure = .service(status)
             print("MIDIEngine: Failed to create client: \(status)")
             return
         }
@@ -1163,6 +1221,7 @@ final class MIDIEngine {
         }
         
         guard status == noErr else {
+            startupFailure = .input(status)
             print("MIDIEngine: Failed to create input port: \(status)")
             return
         }
@@ -1175,6 +1234,7 @@ final class MIDIEngine {
         )
 
         guard status == noErr else {
+            startupFailure = .output(status)
             print("MIDIEngine: Failed to create output port: \(status)")
             return
         }
@@ -1271,6 +1331,16 @@ final class MIDIEngine {
 
     /// Scan for available MIDI output destinations
     func refreshDestinations() {
+        #if DEBUG && targetEnvironment(simulator)
+        if Walkthrough.enabled {
+            // A scan in the unplugged-rack exercise simulates plugging it back in.
+            if Walkthrough.scenario == "offline" {
+                availableDestinations = [MIDIDestinationInfo(endpoint: 7, name: "Tour rack")]
+            }
+            restoreSelectedDestination()
+            return
+        }
+        #endif
         var destinations: [MIDIDestinationInfo] = []
         let destinationCount = MIDIGetNumberOfDestinations()
 
@@ -1293,6 +1363,9 @@ final class MIDIEngine {
 
     /// Configure Network MIDI session
     private func configureNetworkSession() {
+        #if DEBUG && targetEnvironment(simulator)
+        if Walkthrough.enabled { return }
+        #endif
         let networkSession = MIDINetworkSession.default()
 
         networkSession.isEnabled = isNetworkSessionEnabled

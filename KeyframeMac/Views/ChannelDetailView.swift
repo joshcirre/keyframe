@@ -1,525 +1,255 @@
-import SwiftUI
 import CoreMIDI
+import SwiftUI
 
-/// Detailed view for editing a channel's settings
+enum MacInputWarning {
+    static func message(for source: String?) -> String {
+        // An unmatched source may reach this channel while its saved input is
+        // absent. An explicit route on a different strip can take precedence.
+        "\(source ?? "The saved input") is offline. Other MIDI inputs on this channel may play the instrument."
+    }
+}
+
 struct ChannelDetailView: View {
     @ObservedObject var channel: MacChannelStrip
     @Binding var config: MacChannelConfiguration
-    @EnvironmentObject var midiEngine: MacMIDIEngine
-    @EnvironmentObject var pluginManager: MacPluginManager
-    @EnvironmentObject var audioEngine: MacAudioEngine
-
+    @EnvironmentObject private var midiEngine: MacMIDIEngine
+    @EnvironmentObject private var audioEngine: MacAudioEngine
+    @EnvironmentObject private var store: MacSessionStore
+    @EnvironmentObject private var pluginManager: MacPluginManager
     let colors: ThemeColors
 
-    @State private var showingInstrumentBrowser = false
-    @State private var showingEffectBrowser = false
-    @State private var effectControlTarget: MacEffectControlTarget?
-
-    private let midiChannelOptions = [0] + Array(1...16)
+    @State private var browser: PluginCategory?
+    @State private var controlTarget: MacPluginConfiguration?
+    @State private var removal: MacPluginConfiguration?
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                // Channel name
-                channelNameSection
-
-                sectionDivider
-
-                if config.kind == .audioInput {
-                    audioInputSection
-                } else {
-                    instrumentSection
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("Channel \(channel.index + 1)", systemImage: config.kind == .instrument ? "pianokeys" : "waveform")
+                        .panelFont(.headline)
+                    TextField("Channel name", text: $config.name)
+                        .panelFont(.system(size: 15, weight: .semibold))
+                        .macField(colors)
+                        .accessibilityLabel("Channel name")
                 }
-
-                sectionDivider
-
-                // Effects section
-                effectsSection
-
-                sectionDivider
-
-                if config.kind == .instrument {
-                    midiSettingsSection
-                    sectionDivider
-                }
-
-                // Mixer settings
-                mixerSettingsSection
+                .macPanel(colors)
+                if config.kind == .audioInput { liveInput } else { instrument }
+                effects
+                if config.kind == .instrument { midi }
+                mix
+            }
+            .padding(12)
+        }
+        .frame(minWidth: 320, idealWidth: 352)
+        .background(colors.windowBackground)
+        .foregroundStyle(colors.primaryText)
+        .sheet(item: $browser) { category in
+            PluginBrowserSheet(channel: channel, config: $config, category: category, colors: colors)
+        }
+        .sheet(item: $controlTarget) { plugin in
+            if let index = channel.effectSlots.firstIndex(where: { $0.id == plugin.id }) {
+                MacEffectControlBindingEditor(
+                    midiEngine: midiEngine, channelId: config.id, pluginId: plugin.id, pluginName: plugin.name,
+                    parameters: channel.getEffectParameters(at: index)
+                )
             }
         }
-        .frame(minWidth: 320, idealWidth: 380)
-        .background(colors.windowBackground)
-        .sheet(item: $effectControlTarget) { target in
-            MacEffectControlBindingEditor(
-                midiEngine: midiEngine,
-                channelId: config.id,
-                pluginId: target.plugin.id,
-                pluginName: target.plugin.name,
-                parameters: channel.getEffectParameters(at: target.effectIndex)
-            )
+        .alert("Remove plugin?", isPresented: .init(
+            get: { removal != nil }, set: { if !$0 { removal = nil } }
+        ), presenting: removal) { plugin in
+            Button("Remove", role: .destructive) { remove(plugin) }
+            Button("Cancel", role: .cancel) {}
+        } message: { plugin in
+            Text("This removes “\(displayName(MacAUInfo(plugin)))” and its saved settings from \(config.name).")
         }
     }
 
-    private var audioInputSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("AUDIO INPUT")
-                    .font(TEFonts.mono(10, weight: .bold))
-                    .foregroundColor(colors.secondaryText)
-                Spacer()
-                Text("LIVE")
-                    .font(TEFonts.mono(8, weight: .bold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(Color.blue)
-            }
+    private func remove(_ plugin: MacPluginConfiguration) {
+        guard audioEngine.channelStrips.contains(where: { $0 === channel }) else { return }
+        if config.instrument?.id == plugin.id {
+            MacShowController.shared.removeInstrument(from: channel)
+        } else if let index = channel.effectSlots.firstIndex(where: { $0.id == plugin.id }) {
+            store.removeControlBindings(channelId: config.id, pluginId: plugin.id)
+            midiEngine.controlBindings = store.controlBindings
+            config.effects.removeAll { $0.id == plugin.id }
+            channel.removeEffect(at: index)
+            store.saveCurrentSession()
+        }
+    }
 
-            VStack(alignment: .leading, spacing: 4) {
-                Text(audioEngine.currentInputName.uppercased())
-                    .font(TEFonts.mono(12, weight: .bold))
-                    .foregroundColor(colors.primaryText)
-                Text("SYSTEM INPUT · \(audioEngine.inputChannelCount) CH")
-                    .font(TEFonts.mono(9))
-                    .foregroundColor(colors.secondaryText)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(10)
-            .background(colors.controlBackground)
-            .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-
-            Text("Change the input device in macOS Sound Settings. Effects below process this live input before it reaches the mixer.")
-                .font(TEFonts.mono(9))
-                .foregroundColor(colors.secondaryText)
+    private var liveInput: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Audio input").panelFont(.headline)
+            Label(audioEngine.currentInputName, systemImage: "waveform")
+                .fontWeight(.medium)
+            Text("System input · \(audioEngine.inputChannelCount) channels")
+                .foregroundStyle(colors.secondaryText)
+            Text("Choose the input device in macOS Sound settings. Effects below process it before it reaches the mixer.")
+                .foregroundStyle(colors.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(16)
+        .macPanel(colors)
     }
 
-    private var sectionDivider: some View {
-        Rectangle()
-            .fill(colors.border)
-            .frame(height: colors.borderWidth)
-    }
-
-    // MARK: - Channel Name
-
-    private var channelNameSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("CHANNEL NAME")
-                .font(TEFonts.mono(10, weight: .bold))
-                .foregroundColor(colors.secondaryText)
-
-            TextField("", text: $config.name)
-                .font(TEFonts.mono(14, weight: .bold))
-                .textFieldStyle(.plain)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(colors.controlBackground)
-                .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-                .onChange(of: config.name) { _, newValue in
-                    let uppercased = newValue.uppercased()
-                    if uppercased != newValue {
-                        config.name = uppercased
-                    }
-                }
-        }
-        .padding(16)
-    }
-
-    // MARK: - Instrument Section
-
-    private var instrumentSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("INSTRUMENT")
-                    .font(TEFonts.mono(10, weight: .bold))
-                    .foregroundColor(colors.secondaryText)
-
-                Spacer()
-
-                if channel.isInstrumentLoaded {
-                    PluginEditorButton(
-                        channel: channel,
-                        channelName: config.name,
-                        isInstrument: true,
-                        effectIndex: nil
-                    )
-                }
-            }
-
-            // The configured instrument is listed even when it is not running on this Mac
+    private var instrument: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Instrument").panelFont(.headline)
             if let info = channel.instrumentInfo ?? config.instrument.map({ MacAUInfo($0) }) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(info.name)
-                            .font(TEFonts.mono(12, weight: .bold))
-                            .foregroundColor(colors.primaryText)
-                        Text(info.manufacturerName)
-                            .font(TEFonts.mono(10))
-                            .foregroundColor(colors.secondaryText)
-                        pluginProblem(isLoaded: channel.isInstrumentLoaded, keepsSavedState: channel.hasUnreadableInstrumentState)
+                HStack(spacing: 5) {
+                    pluginTitle(info)
+                    Spacer(minLength: 0)
+                    if channel.isInstrumentLoaded {
+                        PluginEditorButton(channel: channel, channelName: config.name, isInstrument: true, effectIndex: nil)
+                            .buttonStyle(MacButtonStyle(colors))
                     }
-
-                    Spacer()
-
-                    Button(action: { MacShowController.shared.removeInstrument(from: channel) }) {
-                        Image(systemName: "xmark")
-                            .font(TEFonts.mono(10, weight: .bold))
-                            .foregroundColor(colors.error)
-                            .frame(width: 24, height: 24)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Remove Instrument")
+                    if let plugin = config.instrument { removeButton(plugin) }
                 }
-                .padding(10)
-                .background(colors.controlBackground)
-                .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
+                pluginProblem(loaded: channel.isInstrumentLoaded, unreadable: channel.hasUnreadableInstrumentState)
             } else {
-                Button(action: { showingInstrumentBrowser = true }) {
-                    HStack {
-                        Image(systemName: "plus")
-                            .font(TEFonts.mono(10, weight: .bold))
-                        Text("ADD INSTRUMENT")
-                            .font(TEFonts.mono(10, weight: .bold))
-                    }
-                    .foregroundColor(colors.secondaryText)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(colors.controlBackground)
-                    .overlay(
-                        Rectangle()
-                            .strokeBorder(style: StrokeStyle(lineWidth: colors.borderWidth, dash: [4, 2]))
-                            .foregroundColor(colors.border)
-                    )
+                Button { browser = .instrument } label: {
+                    Label("Add instrument", systemImage: "plus").frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(MacButtonStyle(colors))
             }
         }
-        .padding(16)
-        .sheet(isPresented: $showingInstrumentBrowser) {
-            PluginBrowserSheet(
-                channel: channel,
-                config: $config,
-                category: .instrument,
-                colors: colors
-            )
-            .environmentObject(pluginManager)
-        }
+        .macPanel(colors)
     }
 
-    // MARK: - Effects Section
-
-    private var effectsSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("EFFECTS (\(channel.effectSlots.count)/\(channel.maxEffects))")
-                .font(TEFonts.mono(10, weight: .bold))
-                .foregroundColor(colors.secondaryText)
-
-            ForEach(Array(channel.effectSlots.enumerated()), id: \.element.id) { index, slot in
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(slot.info.name)
-                            .font(TEFonts.mono(12, weight: .bold))
-                            .foregroundColor(colors.primaryText)
-                        Text(slot.info.manufacturerName)
-                            .font(TEFonts.mono(10))
-                            .foregroundColor(colors.secondaryText)
-                        pluginProblem(isLoaded: slot.unit != nil, keepsSavedState: slot.keepsSavedState)
-                    }
-
-                    Spacer()
-
-                    // Bypass toggle
-                    Button(action: {
-                        channel.setEffectBypassed(!channel.isEffectBypassed(at: index), at: index)
-                    }) {
-                        Text("BYP")
-                            .font(TEFonts.mono(9, weight: .bold))
-                            .foregroundColor(channel.isEffectBypassed(at: index) ? colors.warning : colors.secondaryText)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 4)
-                            .background(channel.isEffectBypassed(at: index) ? colors.warning.opacity(0.2) : Color.clear)
-                            .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
-                    }
-                    .buttonStyle(.plain)
-                    .help("Toggle Bypass")
-                    .disabled(slot.unit == nil)
-
-                    // Editor button
-                    PluginEditorButton(
-                        channel: channel,
-                        channelName: config.name,
-                        isInstrument: false,
-                        effectIndex: index
-                    )
-
-                    Button("Control", systemImage: "slider.horizontal.3") {
-                        guard let plugin = config.effects.first(where: { $0.id == slot.id }) else { return }
-                        effectControlTarget = MacEffectControlTarget(effectIndex: index, plugin: plugin)
-                    }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.plain)
-                    .foregroundStyle(colors.accent)
-                    .help("Map MIDI control and bundled actions")
-
-                    // Remove button
-                    Button(action: {
-                        MacSessionStore.shared.removeControlBindings(channelId: config.id, pluginId: slot.id)
-                        midiEngine.controlBindings = MacSessionStore.shared.controlBindings
-                        config.effects.removeAll { $0.id == slot.id }
-                        channel.removeEffect(at: index)
-                        MacSessionStore.shared.saveCurrentSession()
-                    }) {
-                        Image(systemName: "xmark")
-                            .font(TEFonts.mono(10, weight: .bold))
-                            .foregroundColor(colors.error)
-                            .frame(width: 24, height: 24)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Remove Effect")
-                }
-                .padding(10)
-                .background(colors.controlBackground)
-                .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-            }
-
-            if channel.effectSlots.count < channel.maxEffects {
-                Button(action: { showingEffectBrowser = true }) {
-                    HStack {
-                        Image(systemName: "plus")
-                            .font(TEFonts.mono(10, weight: .bold))
-                        Text("ADD EFFECT")
-                            .font(TEFonts.mono(10, weight: .bold))
-                    }
-                    .foregroundColor(colors.secondaryText)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background(colors.controlBackground)
-                    .overlay(
-                        Rectangle()
-                            .strokeBorder(style: StrokeStyle(lineWidth: colors.borderWidth, dash: [4, 2]))
-                            .foregroundColor(colors.border)
-                    )
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(16)
-        .sheet(isPresented: $showingEffectBrowser) {
-            PluginBrowserSheet(
-                channel: channel,
-                config: $config,
-                category: .effect,
-                colors: colors
-            )
-            .environmentObject(pluginManager)
-        }
+    private func displayName(_ info: MacAUInfo) -> String {
+        pluginManager.effectVariants.title(info.name, maker: info.manufacturerName, type: info.componentType)
     }
 
-    // MARK: - MIDI Settings
-
-    private var midiSettingsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("MIDI INPUT")
-                .font(TEFonts.mono(10, weight: .bold))
-                .foregroundColor(colors.secondaryText)
-
-            // MIDI Channel
-            HStack {
-                Text("CHANNEL")
-                    .font(TEFonts.mono(10))
-                    .foregroundColor(colors.primaryText)
-                Spacer()
-                Menu {
-                    ForEach(midiChannelOptions, id: \.self) { ch in
-                        Button(action: { config.midiChannel = ch }) {
-                            Text(ch == 0 ? "Omni" : "Ch \(ch)")
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(config.midiChannel == 0 ? "OMNI" : "CH \(config.midiChannel)")
-                            .font(TEFonts.mono(10, weight: .bold))
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8, weight: .bold))
-                    }
-                    .foregroundColor(colors.primaryText)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(colors.controlBackground)
-                    .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-                }
-                .menuStyle(.borderlessButton)
-            }
-
-            // MIDI Source
-            HStack {
-                Text("SOURCE")
-                    .font(TEFonts.mono(10))
-                    .foregroundColor(colors.primaryText)
-                Spacer()
-                Menu {
-                    Button(action: { config.midiSourceName = nil }) {
-                        Text("Any")
-                    }
-                    ForEach(midiEngine.connectedSources) { source in
-                        Button(action: { config.midiSourceName = source.name }) {
-                            Text(source.name)
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(config.midiSourceName?.uppercased() ?? "ANY")
-                            .font(TEFonts.mono(10, weight: .bold))
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 8, weight: .bold))
-                    }
-                    .foregroundColor(colors.primaryText)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .frame(maxWidth: 180)
-                    .background(colors.controlBackground)
-                    .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-                }
-                .menuStyle(.borderlessButton)
-            }
-
-            if midiEngine.isSourceMissing(config.midiSourceName) {
-                Text("SOURCE MISSING. ANY SOURCE ON THIS CHANNEL PLAYS UNTIL IT RETURNS.")
-                    .font(TEFonts.mono(9, weight: .bold))
-                    .foregroundColor(colors.warning)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            // Scale filter toggle
-            teToggle("SCALE FILTER", isOn: $config.scaleFilterEnabled)
-
-            // ChordPad target toggle
-            teToggle("CHORDPAD TARGET", isOn: $config.isChordPadTarget)
+    private func pluginTitle(_ info: MacAUInfo) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(displayName(info)).fontWeight(.semibold).lineLimit(2)
+            Text(info.manufacturerName).panelFont(.subheadline).foregroundStyle(colors.secondaryText).lineLimit(1)
         }
-        .padding(16)
-        // Sync config changes to the actual channel strip
-        .onChange(of: config.midiChannel) { _, newValue in
-            channel.midiChannel = newValue
-        }
-        .onChange(of: config.midiSourceName) { _, newValue in
-            channel.midiSourceName = newValue
-        }
-        .onChange(of: config.scaleFilterEnabled) { _, newValue in
-            channel.scaleFilterEnabled = newValue
-        }
-        .onChange(of: config.isChordPadTarget) { _, newValue in
-            channel.isChordPadTarget = newValue
-        }
+        .help("\(info.manufacturerName) · \(displayName(info))")
     }
 
-    // MARK: - Mixer Settings
-
-    private var mixerSettingsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("MIXER")
-                .font(TEFonts.mono(10, weight: .bold))
-                .foregroundColor(colors.secondaryText)
-
-            // Volume
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("VOLUME")
-                        .font(TEFonts.mono(10))
-                        .foregroundColor(colors.primaryText)
-                    Spacer()
-                    Text("\(Int(channel.volume * 100))%")
-                        .font(TEFonts.mono(10, weight: .bold))
-                        .foregroundColor(colors.primaryText)
-                }
-                TESlider(value: Binding(
-                    get: { Double(channel.volume) },
-                    set: { channel.volume = Float($0) }
-                ), colors: colors)
-                    .frame(height: 24)
-            }
-
-            // Pan
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text("PAN")
-                        .font(TEFonts.mono(10))
-                        .foregroundColor(colors.primaryText)
-                    Spacer()
-                    Text(panLabel)
-                        .font(TEFonts.mono(10, weight: .bold))
-                        .foregroundColor(colors.primaryText)
-                }
-                TESlider(value: Binding(
-                    get: { Double((channel.pan + 1) / 2) },  // Convert -1...1 to 0...1
-                    set: { channel.pan = Float($0 * 2 - 1) }  // Convert 0...1 back to -1...1
-                ), colors: colors)
-                    .frame(height: 24)
-            }
-
-            // Mute/Solo
-            HStack(spacing: 12) {
-                teToggle("MUTE", isOn: $channel.isMuted)
-                teToggle("SOLO", isOn: $channel.isSoloed)
-            }
-        }
-        .padding(16)
+    private func removeButton(_ plugin: MacPluginConfiguration) -> some View {
+        Button { removal = plugin } label: { Image(systemName: "trash").foregroundStyle(colors.error) }
+            .buttonStyle(MacButtonStyle(colors, .plain))
+            .accessibilityLabel("Remove \(displayName(MacAUInfo(plugin)))")
+            .help("Remove \(displayName(MacAUInfo(plugin)))…")
     }
-
-    // MARK: - Helper Views
 
     @ViewBuilder
-    private func pluginProblem(isLoaded: Bool, keepsSavedState: Bool) -> some View {
-        if !isLoaded {
-            Text(channel.isLoading ? "LOADING" : "NOT LOADED ON THIS MAC")
-                .font(TEFonts.mono(9, weight: .bold))
-                .foregroundColor(colors.warning)
-        } else if keepsSavedState {
-            Text("SAVED SOUND UNREADABLE, KEPT AS IT WAS")
-                .font(TEFonts.mono(9, weight: .bold))
-                .foregroundColor(colors.warning)
-                .help("Changes made in this plugin will not be saved. Remove it and add it again to start over.")
+    private func pluginProblem(loaded: Bool, unreadable: Bool) -> some View {
+        if !loaded {
+            Text(channel.isLoading ? "Loading…" : "This plugin didn’t load. Check that it’s installed and enabled. Its settings are still in the session.")
+                .foregroundStyle(colors.warning)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if unreadable {
+            Text("The saved sound couldn’t be read. Keyframe kept the original. Remove and add the plugin again to save a new sound.")
+                .foregroundStyle(colors.warning)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    private func teToggle(_ label: String, isOn: Binding<Bool>) -> some View {
-        Button(action: { isOn.wrappedValue.toggle() }) {
-            HStack(spacing: 6) {
-                Rectangle()
-                    .fill(isOn.wrappedValue ? colors.accent : colors.controlBackground)
-                    .frame(width: 12, height: 12)
-                    .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
-                Text(label)
-                    .font(TEFonts.mono(10))
-                    .foregroundColor(colors.primaryText)
+    private var effects: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Effects").panelFont(.headline)
+                Spacer()
+                Text("\(channel.effectSlots.count) of \(channel.maxEffects)").monospacedDigit().foregroundStyle(colors.secondaryText)
+            }
+            ForEach(Array(channel.effectSlots.enumerated()), id: \.element.id) { index, slot in
+                Divider()
+                HStack(spacing: 5) {
+                    pluginTitle(slot.info)
+                    Spacer(minLength: 0)
+                    if let plugin = config.effects.first(where: { $0.id == slot.id }) { removeButton(plugin) }
+                }
+                pluginProblem(loaded: slot.unit != nil, unreadable: slot.keepsSavedState)
+                HStack(spacing: 6) {
+                    let bypassed = channel.isEffectBypassed(at: index)
+                    Button(bypassed ? "Bypassed" : "Bypass") {
+                        guard let current = channel.effectSlots.firstIndex(where: { $0.id == slot.id }) else { return }
+                        channel.setEffectBypassed(!channel.isEffectBypassed(at: current), at: current)
+                    }
+                    .buttonStyle(MacButtonStyle(colors, bypassed ? .selected : .standard))
+                    .disabled(slot.unit == nil)
+                    .accessibilityLabel("Bypass \(displayName(slot.info))")
+                    .accessibilityValue(bypassed ? "On" : "Off")
+                    PluginEditorButton(channel: channel, channelName: config.name, isInstrument: false, effectIndex: index)
+                        .buttonStyle(MacButtonStyle(colors))
+                    Button { controlTarget = config.effects.first { $0.id == slot.id } } label: {
+                        Label("MIDI", systemImage: "pianokeys")
+                    }
+                    .buttonStyle(MacButtonStyle(colors))
+                    .help("Map a MIDI controller to \(displayName(slot.info))")
+                }
+            }
+            if channel.effectSlots.count < channel.maxEffects {
+                Button { browser = .effect } label: { Label("Add effect", systemImage: "plus").frame(maxWidth: .infinity) }
+                    .buttonStyle(MacButtonStyle(colors))
             }
         }
-        .buttonStyle(.plain)
+        .macPanel(colors)
+    }
+
+    private var midi: some View {
+        let missing = midiEngine.isSourceMissing(config.midiSourceName)
+        let names = Set(midiEngine.connectedSources.map(\.name)).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("MIDI input").panelFont(.headline)
+            Picker("Source", selection: $config.midiSourceName) {
+                Text("Any source").tag(String?.none)
+                if let name = config.midiSourceName, missing { Text("\(name) · Offline").tag(Optional(name)) }
+                ForEach(names, id: \.self) { name in Text(name).tag(Optional(name)) }
+            }
+            if missing {
+                Text(MacInputWarning.message(for: config.midiSourceName))
+                    .foregroundStyle(colors.warning)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Picker("Channel", selection: $config.midiChannel) {
+                Text("All channels").tag(0)
+                ForEach(1...16, id: \.self) { number in Text("Channel \(number)").tag(number) }
+            }
+            Divider()
+            Toggle("Scale filter", isOn: $config.scaleFilterEnabled)
+            Toggle("ChordPad target", isOn: $config.isChordPadTarget)
+        }
+        .macPanel(colors)
+        .onChange(of: config.midiChannel) { _, value in channel.midiChannel = value }
+        .onChange(of: config.midiSourceName) { _, value in channel.midiSourceName = value }
+        .onChange(of: config.scaleFilterEnabled) { _, value in channel.scaleFilterEnabled = value }
+        .onChange(of: config.isChordPadTarget) { _, value in channel.isChordPadTarget = value }
+    }
+
+    private var mix: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Mixer").panelFont(.headline)
+            LabeledContent("Volume", value: channel.volume.formatted(.percent.precision(.fractionLength(0))))
+            Slider(value: $channel.volume, in: 0...1).accessibilityLabel("Volume")
+            LabeledContent("Pan", value: panLabel)
+            Slider(value: $channel.pan, in: -1...1).accessibilityLabel("Pan")
+            HStack(spacing: 18) {
+                Toggle("Mute", isOn: $channel.isMuted)
+                Toggle("Solo", isOn: $channel.isSoloed)
+            }
+        }
+        .monospacedDigit()
+        .macPanel(colors)
     }
 
     private var panLabel: String {
-        if channel.pan < -0.01 {
-            return "L\(Int(abs(channel.pan) * 100))"
-        } else if channel.pan > 0.01 {
-            return "R\(Int(channel.pan * 100))"
-        } else {
-            return "C"
-        }
+        let percent = Int((abs(channel.pan) * 100).rounded())
+        if percent == 0 { return "Center" }
+        return "\(channel.pan < 0 ? "Left" : "Right") \(percent)%"
     }
 }
 
-private struct MacEffectControlTarget: Identifiable {
-    let effectIndex: Int
-    let plugin: MacPluginConfiguration
-    var id: UUID { plugin.id }
-}
-
-private struct MacEffectControlBindingEditor: View {
+struct MacEffectControlBindingEditor: View {
+    private var colors: ThemeColors { ThemeColors(isDarkMode: scheme == .dark) }
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var midiEngine: MacMIDIEngine
 
+    @Environment(\.colorScheme) private var scheme
+    @State private var pendingDeletion: ControlBinding?
     @State private var input = ControlMIDIInput(messageType: .controlChange, number: 74, channel: nil, sourceName: nil)
     @State private var behavior: ControlBindingBehavior = .continuous
     @State private var selectedParameterKeyPath: String?
@@ -567,9 +297,11 @@ private struct MacEffectControlBindingEditor: View {
     }
 
     var body: some View {
-        NavigationStack {
+        VStack(spacing: 0) {
+            MacSheetHeader(title: "\(pluginName) · MIDI", colors: colors,
+                           canSave: canSave, cancel: { dismiss() }, save: saveBinding)
             Form {
-                Section("MIDI Input") {
+                Section("MIDI input") {
                     Picker("Message", selection: $input.messageType) {
                         ForEach(ControlMIDIMessageType.allCases, id: \.self) { type in
                             Text(type.displayName).tag(type)
@@ -584,12 +316,16 @@ private struct MacEffectControlBindingEditor: View {
                         }
                     }
 
-                    Button(midiEngine.isControlBindingLearning ? "Move a control…" : "Learn MIDI", action: startLearning)
-                        .disabled(midiEngine.isControlBindingLearning)
+                    Button(midiEngine.isControlBindingLearning ? "Stop listening" : "Learn MIDI") {
+                        if midiEngine.isControlBindingLearning { midiEngine.cancelControlBindingLearn() }
+                        else { startLearning() }
+                    }
+                    .disabled(!midiEngine.isAvailable)
+                    .help(midiEngine.isAvailable ? "Learn an input from a controller" : "MIDI unavailable")
 
                     Text(input.displayName + (input.sourceName.map { " · \($0)" } ?? ""))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .panelFont(.caption)
+                        .foregroundStyle(colors.secondaryText)
                 }
 
                 Section("Actions") {
@@ -603,36 +339,40 @@ private struct MacEffectControlBindingEditor: View {
                     if selectedParameter != nil {
                         HStack {
                             Text("Minimum")
-                            Slider(value: $outputMinimum, in: 0...1)
+                            Slider(value: $outputMinimum, in: 0...1).accessibilityLabel("Minimum")
                             Text(outputMinimum, format: .percent.precision(.fractionLength(0)))
                                 .monospacedDigit()
                         }
                         HStack {
                             Text("Maximum")
-                            Slider(value: $outputMaximum, in: 0...1)
+                            Slider(value: $outputMaximum, in: 0...1).accessibilityLabel("Maximum")
                             Text(outputMaximum, format: .percent.precision(.fractionLength(0)))
                                 .monospacedDigit()
                         }
                     }
 
-                    Toggle("Also control effect enabled", isOn: $controlsEffectEnabled)
-                    Toggle("Also show / hide plugin", isOn: $controlsPluginVisibility)
+                    Toggle("Control effect bypass", isOn: $controlsEffectEnabled)
+                    Toggle("Show or hide the plugin window", isOn: $controlsPluginVisibility)
                     Toggle("Consume MIDI event", isOn: $consumesEvent)
+                    if !canSave {
+                        Text("Choose a parameter or another action to save this mapping.")
+                            .foregroundStyle(colors.secondaryText)
+                    }
                 }
 
                 if !existingBindings.isEmpty {
-                    Section("Existing") {
+                    Section("Saved mappings") {
                         ForEach(existingBindings) { binding in
                             HStack {
                                 VStack(alignment: .leading) {
                                     Text(binding.name)
                                     Text("\(binding.input.displayName) · \(binding.actions.count) actions")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .panelFont(.caption)
+                                        .foregroundStyle(colors.secondaryText)
                                 }
                                 Spacer()
                                 Button("Delete", systemImage: "trash", role: .destructive) {
-                                    midiEngine.removeControlBinding(id: binding.id)
+                                    pendingDeletion = binding
                                 }
                                 .labelStyle(.iconOnly)
                             }
@@ -641,27 +381,18 @@ private struct MacEffectControlBindingEditor: View {
                 }
             }
             .formStyle(.grouped)
-            .navigationTitle("\(pluginName) Control")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        midiEngine.cancelControlBindingLearn()
-                        dismiss()
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save", action: saveBinding)
-                        .disabled(!canSave)
-                }
-            }
-            .frame(minWidth: 520, minHeight: 560)
-            .onChange(of: input.messageType) { _, messageType in
-                behavior = messageType == .controlChange ? .continuous : .toggle
-            }
-            .onDisappear {
-                midiEngine.cancelControlBindingLearn()
-            }
         }
+        .frame(minWidth: 500, idealWidth: 540, minHeight: 540, idealHeight: 620)
+        .onChange(of: input.messageType) { _, messageType in
+            behavior = messageType == .controlChange ? .continuous : .toggle
+        }
+        .onDisappear { midiEngine.cancelControlBindingLearn() }
+        .alert("Delete MIDI mapping?", isPresented: .init(
+            get: { pendingDeletion != nil }, set: { if !$0 { pendingDeletion = nil } }
+        ), presenting: pendingDeletion) { binding in
+            Button("Delete", role: .destructive) { midiEngine.removeControlBinding(id: binding.id) }
+            Button("Cancel", role: .cancel) {}
+        } message: { binding in Text("This removes “\(binding.name)” and its actions from this session.") }
     }
 
     private func startLearning() {
@@ -707,191 +438,188 @@ private struct MacEffectControlBindingEditor: View {
     }
 }
 
-// MARK: - TE Slider
-
-struct TESlider: View {
-    @Binding var value: Double
-    let colors: ThemeColors
-
-    var body: some View {
-        GeometryReader { geometry in
-            let width = max(1, geometry.size.width)  // Avoid division by zero
-            let fillWidth = max(0, width * CGFloat(value.isFinite ? value : 0))
-
-            ZStack(alignment: .leading) {
-                // Track background
-                Rectangle()
-                    .fill(colors.controlBackground)
-                    .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-
-                // Fill
-                Rectangle()
-                    .fill(colors.accent)
-                    .frame(width: fillWidth)
-            }
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { gesture in
-                        guard width > 0 else { return }
-                        let newValue = gesture.location.x / width
-                        value = max(0, min(1, Double(newValue)))
-                    }
-            )
-        }
-    }
-}
-
-// MARK: - Plugin Browser Sheet
-
-enum PluginCategory {
+enum PluginCategory: Hashable, Identifiable {
+    var id: Self { self }
     case instrument
     case effect
+
+    var title: String { self == .instrument ? "Instruments" : "Effects" }
 }
 
+/// From a mixer strip, offer both tabs and open the editor after a successful
+/// load. From the inspector, stay in the requested category and return there.
 struct PluginBrowserSheet: View {
-    @Environment(\.dismiss) var dismiss
+    @Environment(\.dismiss) private var dismiss
     @ObservedObject var channel: MacChannelStrip
     @Binding var config: MacChannelConfiguration
-    @EnvironmentObject var pluginManager: MacPluginManager
+    @EnvironmentObject private var pluginManager: MacPluginManager
 
-    let category: PluginCategory
+    var category: PluginCategory? = nil
     let colors: ThemeColors
+    @State private var tab: PluginCategory = .instrument
+    @State private var query = ""
+    @State private var loading: String?
+    @State private var problem: String?
+    @FocusState private var focused: Bool
 
-    @State private var searchText = ""
+    private var selection: PluginCategory { category ?? tab }
+    private var atLimit: Bool { selection == .effect && channel.effectSlots.count >= channel.maxEffects }
+    private var plugins: [MacPluginInfo] {
+        let source = selection == .instrument ? pluginManager.availableInstruments : pluginManager.availableEffects
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return term.isEmpty ? source : source.filter {
+            $0.name.localizedStandardContains(term) || $0.manufacturerName.localizedStandardContains(term)
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Header
-            sheetHeader
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(category?.title ?? "Plugins").panelFont(.title3.bold())
+                    Text(config.name).lineLimit(1).foregroundStyle(colors.secondaryText)
+                }
+                Spacer()
+                Button(loading == nil ? "Cancel" : "Close") { dismiss() }
+                    .buttonStyle(MacButtonStyle(colors))
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(16)
+            .background(colors.sectionBackground)
+            Divider()
+            VStack(spacing: 12) {
+                if category == nil {
+                    Picker("Plugin type", selection: $tab) {
+                        Text("Instruments").tag(PluginCategory.instrument)
+                        Text("Effects").tag(PluginCategory.effect)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                }
+                HStack {
+                    HStack {
+                        Image(systemName: "magnifyingglass").foregroundStyle(colors.secondaryText)
+                        TextField("Name or manufacturer", text: $query)
+                            .focused($focused)
+                            .accessibilityIdentifier("mac.plugin.search")
+                        if !query.isEmpty {
+                            Button { query = ""; focused = true } label: { Image(systemName: "xmark.circle.fill") }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Clear search")
+                        }
+                    }
+                    .macField(colors)
+                    Button { pluginManager.scanForPlugins() } label: { Image(systemName: "arrow.clockwise") }
+                        .buttonStyle(MacButtonStyle(colors))
+                        .disabled(pluginManager.isScanning)
+                        .help("Rescan plugins")
+                        .accessibilityLabel("Rescan plugins")
+                }
+                if atLimit {
+                    Text("All \(channel.maxEffects) effect slots are in use. Remove an effect to add another.")
+                        .foregroundStyle(colors.warning)
+                }
+            }
+            .padding(14)
+            .background(colors.sectionBackground)
+            .disabled(loading != nil)
+            Divider()
+            results
+        }
+        .foregroundStyle(colors.primaryText)
+        .frame(minWidth: 430, idealWidth: 500, minHeight: 480, idealHeight: 610)
+        .background(colors.windowBackground)
+        .onAppear { focused = true }
+        .alert("Couldn’t load plugin", isPresented: .init(get: { problem != nil }, set: { if !$0 { problem = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(problem ?? "") }
+    }
 
-            // Divider
-            Rectangle()
-                .fill(colors.border)
-                .frame(height: colors.borderWidth)
-
-            // Search
-            TextField("", text: $searchText, prompt: Text("SEARCH PLUGINS...").foregroundColor(colors.secondaryText))
-                .font(TEFonts.mono(12))
-                .textFieldStyle(.plain)
-                .padding(12)
-                .background(colors.controlBackground)
-
-            Rectangle()
-                .fill(colors.border)
-                .frame(height: colors.borderWidth)
-
-            // Plugin list
+    @ViewBuilder private var results: some View {
+        let results = plugins
+        if let loading {
+            ProgressView("Loading \(loading)…").frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if pluginManager.isScanning {
+            ProgressView("Scanning plugins…").frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if results.isEmpty {
+            let searching = !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ContentUnavailableView {
+                Label(searching ? "No matches" : "No \(selection.title.lowercased()) found", systemImage: "magnifyingglass")
+            } description: {
+                Text(searching ? "Try a different name or manufacturer." : "Install an Audio Unit on this Mac and rescan.")
+            } actions: {
+                if searching { Button("Clear search") { query = ""; focused = true } }
+                else { Button("Rescan plugins") { pluginManager.scanForPlugins() } }
+            }
+        } else {
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    ForEach(filteredPlugins) { plugin in
-                        pluginRow(plugin)
+                    ForEach(results) { plugin in
+                        Button { load(plugin) } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: selection == .instrument ? "pianokeys" : "waveform")
+                                    .panelFont(.title3)
+                                    .foregroundStyle(colors.accentInk)
+                                    .frame(width: 26)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(displayName(plugin)).panelFont(.headline)
+                                    Text(plugin.manufacturerName).foregroundStyle(colors.secondaryText)
+                                }
+                                Spacer()
+                                if !plugin.isSandboxSafe {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(colors.warning)
+                                        .accessibilityLabel("Not marked as sandbox safe")
+                                        .help("This Audio Unit isn’t marked as sandbox safe.")
+                                }
+                                Image(systemName: "plus").foregroundStyle(colors.secondaryText)
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 11)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(atLimit)
+                        Divider().padding(.leading, 54)
                     }
                 }
             }
-        }
-        .frame(minWidth: 450, idealWidth: 500, minHeight: 550, idealHeight: 650)
-        .background(colors.windowBackground)
-    }
-
-    private var sheetHeader: some View {
-        HStack {
-            Button(action: { dismiss() }) {
-                Text("CANCEL")
-                    .font(TEFonts.mono(11, weight: .bold))
-                    .foregroundColor(colors.primaryText)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(colors.controlBackground)
-                    .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-            }
-            .buttonStyle(.plain)
-            .keyboardShortcut(.cancelAction)
-
-            Spacer()
-
-            Text(category == .instrument ? "SELECT INSTRUMENT" : "SELECT EFFECT")
-                .font(TEFonts.mono(12, weight: .bold))
-                .foregroundColor(colors.primaryText)
-
-            Spacer()
-
-            // Invisible spacer to balance layout
-            Color.clear.frame(width: 80)
-        }
-        .padding(16)
-        .background(colors.sectionBackground)
-    }
-
-    private func pluginRow(_ plugin: MacPluginInfo) -> some View {
-        Button(action: { loadPlugin(plugin) }) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(plugin.name)
-                        .font(TEFonts.mono(12, weight: .bold))
-                        .foregroundColor(colors.primaryText)
-                    Text(plugin.manufacturerName)
-                        .font(TEFonts.mono(10))
-                        .foregroundColor(colors.secondaryText)
-                }
-
-                Spacer()
-
-                if !plugin.isSandboxSafe {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 12))
-                        .foregroundColor(colors.warning)
-                        .help("Not sandbox-safe")
-                }
-
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundColor(colors.secondaryText)
-            }
-            .padding(12)
-            .background(colors.controlBackground)
-            .overlay(
-                Rectangle()
-                    .frame(height: 1)
-                    .foregroundColor(colors.border.opacity(0.5)),
-                alignment: .bottom
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var filteredPlugins: [MacPluginInfo] {
-        let plugins = category == .instrument
-            ? pluginManager.availableInstruments
-            : pluginManager.availableEffects
-
-        if searchText.isEmpty {
-            return plugins
-        }
-
-        return plugins.filter {
-            $0.name.localizedCaseInsensitiveContains(searchText) ||
-            $0.manufacturerName.localizedCaseInsensitiveContains(searchText)
+            .background(colors.sectionBackground)
         }
     }
 
-    private func loadPlugin(_ plugin: MacPluginInfo) {
-        // Setting the config also saves it, so the plugin persists across force-quit
-        let configuration = MacPluginConfiguration(plugin)
-        if category == .instrument {
-            channel.loadInstrument(configuration) { success, error in
-                if success {
-                    config.instrument = configuration
-                }
+    private func displayName(_ plugin: MacPluginInfo) -> String {
+        pluginManager.effectVariants.title(
+            plugin.name, maker: plugin.manufacturerName, type: plugin.audioComponentDescription.componentType
+        )
+    }
+
+    private func load(_ plugin: MacPluginInfo) {
+        guard loading == nil, !atLimit else { return }
+        let unit = MacPluginConfiguration(plugin)
+        let isInstrument = selection == .instrument
+        loading = displayName(plugin)
+        let completed: (Bool, Error?) -> Void = { [channel] success, error in
+            loading = nil
+            guard success else {
+                let advice = error.map { PluginLoadMessage($0).alertText } ?? "Try another Audio Unit."
+                problem = "\(displayName(plugin)) couldn’t be loaded. \(advice)"
+                return
             }
-        } else {
-            channel.addEffect(configuration) { [channel] success, error in
-                if success {
-                    config.insertEffect(configuration, inOrderOf: channel.effectSlots)
-                }
+            if isInstrument {
+                config.instrument = unit
+            } else {
+                config.insertEffect(unit, inOrderOf: channel.effectSlots)
+            }
+            dismiss()
+            guard category == nil else { return }
+            if isInstrument {
+                PluginWindowManager.shared.openInstrumentEditor(for: channel, channelName: config.name)
+            } else if let index = channel.effectSlots.firstIndex(where: { $0.id == unit.id }) {
+                PluginWindowManager.shared.openEffectEditor(for: channel, effectIndex: index, channelName: config.name)
             }
         }
-
-        dismiss()
+        if isInstrument { channel.loadInstrument(unit, completion: completed) }
+        else { channel.addEffect(unit, completion: completed) }
     }
 }

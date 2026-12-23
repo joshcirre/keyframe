@@ -7,23 +7,46 @@ final class MacPluginManager: ObservableObject {
 
     // MARK: - Singleton
 
+    #if DEBUG && KEYFRAME_REHEARSAL
+    static let shared = MacRehearsal.catalog
+    #else
     static let shared = MacPluginManager()
+    #endif
 
     // MARK: - Published Properties
 
     @Published private(set) var availableInstruments: [MacPluginInfo] = []
     @Published private(set) var availableEffects: [MacPluginInfo] = []
+    private(set) var effectVariants = EffectVariants()
     @Published private(set) var isScanning: Bool = false
 
     // MARK: - Initialization
 
+    private let fixedCatalog: Bool
+
     private init() {
+        fixedCatalog = false
         scanForPlugins()
+    }
+
+    /// Provides a fixed catalog when rendering or testing the browser offline.
+    init(instruments: [MacPluginInfo], effects: [MacPluginInfo]) {
+        fixedCatalog = true
+        availableInstruments = instruments
+        setEffects(effects)
+    }
+
+    private func setEffects(_ effects: [MacPluginInfo]) {
+        effectVariants = EffectVariants(effects.map {
+            ($0.name, $0.manufacturerName, $0.audioComponentDescription.componentType)
+        })
+        availableEffects = effects
     }
 
     // MARK: - Plugin Scanning
 
     func scanForPlugins() {
+        guard !fixedCatalog else { return }
         isScanning = true
 
         Task {
@@ -62,7 +85,7 @@ final class MacPluginManager: ObservableObject {
 
             await MainActor.run {
                 self.availableInstruments = instruments.sorted { $0.name < $1.name }
-                self.availableEffects = (effects + musicEffects).sorted { $0.name < $1.name }
+                self.setEffects((effects + musicEffects).sorted { $0.name < $1.name })
                 self.isScanning = false
                 print("MacPluginManager: Found \(self.availableInstruments.count) instruments, \(self.availableEffects.count) effects")
             }

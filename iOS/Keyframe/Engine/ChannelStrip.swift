@@ -1,6 +1,5 @@
 import AVFoundation
 import AudioToolbox
-import Synchronization
 import UIKit
 
 // MARK: - Plugin Slots
@@ -28,7 +27,7 @@ enum PluginSlotStatus: Equatable {
     case waiting
     case loading
     case loaded
-    case failed(String)
+    case failed(PluginLoadMessage)
 }
 
 /// One plugin position in a channel. The slot exists whether or not the plugin loaded, so
@@ -221,16 +220,19 @@ final class ChannelStrip: Identifiable {
 
     var peakLevel: Float = -60.0
     @ObservationIgnored private var meterTap: Bool = false
-    @ObservationIgnored private let pendingPeakLevel = Atomic<UInt32>((-60 as Float).bitPattern)  // Written by audio thread
+    @ObservationIgnored private let meter = SignalMeter()
 
     // MARK: - State
 
     var isInstrumentLoaded: Bool { instrument != nil }
-    private var pendingInstrumentID: UUID?
+    private var pendingInstrument: (id: UUID, name: String)?
+    var loadingInstrumentName: String? {
+        if let pendingInstrument { return pendingInstrument.name }
+        return instrumentSlot?.status == .loading ? instrumentSlot?.name : nil
+    }
+
     var isLoading: Bool {
-        pendingInstrumentID != nil
-            || instrumentSlot?.status == .loading
-            || effectSlots.contains { $0.status == .loading }
+        loadingInstrumentName != nil || effectSlots.contains { $0.status == .loading }
     }
 
     // MARK: - Initialization
@@ -263,8 +265,8 @@ final class ChannelStrip: Identifiable {
 
         // Install metering tap with nil format - let AVAudioEngine negotiate
         // Using smaller buffer (1024) for lower latency metering
-        mixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
-            self?.processMeterData(buffer)
+        mixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { [meter] buffer, _ in
+            meter.observe(buffer)
         }
         meterTap = true
         // Note: Meter updates are driven by AudioEngine's consolidated timer
@@ -272,40 +274,15 @@ final class ChannelStrip: Identifiable {
 
     /// Called by AudioEngine's consolidated metering timer
     func updateMeterFromEngine() {
-        let pending = Float(bitPattern: pendingPeakLevel.load(ordering: .relaxed))
-        let newLevel = max(pending, peakLevel - 2.0)
-        // Guard against NaN propagation
-        peakLevel = newLevel.isFinite ? newLevel : -60
+        let pending = meter.takeDecibels()
+        peakLevel = max(isMuted ? SignalMeter.floor : pending, peakLevel - 2.0)
     }
 
-    nonisolated private func processMeterData(_ buffer: AVAudioPCMBuffer) {
-        guard let channelData = buffer.floatChannelData else { return }
-
-        let frameCount = Int(buffer.frameLength)
-        var maxSample: Float = 0
-
-        // Use stride for better performance
-        let stride = max(1, frameCount / 64)
-        var frame = 0
-        while frame < frameCount {
-            let sample = abs(channelData[0][frame])
-            if sample > maxSample {
-                maxSample = sample
-            }
-            frame += stride
-        }
-
-        // Store for timer to read (no main thread dispatch from audio thread!)
-        // Guard against NaN/Inf from corrupted audio data
-        let db: Float
-        if maxSample > 0 && maxSample.isFinite {
-            db = 20 * log10(maxSample)
-        } else {
-            db = -60
-        }
-        pendingPeakLevel.store((db.isFinite ? db : -60).bitPattern, ordering: .relaxed)
+    func resetMeter() {
+        _ = meter.takeDecibels()
+        peakLevel = SignalMeter.floor
     }
-    
+
     // MARK: - Configuration
 
     /// Apply everything saved for this channel except its plugins.
@@ -353,7 +330,7 @@ final class ChannelStrip: Identifiable {
     func abandonPendingLoads() {
         for slot in [instrumentSlot].compactMap({ $0 }) + effectSlots where slot.status == .waiting || slot.status == .loading {
             updateSlot(slot.id) {
-                $0.status = .failed("Skipped")
+                $0.status = .failed(.skipped)
                 $0.attempt += 1
             }
         }
@@ -405,7 +382,7 @@ final class ChannelStrip: Identifiable {
             print("ChannelStrip \(index): Loaded '\(slot.name)'")
             return true
         case .failure(let error):
-            updateSlot(id) { $0.status = .failed(error.localizedDescription) }
+            updateSlot(id) { $0.status = .failed(PluginLoadMessage(error, afterRetry: current.attempt > 1)) }
             print("ChannelStrip \(index): Failed to load '\(slot.name)': \(error)")
             return false
         }
@@ -469,16 +446,16 @@ final class ChannelStrip: Identifiable {
         completion: @escaping (Bool, Error?) -> Void
     ) {
         var slot = PluginSlot(id: id, name: name, componentDescription: description)
-        pendingInstrumentID = slot.id
+        pendingInstrument = (slot.id, slot.name)
 
         Task {
             let result = await instantiate(description)
 
-            guard let engine, pendingInstrumentID == slot.id else {
+            guard let engine, pendingInstrument?.id == slot.id else {
                 completion(false, PluginLoadError.channelUnavailable)
                 return
             }
-            pendingInstrumentID = nil
+            pendingInstrument = nil
 
             switch result {
             case .success(let audioUnit):
@@ -578,7 +555,7 @@ final class ChannelStrip: Identifiable {
                 let reason = self.slot(slot.id).map(\.status)
                 effectSlots.removeAll { $0.id == slot.id }
                 if case .failed(let message) = reason {
-                    completion(false, NSError(domain: "ChannelStrip", code: 2, userInfo: [NSLocalizedDescriptionKey: message]))
+                    completion(false, NSError(domain: "ChannelStrip", code: 2, userInfo: [NSLocalizedDescriptionKey: message.alertText]))
                 } else {
                     completion(false, PluginLoadError.channelUnavailable)
                 }
@@ -1225,7 +1202,7 @@ final class ChannelStrip: Identifiable {
         engine = nil
         onMixerStateChanged = nil
         onChainRebuilt = nil
-        pendingInstrumentID = nil
+        pendingInstrument = nil
         instrumentSlot = nil
         instrumentInfo = nil
         inputMixer = nil
@@ -1268,7 +1245,7 @@ struct PluginState: Codable, Equatable {
 
 // MARK: - AudioComponentDescription Codable Extension
 
-extension AudioComponentDescription: Codable {
+extension AudioComponentDescription: @retroactive Codable {
     enum CodingKeys: String, CodingKey {
         case componentType, componentSubType, componentManufacturer, componentFlags, componentFlagsMask
     }
@@ -1296,7 +1273,7 @@ extension AudioComponentDescription: Codable {
 
 // MARK: - AudioComponentDescription Equatable Extension
 
-extension AudioComponentDescription: Equatable {
+extension AudioComponentDescription: @retroactive Equatable {
     public static func == (lhs: AudioComponentDescription, rhs: AudioComponentDescription) -> Bool {
         lhs.componentType == rhs.componentType &&
         lhs.componentSubType == rhs.componentSubType &&

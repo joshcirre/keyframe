@@ -34,69 +34,73 @@ class PluginWindowManager: ObservableObject {
         wasEditorShownSinceClean = true
     }
 
-    /// Open a plugin editor window for an instrument
-    func openInstrumentEditor(for channel: MacChannelStrip, channelName: String) {
-        let windowId = "instrument-\(channel.id)"
+    private struct EditorRequest {
+        let id = UUID()
+        var unavailable: (() -> Void)?
+    }
 
-        // If window already exists (even if hidden), bring to front
-        if let existing = windows[windowId] {
-            if !existing.isVisible {
-                existing.orderFront(nil)
-            }
-            existing.makeKeyAndOrderFront(nil)
-            editorWasShown(id: windowId)
-            print("PluginWindowManager: Showing existing window for instrument")
-            return
-        }
+    private var pending: [String: EditorRequest] = [:]
+    @Published private(set) var waiting: Set<String> = []
 
-        channel.getInstrumentViewController { [weak self] viewController in
-            guard let self = self, let vc = viewController else {
-                print("PluginWindowManager: No view controller for instrument")
-                return
-            }
-
-            self.createWindow(
-                id: windowId,
-                title: "\(channelName) - \(channel.instrumentInfo?.name ?? "Instrument")",
-                viewController: vc
-            )
+    func openInstrumentEditor(for channel: MacChannelStrip, channelName: String, unavailable: (() -> Void)? = nil) {
+        guard let instrument = channel.instrument else { unavailable?(); return }
+        requestEditor(id: channel.instrumentWindowId, unavailable: unavailable,
+                      load: channel.getInstrumentViewController) { [weak channel, weak instrument] in
+            guard let channel, let instrument, channel.instrument === instrument else { return nil }
+            return "\(channelName) - \(channel.instrumentInfo?.name ?? "Instrument")"
         }
     }
 
-    /// Open a plugin editor window for an effect
-    func openEffectEditor(for channel: MacChannelStrip, effectIndex: Int, channelName: String) {
-        guard let windowId = channel.effectWindowId(at: effectIndex) else { return }
-
-        // If window already exists (even if hidden), bring to front
-        if let existing = windows[windowId] {
-            if !existing.isVisible {
-                existing.orderFront(nil)
-            }
-            existing.makeKeyAndOrderFront(nil)
-            editorWasShown(id: windowId)
-            print("PluginWindowManager: Showing existing window for effect")
-            return
-        }
-
-        channel.getEffectViewController(at: effectIndex) { [weak self] viewController in
-            guard let self = self, let vc = viewController else {
-                print("PluginWindowManager: No view controller for effect \(effectIndex)")
-                return
-            }
-
-            let effectName = effectIndex < channel.effectSlots.count
-                ? channel.effectSlots[effectIndex].info.name
-                : "Effect \(effectIndex + 1)"
-
-            self.createWindow(
-                id: windowId,
-                title: "\(channelName) - \(effectName)",
-                viewController: vc
-            )
+    func openEffectEditor(for channel: MacChannelStrip, effectIndex: Int, channelName: String, unavailable: (() -> Void)? = nil) {
+        guard let id = channel.effectWindowId(at: effectIndex) else { return }
+        requestEditor(id: id, unavailable: unavailable, load: {
+            channel.getEffectViewController(at: effectIndex, completion: $0)
+        }) { [weak channel] in
+            guard let channel, let index = channel.effectSlots.indices.first(where: {
+                channel.effectWindowId(at: $0) == id
+            }) else { return nil }
+            return "\(channelName) - \(channel.effectSlots[index].info.name)"
         }
     }
 
-    /// Create and show a new plugin window
+    private func requestEditor(
+        id: String, unavailable: (() -> Void)?,
+        load: (@escaping (NSViewController?) -> Void) -> Void,
+        title: @escaping () -> String?
+    ) {
+        if let existing = windows[id] {
+            existing.makeKeyAndOrderFront(nil)
+            editorWasShown(id: id)
+            return
+        }
+        // A pedal can send several values above the threshold before its release.
+        if pending[id] != nil {
+            if let unavailable { pending[id]?.unavailable = unavailable }
+            return
+        }
+        let token = EditorRequest(unavailable: unavailable)
+        pending[id] = token
+        let requestID = token.id
+        // Fast editors open without flashing the Cancel control.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, self.pending[id]?.id == requestID else { return }
+            self.waiting.insert(id)
+        }
+        load { [weak self] controller in
+            // A release, a retry or a changed show can all precede a late AU reply.
+            guard let self, let request = self.pending[id], request.id == requestID else { return }
+            self.cancelOpening(id: id)
+            guard let title = title() else { return }
+            guard let controller else { request.unavailable?(); return }
+            self.createWindow(id: id, title: title, viewController: controller)
+        }
+    }
+
+    func cancelOpening(id: String) {
+        pending[id] = nil
+        if waiting.contains(id) { waiting.remove(id) }
+    }
+
     private func createWindow(id: String, title: String, viewController: NSViewController) {
         // Get preferred size from the view controller or use default
         let preferredSize = viewController.preferredContentSize
@@ -131,6 +135,7 @@ class PluginWindowManager: ObservableObject {
 
     /// Close a plugin window (called when instrument/effect changes)
     func closeWindow(id: String) {
+        cancelOpening(id: id)
         openEditors.remove(id)
         guard let window = windows[id] else { return }
 
@@ -145,6 +150,7 @@ class PluginWindowManager: ObservableObject {
 
     /// Hide a plugin window while retaining its controller and state for fast reopening.
     func hideWindow(id: String) {
+        cancelOpening(id: id)
         windows[id]?.orderOut(nil)
 
         // Save the instrument/effect state when a plugin window goes away
@@ -160,21 +166,9 @@ class PluginWindowManager: ObservableObject {
         let prefix = "instrument-\(channelId)"
         let effectPrefix = "effect-\(channelId)"
 
-        openEditors = openEditors.filter { !$0.hasPrefix(prefix) && !$0.hasPrefix(effectPrefix) }
-
-        // Collect windows to close first
-        let idsToClose = windows.keys.filter { id in
-            id.hasPrefix(prefix) || id.hasPrefix(effectPrefix)
-        }
-
-        for id in idsToClose {
-            guard let window = windows[id] else { continue }
-
-            // Remove from dictionaries BEFORE closing
-            windows.removeValue(forKey: id)
-            windowDelegates.removeValue(forKey: id)
-
-            window.close()
+        let ids = Set(windows.keys).union(pending.keys).union(openEditors)
+        for id in ids where id == prefix || id.hasPrefix(effectPrefix) {
+            closeWindow(id: id)
         }
     }
 
@@ -225,22 +219,47 @@ struct PluginEditorButton: View {
     let isInstrument: Bool
     let effectIndex: Int?
 
-    private let windowManager = PluginWindowManager.shared
+    @ObservedObject private var windowManager = PluginWindowManager.shared
+    @State private var unavailable = false
+
+    private var windowId: String? {
+        isInstrument ? channel.instrumentWindowId : effectIndex.flatMap(channel.effectWindowId)
+    }
+
+    private var editorName: String {
+        if isInstrument { return channel.instrumentInfo?.name ?? "instrument" }
+        guard let index = effectIndex, channel.effectSlots.indices.contains(index) else { return "effect" }
+        return channel.effectSlots[index].info.name
+    }
 
     var body: some View {
-        Button(action: openEditor) {
-            Image(systemName: "slider.horizontal.3")
-                .font(.caption)
+        let opening = windowId.map(windowManager.waiting.contains) ?? false
+        let label = opening ? "Cancel opening \(editorName) editor" : "Open \(editorName) editor"
+        Button {
+            if opening, let windowId {
+                windowManager.cancelOpening(id: windowId)
+            } else {
+                openEditor()
+            }
+        } label: {
+            Image(systemName: opening ? "xmark.circle" : "slider.horizontal.3")
+                .frame(width: 16)
         }
-        .help("Open Plugin Editor")
+        .help(label)
+        .accessibilityLabel(label)
+        .alert("No plugin editor", isPresented: $unavailable) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("This Audio Unit didn’t provide an editor. You can still use its sound in the mixer.")
+        }
         .disabled(isInstrument ? !channel.isInstrumentLoaded : !channel.effectSlots.indices.contains(effectIndex ?? 0) || channel.effectSlots[effectIndex ?? 0].unit == nil)
     }
 
     private func openEditor() {
         if isInstrument {
-            windowManager.openInstrumentEditor(for: channel, channelName: channelName)
+            windowManager.openInstrumentEditor(for: channel, channelName: channelName) { unavailable = true }
         } else if let index = effectIndex {
-            windowManager.openEffectEditor(for: channel, effectIndex: index, channelName: channelName)
+            windowManager.openEffectEditor(for: channel, effectIndex: index, channelName: channelName) { unavailable = true }
         }
     }
 }

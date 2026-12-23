@@ -1,1116 +1,759 @@
+import CoreMIDI
 import SwiftUI
 
-/// Settings view for the Performance Engine - TE Style
+private enum SettingsPage: String, CaseIterable, Identifiable {
+    case session = "Session"
+    case mac = "Mac setlists"
+    case audio = "Audio"
+    case midi = "MIDI input"
+    case output = "MIDI output"
+    case chords = "Scale & ChordPad"
+    case expression = "Expression"
+    case plugins = "Plugins"
+    case screen = "Screen"
+    case appearance = "Appearance"
+    case about = "About"
+
+    var id: Self { self }
+
+    var icon: String {
+        switch self {
+        case .session: "folder"
+        case .mac: "laptopcomputer.and.ipad"
+        case .audio: "speaker.wave.2"
+        case .midi: "pianokeys"
+        case .output: "arrow.up.right.square"
+        case .chords: "music.quarternote.3"
+        case .expression: "slider.vertical.3"
+        case .plugins: "puzzlepiece.extension"
+        case .screen: "rotate.right"
+        case .appearance: "paintpalette"
+        case .about: "info.circle"
+        }
+    }
+}
+
 struct PerformanceSettingsView: View {
+    private enum LearnTarget: Equatable { case panic, axis(Int) }
+    private enum OutputChoice: Hashable { case none, offline, port(MIDIEndpointRef) }
+
     @Environment(\.dismiss) private var dismiss
     @State private var audioEngine = AudioEngine.shared
     @State private var midiEngine = MIDIEngine.shared
     @State private var sessionStore = SessionStore.shared
     @State private var pluginManager = AUv3HostManager.shared
-    @State private var appearanceManager = AppearanceManager.shared
-
+    @State private var orientationManager = OrientationManager.shared
+    @Environment(\.dynamicTypeSize) private var textSize
+    @ScaledMetric(relativeTo: .subheadline) private var sidebarWidth: CGFloat = 218
+    @State private var selected: SettingsPage?
+    @State private var learning: LearnTarget?
     @State private var showingSaveAs = false
-    @State private var newSessionName = ""
     @State private var showingResetChannelsConfirmation = false
     @State private var showingResetPresetsConfirmation = false
     @State private var showingChordMap = false
     @State private var showingBluetoothMIDI = false
     @State private var showingSessionList = false
-    @State private var sessionToDelete: Session?
-    @State private var toastMessage: String?
-    
-    // CC Learn state
-    @State private var isLearningAxis1Input = false
-    @State private var isLearningAxis2Input = false
-    @State private var isLearningAxis3Input = false
-    @State private var isLearningAxis4Input = false
-    @State private var isLearningPanicCC = false
-    
-    var body: some View {
-        ZStack {
-            TEColors.cream.ignoresSafeArea()
-            
-            VStack(spacing: 0) {
-                // Header
-                header
-                
-                Rectangle()
-                    .fill(TEColors.black)
-                    .frame(height: 2)
-                
-                // Content
-                ScrollView {
-                    VStack(spacing: 24) {
-                        audioSection
-                        midiSection
-                        midiOutputSection
-                        scaleFilterSection
-                        globalExpressionSection
-                        pluginsSection
-                        appearanceSection
-                        sessionSection
-                        MacSyncSection(onOpen: loadSession)
-                        aboutSection
-                    }
-                    .padding(20)
-                }
-            }
+    @State private var toast: Notice?
+    @State private var pendingConfirmation: UUID?
+    @State private var selectedAxis = 1
+    @State private var axisToRemove: ExpressionAxisMapping?
 
-            // Toast notification
-            if let message = toastMessage {
-                VStack {
-                    Spacer()
-                    ToastView(message: message)
-                        .padding(.bottom, 40)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+    private struct Notice: Identifiable {
+        var id = UUID()
+        var text: String
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            // Keep long page names intact at accessibility sizes. Give the list
+            // its own page when that would leave too little room for the editor.
+            let sidebar = min(sidebarWidth, 440)
+            let showIcons = proxy.size.width >= 440 || textSize < .accessibility3
+            let wide = proxy.size.width >= max(690, sidebar + 470)
+            VStack(spacing: 0) {
+                if wide || selected == nil {
+                    EditorHeader(title: "Settings") { dismiss() }
+                } else {
+                    EditorHeader(title: selected?.rawValue ?? "Settings", back: { selected = nil }) { dismiss() }
                 }
-                .animation(.spring(response: 0.3), value: toastMessage)
-            }
-        }
-        .preferredColorScheme(appearanceManager.colorScheme)
-        .sheet(isPresented: $showingSaveAs) {
-            SaveSessionSheet(
-                sessionName: $newSessionName,
-                onSave: {
-                    if !newSessionName.isEmpty {
-                        let name = newSessionName
-                        sessionStore.saveSessionAs(name)
-                        newSessionName = ""
-                        showingSaveAs = false
-                        showToast("SAVED AS '\(name.uppercased())'")
+                HStack(spacing: 0) {
+                    if wide || selected == nil {
+                        navigation(wide: wide, showIcons: showIcons)
+                            .frame(width: wide ? sidebar : nil)
+                        if wide { Divider() }
                     }
-                },
-                onCancel: {
-                    newSessionName = ""
-                    showingSaveAs = false
+                    if wide || selected != nil {
+                        detail(selected ?? .session)
+                    }
                 }
-            )
-            .presentationDetents([.height(220)])
-        }
-        .confirmationDialog("RESET CHANNELS", isPresented: $showingResetChannelsConfirmation, titleVisibility: .visible) {
-            Button("Reset All Channels", role: .destructive) {
-                resetChannels()
             }
-        } message: {
-            Text("This will remove all channels and their instruments. This cannot be undone.")
         }
-        .confirmationDialog("RESET PRESETS", isPresented: $showingResetPresetsConfirmation, titleVisibility: .visible) {
-            Button("Reset All Presets", role: .destructive) {
-                resetPresets()
+        .overlay(alignment: .bottom) {
+            if let toast {
+                Text(toast.text)
+                    .panelFont(.subheadline.weight(.semibold))
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(ThemeColors.stage.primaryText)
+                    .padding(.vertical, 12)
+                    .padding(.horizontal, 18)
+                    .background(ThemeColors.stage.sectionBackground, in: .rect(cornerRadius: ThemeStyle.radius(12)))
+                    .padding(16)
+                    .allowsHitTesting(false)
+                    .task(id: toast.id) {
+                        UIAccessibility.post(notification: .announcement, argument: toast.text)
+                        try? await Task.sleep(for: .seconds(2))
+                        if !Task.isCancelled { self.toast = nil }
+                    }
             }
-        } message: {
-            Text("This will remove all presets and create a single default preset. This cannot be undone.")
         }
-        .sheet(isPresented: $showingChordMap) {
-            ChordMapView()
+        .background(ThemeColors.setup.windowBackground.ignoresSafeArea())
+        .foregroundStyle(ThemeColors.setup.primaryText)
+        .tint(ThemeColors.setup.accentInk)
+        .preferredColorScheme(ThemeColors.setup.scheme)
+        .onChange(of: selected) { stopLearning() }
+        .onChange(of: selectedAxis) { stopLearning() }
+        .onDisappear {
+            pendingConfirmation = nil
+            stopLearning()
         }
-        .sheet(isPresented: $showingBluetoothMIDI) {
-            BluetoothMIDIView()
+        .sheet(isPresented: $showingSaveAs) {
+            SaveSessionSheet { name in
+                sessionStore.saveSessionAs(name)
+                confirmAfterSaving("Saved as “\(name)”")
+            }
+            .presentationDetents([.medium, .large])
         }
         .sheet(isPresented: $showingSessionList) {
-            SessionListView(
-                sessions: sessionStore.savedSessions,
-                onLoad: { session in
-                    loadSession(session)
-                    showingSessionList = false
-                },
-                onDelete: { session in
-                    sessionToDelete = session
-                }
-            )
-        }
-        .confirmationDialog("DELETE SESSION", isPresented: .init(
-            get: { sessionToDelete != nil },
-            set: { if !$0 { sessionToDelete = nil } }
-        ), titleVisibility: .visible) {
-            Button("Delete", role: .destructive) {
-                if let session = sessionToDelete {
-                    sessionStore.deleteSession(session)
-                    sessionToDelete = nil
-                }
+            SessionListView { session in
+                showingSessionList = false
+                loadSession(session)
             }
+        }
+        .sheet(isPresented: $showingChordMap) { ChordMapView().presentationSizing(.page) }
+        .sheet(isPresented: $showingBluetoothMIDI) { BluetoothMIDIView() }
+        .alert("Reset channels?", isPresented: $showingResetChannelsConfirmation) {
+            Button("Cancel", role: .cancel) {}
+            Button("Reset channels", role: .destructive) { resetChannels() }
         } message: {
-            Text("Delete '\(sessionToDelete?.name ?? "")'? This cannot be undone.")
+            Text("This removes all channels and their instruments from the open session. You can’t undo this.")
         }
-    }
-    
-    // MARK: - Header
-    
-    private var header: some View {
-        HStack {
-            Text("SETTINGS")
-                .font(TEFonts.display(20, weight: .black))
-                .foregroundStyle(TEColors.black)
-                .tracking(4)
-            
-            Spacer()
-            
-            Button {
-                dismiss()
-            } label: {
-                Text("DONE")
-                    .font(TEFonts.mono(11, weight: .bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                    .background(TEColors.black)
+        .alert("Reset presets?", isPresented: $showingResetPresetsConfirmation) {
+            Button("Cancel", role: .cancel) {}
+            Button("Reset presets", role: .destructive) { resetPresets() }
+        } message: {
+            Text("This replaces every preset in the open session with one default preset. You can’t undo this.")
+        }
+        .alert("Remove expression axis?", isPresented: .init(
+            get: { axisToRemove != nil }, set: { if !$0 { axisToRemove = nil } }
+        ), presenting: axisToRemove) { axis in
+            Button("Cancel", role: .cancel) {}
+            Button("Remove", role: .destructive) {
+                stopLearning()
+                midiEngine.removeExpressionAxis(id: axis.id)
+                selectedAxis = min(selectedAxis, midiEngine.expressionAxes.count + 4)
             }
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 16)
-        .background(TEColors.warmWhite)
+        } message: { _ in Text("This removes the mapping for axis \(selectedAxis).") }
     }
-    
-    // MARK: - Audio Section
-    
-    private var audioSection: some View {
-        TESettingsSection(title: "AUDIO") {
-            VStack(spacing: 16) {
-                TESettingsRow(label: "ENGINE") {
-                    HStack(spacing: 6) {
-                        Rectangle()
-                            .fill(audioEngine.isRunning ? TEColors.green : TEColors.red)
-                            .frame(width: 8, height: 8)
-                        Text(audioEngine.isRunning ? "RUN" : "OFF")
-                            .font(TEFonts.mono(12, weight: .bold))
-                            .foregroundStyle(TEColors.black)
-                    }
-                }
-                
-                TESettingsRow(label: "CHANNELS") {
-                    Text("\(audioEngine.channelStrips.count)")
-                        .font(TEFonts.mono(12, weight: .bold))
-                        .foregroundStyle(TEColors.black)
-                }
-                
-                VStack(spacing: 8) {
-                    HStack {
-                        Text("MASTER")
-                            .font(TEFonts.mono(10, weight: .medium))
-                            .foregroundStyle(TEColors.midGray)
-                        Spacer()
-                        Text("\(Int(audioEngine.masterVolume * 100))")
-                            .font(TEFonts.mono(14, weight: .bold))
-                            .foregroundStyle(TEColors.black)
-                    }
-                    
-                    TESlider(value: Binding(
-                        get: { audioEngine.masterVolume },
-                        set: { audioEngine.masterVolume = $0 }
-                    ))
-                }
-            }
-        }
-    }
-    
-    // MARK: - MIDI Section
-    
-    private var midiSection: some View {
-        TESettingsSection(title: "MIDI") {
-            VStack(spacing: 16) {
-                TESettingsRow(label: "SOURCES") {
-                    Text("\(midiEngine.connectedSources.count)")
-                        .font(TEFonts.mono(12, weight: .bold))
-                        .foregroundStyle(TEColors.black)
-                }
-                
-                if !midiEngine.connectedSources.isEmpty {
-                    VStack(spacing: 8) {
-                        ForEach(midiEngine.connectedSources) { source in
-                            HStack(spacing: 8) {
-                                Rectangle()
-                                    .fill(TEColors.green)
-                                    .frame(width: 6, height: 6)
-                                Text(source.name.uppercased())
-                                    .font(TEFonts.mono(10, weight: .medium))
-                                    .foregroundStyle(TEColors.darkGray)
-                                Spacer()
-                            }
-                        }
-                    }
-                }
-                
-                if let lastMessage = midiEngine.lastReceivedMessage {
-                    TESettingsRow(label: "LAST MSG") {
-                        Text(lastMessage.uppercased())
-                            .font(TEFonts.mono(9, weight: .medium))
-                            .foregroundStyle(TEColors.orange)
-                            .lineLimit(1)
-                    }
-                }
-                
-                // Panic button - All Notes Off
-                VStack(spacing: 8) {
+
+    private func navigation(wide: Bool, showIcons: Bool) -> some View {
+        ScrollView {
+            VStack(spacing: 4) {
+                ForEach(SettingsPage.allCases) { page in
+                    let active = wide && (selected ?? .session) == page
+                    if [.audio, .plugins].contains(page) { Divider().padding(.vertical, 6) }
                     Button {
-                        midiEngine.panicAllNotesOff()
-                        showToast("ALL NOTES OFF")
+                        selected = page
                     } label: {
-                        HStack {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 12, weight: .bold))
-                            Text("PANIC")
-                                .font(TEFonts.mono(11, weight: .bold))
-                        }
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 40)
-                        .background(TEColors.red)
-                        .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
-                    }
-                    
-                    // MIDI mapping for panic
-                    HStack(spacing: 8) {
-                        if let panicCC = midiEngine.panicCC {
-                            Text("MAPPED: CC\(panicCC)")
-                                .font(TEFonts.mono(10, weight: .medium))
-                                .foregroundStyle(TEColors.darkGray)
-                            
-                            Button {
-                                midiEngine.panicCC = nil
-                                midiEngine.panicCCSourceName = nil
-                                showToast("PANIC MAPPING CLEARED")
-                            } label: {
-                                Text("CLEAR")
-                                    .font(TEFonts.mono(9, weight: .bold))
-                                    .foregroundStyle(TEColors.red)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .overlay(
-                                        Rectangle()
-                                            .strokeBorder(TEColors.red, lineWidth: 1)
-                                    )
+                        HStack(spacing: showIcons ? 10 : 6) {
+                            if showIcons {
+                                Image(systemName: page.icon)
+                                    .panelFont(.system(size: 17, weight: .medium))
+                                    .frame(width: 26)
+                                    .foregroundStyle(active ? ThemeColors.setup.accentInk : ThemeColors.setup.detailText)
                             }
-                        } else {
-                            Text("NO MIDI MAPPING")
-                                .font(TEFonts.mono(10, weight: .medium))
-                                .foregroundStyle(TEColors.midGray)
+                            Text(page.rawValue).panelFont(.subheadline.weight(.semibold))
+                            Spacer(minLength: 0)
+                            if !wide {
+                                Image(systemName: "chevron.right")
+                                    .panelFont(.footnote)
+                                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                                    .foregroundStyle(ThemeColors.setup.secondaryText)
+                            }
                         }
-                        
-                        Spacer()
-                        
-                        panicLearnButton
+                        .padding(.horizontal, showIcons ? 12 : 6)
+                        .padding(.vertical, 8)
+                        .frame(minHeight: wide ? 46 : 52)
+                        .background(active ? ThemeColors.setup.windowBackground : Color.clear, in: .rect(cornerRadius: ThemeStyle.radius(10)))
+                        .multilineTextAlignment(.leading)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(PressFeedback())
+                    .accessibilityLabel(page.rawValue)
+                    .accessibilityAddTraits(active ? .isSelected : [])
+                    .accessibilityIdentifier("settings.\(page.rawValue)")
                 }
-                
+            }
+            .padding(10)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .background(ThemeColors.setup.sectionBackground)
+    }
+
+    private func detail(_ page: SettingsPage) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                switch page {
+                case .session: sessionSection
+                case .mac: MacSyncSection(onOpen: loadSession)
+                case .audio: audioSection
+                case .midi: midiSection
+                case .output: midiOutputSection
+                case .chords: scaleFilterSection
+                case .expression: expressionSection
+                case .plugins: pluginsSection
+                case .screen: screenSection
+                case .appearance: AppearanceOptions()
+                case .about: aboutSection
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: 740)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .id(page)
+    }
+
+    // MARK: - Sessions
+
+    @ViewBuilder
+    private var sessionSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            PanelTitle("Open session")
+            Text(sessionStore.currentSession.name)
+                .panelFont(.title2.bold())
+                .fixedSize(horizontal: false, vertical: true)
+            EditorHelp(sessionStore.currentSession.contentsSummary)
+            if sessionStore.currentSaveFailed {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("Couldn’t save changes", systemImage: "exclamationmark.triangle")
+                        .panelFont(.subheadline.bold())
+                        .foregroundStyle(ThemeColors.editor.danger)
+                    EditorHelp("Keep this session open. Check the storage on your device, then tap Save again.")
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("session.unsaved")
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { saveActions }
+                VStack(alignment: .leading, spacing: 8) { saveActions }
             }
         }
-    }
-    
-    private var panicLearnButton: some View {
-        Button {
-            if isLearningPanicCC {
-                isLearningPanicCC = false
-                midiEngine.isCCLearningMode = false
-                midiEngine.onCCLearn = nil
+        .editorPanel()
+
+        VStack(alignment: .leading, spacing: 12) {
+            PanelTitle("Saved sessions")
+            if sessionStore.savedSessions.isEmpty {
+                EditorHelp("Use Save as to keep a named copy of the current session.")
             } else {
-                isLearningPanicCC = true
-                midiEngine.isCCLearningMode = true
-                midiEngine.onCCLearn = { cc, channel, sourceName in
-                    midiEngine.panicCC = cc
-                    midiEngine.panicCCChannel = channel
-                    midiEngine.panicCCSourceName = sourceName
-                    isLearningPanicCC = false
-                    midiEngine.isCCLearningMode = false
-                    midiEngine.onCCLearn = nil
-                    showToast("PANIC MAPPED TO CC\(cc)")
-                }
-            }
-        } label: {
-            Text(isLearningPanicCC ? "CANCEL" : "LEARN")
-                .font(TEFonts.mono(10, weight: .bold))
-                .foregroundStyle(isLearningPanicCC ? .white : TEColors.orange)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(isLearningPanicCC ? TEColors.orange : Color.clear)
-                .overlay(
-                    Rectangle()
-                        .strokeBorder(TEColors.orange, lineWidth: 2)
-                )
-        }
-    }
-
-    // MARK: - MIDI Output Section
-
-    private var midiOutputSection: some View {
-        TESettingsSection(title: "MIDI OUTPUT") {
-            VStack(spacing: 16) {
-                // Network MIDI subsection
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("NETWORK SESSION")
-                        .font(TEFonts.mono(9, weight: .bold))
-                        .foregroundStyle(TEColors.darkGray)
-
-                    Text("Creates a WiFi MIDI session using your device name. Other devices on your network can connect to send MIDI here.")
-                        .font(TEFonts.mono(9, weight: .medium))
-                        .foregroundStyle(TEColors.midGray)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    TEToggle(label: "ENABLED", isOn: $midiEngine.isNetworkSessionEnabled)
-
-                    if midiEngine.isNetworkSessionEnabled {
-                        HStack {
-                            Text("SESSION")
-                                .font(TEFonts.mono(10, weight: .medium))
-                                .foregroundStyle(TEColors.midGray)
-
-                            Spacer()
-
-                            Text(midiEngine.networkSessionName.uppercased())
-                                .font(TEFonts.mono(12, weight: .bold))
-                                .foregroundStyle(TEColors.orange)
-                        }
-                    }
-                }
-                .padding(12)
-                .background(
-                    Rectangle()
-                        .fill(TEColors.cream)
-                )
-
-                // Bluetooth MIDI subsection
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("BLUETOOTH DEVICES")
-                        .font(TEFonts.mono(9, weight: .bold))
-                        .foregroundStyle(TEColors.darkGray)
-
-                    Text("Pair with Bluetooth MIDI devices (like WIDI). They'll appear as destinations below.")
-                        .font(TEFonts.mono(9, weight: .medium))
-                        .foregroundStyle(TEColors.midGray)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Button {
-                        showingBluetoothMIDI = true
-                    } label: {
-                        HStack {
-                            Image(systemName: "antenna.radiowaves.left.and.right")
-                                .font(.system(size: 12, weight: .bold))
-                            Text("PAIR DEVICE")
-                                .font(TEFonts.mono(11, weight: .bold))
-                        }
-                        .foregroundStyle(TEColors.black)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 40)
-                        .background(
-                            Rectangle()
-                                .strokeBorder(TEColors.black, lineWidth: 2)
-                        )
-                    }
-                }
-                .padding(12)
-                .background(
-                    Rectangle()
-                        .fill(TEColors.cream)
-                )
-
-                // Divider
-                Rectangle()
-                    .fill(TEColors.lightGray)
-                    .frame(height: 1)
-
-                // Scan devices button
-                Button {
-                    midiEngine.refreshDestinations()
-                } label: {
+                Button { showingSessionList = true } label: {
                     HStack {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 12, weight: .bold))
-                        Text("SCAN DESTINATIONS")
-                            .font(TEFonts.mono(11, weight: .bold))
+                        Label("Load session", systemImage: "folder")
+                        Spacer()
+                        Text("\(sessionStore.savedSessions.count)").monospacedDigit()
+                        Image(systemName: "chevron.right")
                     }
-                    .foregroundStyle(TEColors.black)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 40)
-                    .background(
-                        Rectangle()
-                            .strokeBorder(TEColors.black, lineWidth: 2)
-                    )
                 }
-
-                // Destination picker
-                SettingsPicker(
-                    label: "SEND TO",
-                    selection: Binding(
-                        get: { midiEngine.selectedDestinationEndpoint },
-                        set: { midiEngine.selectedDestinationEndpoint = $0 }
-                    ),
-                    options: [(nil, "NONE")] + midiEngine.availableDestinations.map { ($0.endpoint, $0.name.uppercased()) },
-                    displayValue: selectedDestinationLabel,
-                    valueColor: midiEngine.selectedDestinationEndpoint == nil ? TEColors.midGray : TEColors.black
-                )
-
-                if midiEngine.availableDestinations.isEmpty {
-                    Text("No destinations found. Enable Network Session or pair a Bluetooth device.")
-                        .font(TEFonts.mono(9, weight: .medium))
-                        .foregroundStyle(TEColors.midGray)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                if midiEngine.selectedDestinationEndpoint != nil {
-                    // Channel picker
-                    SettingsPicker(
-                        label: "CHANNEL",
-                        selection: $midiEngine.externalMIDIChannel,
-                        options: (1...16).map { ($0, "CH \($0)") },
-                        displayValue: "CH \(midiEngine.externalMIDIChannel)"
-                    )
-
-                    // Divider
-                    Rectangle()
-                        .fill(TEColors.lightGray)
-                        .frame(height: 1)
-
-                    // Tempo sync subsection
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("TEMPO SYNC")
-                            .font(TEFonts.mono(9, weight: .bold))
-                            .foregroundStyle(TEColors.darkGray)
-
-                        Text("Sends tap tempo to external devices when selecting songs with BPM. Helix uses CC 64 by default.")
-                            .font(TEFonts.mono(9, weight: .medium))
-                            .foregroundStyle(TEColors.midGray)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        TEToggle(label: "ENABLED", isOn: $midiEngine.isExternalTempoSyncEnabled)
-
-                        if midiEngine.isExternalTempoSyncEnabled {
-                            SettingsPicker(
-                                label: "TAP TEMPO CC",
-                                selection: $midiEngine.tapTempoCC,
-                                options: [64, 1, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120].map {
-                                    ($0, $0 == 64 ? "CC 64 (HELIX DEFAULT)" : "CC \($0)")
-                                },
-                                displayValue: "CC \(midiEngine.tapTempoCC)"
-                            )
-                        }
-                    }
-                    .padding(12)
-                    .background(
-                        Rectangle()
-                            .fill(TEColors.cream)
-                    )
-                } else {
-                    Text("Select a MIDI destination to show output channel and tempo sync settings.")
-                        .font(TEFonts.mono(9, weight: .medium))
-                        .foregroundStyle(TEColors.midGray)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                .buttonStyle(PanelButtonStyle())
+                .accessibilityIdentifier("session.load")
             }
         }
-    }
+        .editorPanel()
 
-    private var selectedDestinationLabel: String {
-        guard let endpoint = midiEngine.selectedDestinationEndpoint,
-              let dest = midiEngine.availableDestinations.first(where: { $0.endpoint == endpoint }) else {
-            return "NONE"
+        VStack(alignment: .leading, spacing: 12) {
+            PanelTitle("Reset")
+            EditorHelp("Only the open session changes. Save a copy first if you want to keep this setup.")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) { resetActions }
+                VStack(alignment: .leading, spacing: 8) { resetActions }
+            }
         }
-        return dest.name.uppercased()
+        .editorPanel()
     }
 
-    // MARK: - Scale Filter Section
+    @ViewBuilder
+    private var saveActions: some View {
+        Button("Save") {
+            if sessionStore.updateSavedSession() { confirmAfterSaving("Session saved") }
+            else { showingSaveAs = true }
+        }
+        .buttonStyle(PanelButtonStyle(.primary))
+        .accessibilityIdentifier("session.save")
+        Button("Save as…") { showingSaveAs = true }
+            .buttonStyle(PanelButtonStyle())
+            .accessibilityIdentifier("session.saveAs")
+    }
 
+    @ViewBuilder
+    private var resetActions: some View {
+        Button("Reset channels") { showingResetChannelsConfirmation = true }
+            .buttonStyle(PanelButtonStyle(.destructive))
+            .accessibilityIdentifier("session.resetChannels")
+        Button("Reset presets") { showingResetPresetsConfirmation = true }
+            .buttonStyle(PanelButtonStyle(.destructive))
+            .accessibilityIdentifier("session.resetPresets")
+    }
+
+
+    // MARK: - Audio and MIDI
+
+    private var audioSection: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            PanelTitle("Audio engine")
+            LabeledContent("Status") {
+                Label(audioEngine.status.displayName, systemImage: audioEngine.isRunning ? "speaker.wave.2" : "speaker.slash")
+                    .foregroundStyle(audioEngine.isRunning ? ThemeColors.setup.success : ThemeColors.setup.error)
+            }
+            if case .failed(let reason) = audioEngine.status {
+                EditorHelp(reason, color: ThemeColors.setup.error)
+            } else if case .outputLost(let name) = audioEngine.status {
+                EditorHelp("Reconnect \(name) or return to the mixer to resume on \(audioEngine.currentOutputName).", color: ThemeColors.setup.error)
+            }
+            if let warning = audioEngine.liveInputWarning {
+                EditorHelp(warning.detail, color: ThemeColors.setup.accentInk)
+                    .accessibilityIdentifier("settings.inputWarning")
+            }
+            LabeledContent("Channels", value: "\(audioEngine.channelStrips.count)")
+            if audioEngine.channelStrips.contains(where: { $0.kind == .audioInput }) {
+                LabeledContent("Input", value: audioEngine.currentInputName)
+            }
+            LabeledContent("Output", value: audioEngine.currentOutputName)
+            Divider()
+            LabeledContent("Master volume", value: "\(Int((audioEngine.masterVolume * 100).rounded()))%")
+                .monospacedDigit()
+            TESlider(value: $audioEngine.masterVolume, label: "Master volume")
+                .accessibilityIdentifier("audio.master")
+        }
+        .editorPanel()
+    }
+
+    @ViewBuilder
+    private var midiSection: some View {
+        if let failure = midiEngine.startupFailure {
+            MIDIStartupWarning(failure: failure)
+        } else {
+            VStack(alignment: .leading, spacing: 12) {
+                PanelTitle("MIDI sources")
+                if midiEngine.connectedSources.isEmpty {
+                    EditorHelp("No MIDI sources connected. Connect a controller or pair a Bluetooth device under MIDI output.")
+                }
+                ForEach(midiEngine.connectedSources) { source in
+                    Label(source.name, systemImage: "pianokeys")
+                        .foregroundStyle(ThemeColors.setup.primaryText, ThemeColors.setup.success)
+                }
+                if let last = midiEngine.lastReceivedMessage {
+                    Divider()
+                    LabeledContent("Last message", value: last)
+                        .panelFont(.subheadline.monospacedDigit())
+                }
+            }
+            .editorPanel()
+        }
+
+        VStack(alignment: .leading, spacing: 12) {
+            PanelTitle("Stuck notes")
+            EditorHelp("Panic releases all notes. You can also assign a MIDI controller to it.")
+            Button {
+                midiEngine.panicAllNotesOff()
+                showToast("All notes off")
+            } label: {
+                Label("Panic", systemImage: "speaker.slash.fill").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(PanelButtonStyle(.panic))
+            .accessibilityIdentifier("settings.panic")
+            Divider()
+            if let cc = midiEngine.panicCC {
+                HStack {
+                    Text("CC \(cc)").panelFont(.body.monospacedDigit())
+                    Spacer()
+                    Button("Clear") {
+                        stopLearning()
+                        midiEngine.panicCC = nil
+                        midiEngine.panicCCSourceName = nil
+                        showToast("Panic mapping cleared")
+                    }
+                    .buttonStyle(PanelButtonStyle(.secondary))
+                }
+            }
+            learnButton(.panic) { cc, channel, source in
+                midiEngine.panicCC = cc
+                midiEngine.panicCCChannel = channel
+                midiEngine.panicCCSourceName = source
+            }
+        }
+        .editorPanel()
+    }
+
+    private var destinationPicker: some View {
+        var options: [(key: OutputChoice, value: String)] = [(.none, "None")]
+        if let name = midiEngine.offlineDestinationName {
+            options.append((.offline, "\(name) (offline)"))
+        }
+        options += midiEngine.availableDestinations.map { (.port($0.endpoint), $0.name) }
+        let selection = Binding<OutputChoice>(
+            get: {
+                if let port = midiEngine.selectedDestinationEndpoint { return .port(port) }
+                return midiEngine.offlineDestinationName == nil ? .none : .offline
+            },
+            set: { choice in
+                switch choice {
+                case .none: midiEngine.selectedDestinationEndpoint = nil
+                case .offline: break
+                case .port(let port):
+                    guard midiEngine.availableDestinations.contains(where: { $0.endpoint == port }) else { return }
+                    midiEngine.selectedDestinationEndpoint = port
+                }
+            }
+        )
+        return TEPicker(label: "Send to", selection: selection, orderedOptions: options)
+    }
+
+    @ViewBuilder
+    private var midiOutputSection: some View {
+        if let failure = midiEngine.startupFailure { MIDIStartupWarning(failure: failure) }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                PanelTitle("MIDI destination")
+                Spacer()
+                Button { midiEngine.refreshDestinations() } label: {
+                    Label("Scan", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(PanelButtonStyle())
+                .accessibilityLabel("Scan MIDI destinations")
+                .accessibilityIdentifier("output.scan")
+                .disabled(midiEngine.startupFailure != nil)
+            }
+            destinationPicker
+            if midiEngine.selectedDestinationEndpoint != nil {
+                TEPicker(label: "Output channel", selection: $midiEngine.externalMIDIChannel,
+                         orderedOptions: (1...16).map { ($0, "Channel \($0)") })
+                Divider()
+                TEToggle(label: "Tempo sync", isOn: $midiEngine.isExternalTempoSyncEnabled)
+                EditorHelp("Sends tap tempo when you choose a preset with a BPM. Helix uses CC 64 by default.")
+                if midiEngine.isExternalTempoSyncEnabled {
+                    TEPicker(label: "Tap tempo CC", selection: $midiEngine.tapTempoCC,
+                             orderedOptions: [64, 1, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120].map {
+                                ($0, $0 == 64 ? "CC 64 (Helix)" : "CC \($0)")
+                             })
+                }
+            } else if midiEngine.offlineDestinationName != nil && midiEngine.startupFailure == nil {
+                EditorHelp("Output is paused. Reconnect the saved device and scan again, or choose another destination.",
+                           color: ThemeColors.setup.accentInk)
+            } else if midiEngine.startupFailure == nil {
+                EditorHelp(midiEngine.availableDestinations.isEmpty
+                           ? "No destinations found. Connect a device below and scan again."
+                           : "Select a destination to set the output channel and tempo sync.")
+            }
+        }
+        .editorPanel()
+        VStack(alignment: .leading, spacing: 10) {
+            PanelTitle("Wireless MIDI")
+            TEToggle(label: "Network session", isOn: $midiEngine.isNetworkSessionEnabled)
+            EditorHelp("Allow devices on the same Wi-Fi network to send MIDI to this device.")
+            if midiEngine.isNetworkSessionEnabled {
+                LabeledContent("Session", value: midiEngine.networkSessionName)
+            }
+            Divider()
+            Button { showingBluetoothMIDI = true } label: {
+                Label("Pair Bluetooth device", systemImage: "antenna.radiowaves.left.and.right")
+            }
+            .buttonStyle(PanelButtonStyle())
+            .accessibilityIdentifier("output.bluetooth")
+        }
+        .editorPanel()
+    }
+
+    @ViewBuilder
     private var scaleFilterSection: some View {
-        TESettingsSection(title: "SCALE FILTER") {
-            VStack(spacing: 16) {
-                TEToggle(label: "ENABLED", isOn: $midiEngine.isScaleFilterEnabled)
-
-                if midiEngine.isScaleFilterEnabled {
-                    TESettingsRow(label: "CURRENT KEY") {
-                        Text("\(NoteName(rawValue: midiEngine.currentRootNote)?.displayName ?? "C") \(midiEngine.currentScaleType.rawValue.uppercased())")
-                            .font(TEFonts.mono(12, weight: .bold))
-                            .foregroundStyle(TEColors.orange)
-                    }
-                }
-
-                // ChordPad Controller (required - no "ANY" option)
-                chordPadSourcePicker
-
-                if midiEngine.chordPadSourceName != nil {
-                    // Chord Zone Channel
-                    SettingsPicker(
-                        label: "CHORD CH",
-                        selection: $midiEngine.chordZoneChannel,
-                        options: [(0, "ANY")] + (1...16).map { ($0, "CH \($0)") },
-                        displayValue: midiEngine.chordZoneChannel == 0 ? "ANY" : "CH \(midiEngine.chordZoneChannel)"
-                    )
-
-                    // Single Note Zone Channel
-                    SettingsPicker(
-                        label: "NOTE CH",
-                        selection: $midiEngine.singleNoteZoneChannel,
-                        options: [(0, "ANY")] + (1...16).map { ($0, "CH \($0)") },
-                        displayValue: midiEngine.singleNoteZoneChannel == 0 ? "ANY" : "CH \(midiEngine.singleNoteZoneChannel)"
-                    )
-
-                    // ChordPad Map button
-                    Button {
-                        showingChordMap = true
-                    } label: {
-                        HStack {
-                            Image(systemName: "pianokeys")
-                                .font(.system(size: 12, weight: .bold))
-                            Text("CHORD MAP")
-                                .font(TEFonts.mono(11, weight: .bold))
-                        }
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 44)
-                        .background(TEColors.orange)
-                        .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
-                    }
+        VStack(alignment: .leading, spacing: 10) {
+            PanelTitle("Scale")
+            TEToggle(label: "Scale filter", isOn: $midiEngine.isScaleFilterEnabled)
+                .accessibilityIdentifier("settings.scaleFilter")
+            if midiEngine.isScaleFilterEnabled {
+                let played = NoteName(rawValue: midiEngine.currentRootNote)?.musicalName ?? "C"
+                let scale = midiEngine.currentScaleType.rawValue
+                if midiEngine.currentTransposeSemitones != 0 {
+                    let sounding = NoteName(rawValue: midiEngine.currentChordRootNote)?.musicalName ?? "C"
+                    LabeledContent("Play in", value: "\(played) \(scale)")
+                    LabeledContent("Sounding key", value: "\(sounding) \(scale)")
                 } else {
-                    Text("Select a ChordPad source to show chord and single-note zone settings.")
-                        .font(TEFonts.mono(9, weight: .medium))
-                        .foregroundStyle(TEColors.midGray)
-                        .fixedSize(horizontal: false, vertical: true)
+                    LabeledContent("Current key", value: "\(played) \(scale)")
                 }
             }
         }
+        .editorPanel()
+        VStack(alignment: .leading, spacing: 10) {
+            PanelTitle("ChordPad")
+            midiSource("ChordPad source", selection: $midiEngine.chordPadSourceName)
+            if midiEngine.chordPadSourceName != nil {
+                EditorHelp("This source sends notes only to ChordPad and single note targets. Choose targets on each instrument’s MIDI tab.")
+                let channels = [(0, "Any channel")] + (1...16).map { ($0, "Channel \($0)") }
+                TEPicker(label: "Chord channel", selection: $midiEngine.chordZoneChannel, orderedOptions: channels)
+                TEPicker(label: "Single note channel", selection: $midiEngine.singleNoteZoneChannel, orderedOptions: channels)
+                Button { showingChordMap = true } label: {
+                    Label("Edit chord map", systemImage: "pianokeys").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(PanelButtonStyle(.primary))
+                .accessibilityIdentifier("settings.map")
+            } else {
+                EditorHelp("Select a source to map chord triggers and single notes.")
+            }
+        }
+        .editorPanel()
     }
-    
-    // MARK: - Global Expression Section
-    
-    private var globalExpressionSection: some View {
-        TESettingsSection(title: "GLOBAL EXPRESSION") {
-            VStack(spacing: 16) {
-                // Source picker (shared for all legacy axes)
-                globalExpressionSourcePicker
 
-                if midiEngine.globalExpressionSourceName != nil {
-                    TEToggle(label: "AFFECT CHORD SOUNDS", isOn: $midiEngine.legacyExpressionAffectChordTargets)
+    /// Show saved offline sources by name so that disconnecting a cable doesn't read as “None”.
+    private func midiSource(_ label: String, selection: Binding<String?>, fallback: String = "None") -> some View {
+        let names = Set(midiEngine.connectedSources.map(\.name))
+        var choices: [(key: String?, value: String)] = [(nil, fallback)]
+        choices += names.sorted().map { ($0, $0) }
+        if let saved = selection.wrappedValue, !names.contains(saved) {
+            choices.append((saved, "\(saved) (offline)"))
+        }
+        let current = choices.first { $0.key == selection.wrappedValue }?.value ?? fallback
+        return TEPicker(label: label, selection: selection, options: choices, displayValue: current,
+                        valueColor: selection.wrappedValue.map { names.contains($0) ? ThemeColors.setup.primaryText : ThemeColors.setup.accentInk } ?? ThemeColors.setup.secondaryText)
+    }
 
-                    // Axis 1 (e.g., joystick Y / up-down)
-                    Text("AXIS 1")
-                        .font(TEFonts.mono(10, weight: .bold))
-                        .foregroundStyle(TEColors.midGray)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+    @ViewBuilder
+    private func learnButton(_ target: LearnTarget, apply: @escaping (Int, Int, String?) -> Void) -> some View {
+        let listening = learning == target
+        Button(listening ? "Stop listening" : "Learn MIDI CC") {
+            stopLearning()
+            guard !listening else { return }
+            learning = target
+            midiEngine.isCCLearningMode = true
+            midiEngine.onCCLearn = { cc, channel, source in
+                guard learning == target else { return }
+                apply(cc, channel, source)
+                stopLearning()
+                showToast("Learned CC \(cc) on channel \(channel)")
+            }
+        }
+        .buttonStyle(PanelButtonStyle(listening ? .lit : .secondary))
+        .accessibilityIdentifier("settings.learn")
+        .disabled(midiEngine.startupFailure != nil)
+        if listening { EditorHelp("Move a MIDI control…", color: ThemeColors.setup.accentInk) }
+    }
 
-                    TEToggle(label: "ENABLED", isOn: $midiEngine.globalExpressionEnabled)
+    private func stopLearning() {
+        guard learning != nil else { return }
+        midiEngine.onCCLearn = nil
+        midiEngine.isCCLearningMode = false
+        learning = nil
+    }
 
-                    HStack(spacing: 12) {
-                        SettingsPicker(
-                            label: "INPUT CC",
-                            selection: $midiEngine.globalExpressionInputCC,
-                            options: commonCCOptions,
-                            displayValue: ccDisplayName(midiEngine.globalExpressionInputCC)
-                        )
 
-                        ccLearnButton(isLearning: $isLearningAxis1Input) { cc, channel, sourceName in
-                            midiEngine.globalExpressionInputCC = cc
-                            midiEngine.globalExpressionInputChannel = channel
-                            if midiEngine.globalExpressionSourceName == nil, let source = sourceName {
-                                midiEngine.globalExpressionSourceName = source
-                            }
-                        }
-                    }
+    // MARK: - Expression
 
-                    SettingsPicker(
-                        label: "OUTPUT CC",
-                        selection: $midiEngine.globalExpressionOutputCC,
-                        options: commonCCOptions,
-                        displayValue: ccDisplayName(midiEngine.globalExpressionOutputCC)
-                    )
-
-                    // Ramp slider for smooth transitions
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("RAMP: \(String(format: "%.1f", midiEngine.globalExpressionRampTime))s")
-                            .font(TEFonts.mono(10, weight: .medium))
-                            .foregroundStyle(TEColors.lightGray)
-                        Slider(value: $midiEngine.globalExpressionRampTime, in: 0...2.0, step: 0.1)
-                            .tint(TEColors.black)
-                    }
-
-                    Divider()
-
-                    // Axis 2
-                    Text("AXIS 2")
-                        .font(TEFonts.mono(10, weight: .bold))
-                        .foregroundStyle(TEColors.midGray)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                    TEToggle(label: "ENABLED", isOn: $midiEngine.globalExpression2Enabled)
-
-                    HStack(spacing: 12) {
-                        SettingsPicker(
-                            label: "INPUT CC",
-                            selection: $midiEngine.globalExpression2InputCC,
-                            options: commonCCOptions,
-                            displayValue: ccDisplayName(midiEngine.globalExpression2InputCC)
-                        )
-
-                        ccLearnButton(isLearning: $isLearningAxis2Input) { cc, channel, sourceName in
-                            midiEngine.globalExpression2InputCC = cc
-                            midiEngine.globalExpression2InputChannel = channel
-                            if midiEngine.globalExpressionSourceName == nil, let source = sourceName {
-                                midiEngine.globalExpressionSourceName = source
-                            }
-                        }
-                    }
-
-                    SettingsPicker(
-                        label: "OUTPUT CC",
-                        selection: $midiEngine.globalExpression2OutputCC,
-                        options: commonCCOptions,
-                        displayValue: ccDisplayName(midiEngine.globalExpression2OutputCC)
-                    )
-
-                    TEToggle(label: "INVERT (127→0)", isOn: $midiEngine.globalExpression2Invert)
-
-                    // Ramp slider for smooth transitions
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("RAMP: \(String(format: "%.1f", midiEngine.globalExpression2RampTime))s")
-                            .font(TEFonts.mono(10, weight: .medium))
-                            .foregroundStyle(TEColors.lightGray)
-                        Slider(value: $midiEngine.globalExpression2RampTime, in: 0...2.0, step: 0.1)
-                            .tint(TEColors.black)
-                    }
-
-                    Divider()
-
-                    // Axis 3 (with pitch bend option)
-                    Text("AXIS 3")
-                        .font(TEFonts.mono(10, weight: .bold))
-                        .foregroundStyle(TEColors.midGray)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                    TEToggle(label: "ENABLED", isOn: $midiEngine.globalExpression3Enabled)
-
-                    HStack(spacing: 12) {
-                        SettingsPicker(
-                            label: "INPUT CC",
-                            selection: $midiEngine.globalExpression3InputCC,
-                            options: commonCCOptions,
-                            displayValue: ccDisplayName(midiEngine.globalExpression3InputCC)
-                        )
-
-                        ccLearnButton(isLearning: $isLearningAxis3Input) { cc, channel, sourceName in
-                            midiEngine.globalExpression3InputCC = cc
-                            midiEngine.globalExpression3InputChannel = channel
-                            if midiEngine.globalExpressionSourceName == nil, let source = sourceName {
-                                midiEngine.globalExpressionSourceName = source
-                            }
-                        }
-                    }
-
-                    TEToggle(label: "OUTPUT AS PITCH BEND", isOn: $midiEngine.globalExpression3OutputPitchBend)
-
-                    if midiEngine.globalExpression3OutputPitchBend {
-                        TEToggle(label: "BEND DOWN (VIBRATO)", isOn: $midiEngine.globalExpression3PitchBendDown)
-                    } else {
-                        SettingsPicker(
-                            label: "OUTPUT CC",
-                            selection: $midiEngine.globalExpression3OutputCC,
-                            options: commonCCOptions,
-                            displayValue: ccDisplayName(midiEngine.globalExpression3OutputCC)
-                        )
-                    }
-
-                    // Scale slider - "RANGE" for pitch bend, "SCALE" for CC
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("\(midiEngine.globalExpression3OutputPitchBend ? "RANGE" : "SCALE"): \(Int(midiEngine.globalExpression3Scale * 100))%")
-                            .font(TEFonts.mono(10, weight: .medium))
-                            .foregroundStyle(TEColors.lightGray)
-                        Slider(value: $midiEngine.globalExpression3Scale, in: 0.05...1.0, step: 0.05)
-                            .tint(TEColors.black)
-                    }
-
-                    Divider()
-
-                    // Axis 4
-                    Text("AXIS 4")
-                        .font(TEFonts.mono(10, weight: .bold))
-                        .foregroundStyle(TEColors.midGray)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                    TEToggle(label: "ENABLED", isOn: $midiEngine.globalExpression4Enabled)
-
-                    HStack(spacing: 12) {
-                        SettingsPicker(
-                            label: "INPUT CC",
-                            selection: $midiEngine.globalExpression4InputCC,
-                            options: commonCCOptions,
-                            displayValue: ccDisplayName(midiEngine.globalExpression4InputCC)
-                        )
-
-                        ccLearnButton(isLearning: $isLearningAxis4Input) { cc, channel, sourceName in
-                            midiEngine.globalExpression4InputCC = cc
-                            midiEngine.globalExpression4InputChannel = channel
-                            if midiEngine.globalExpressionSourceName == nil, let source = sourceName {
-                                midiEngine.globalExpressionSourceName = source
-                            }
-                        }
-                    }
-
-                    TEToggle(label: "OUTPUT AS PITCH BEND", isOn: $midiEngine.globalExpression4OutputPitchBend)
-
-                    if midiEngine.globalExpression4OutputPitchBend {
-                        TEToggle(label: "BEND DOWN (VIBRATO)", isOn: $midiEngine.globalExpression4PitchBendDown)
-                    } else {
-                        SettingsPicker(
-                            label: "OUTPUT CC",
-                            selection: $midiEngine.globalExpression4OutputCC,
-                            options: commonCCOptions,
-                            displayValue: ccDisplayName(midiEngine.globalExpression4OutputCC)
-                        )
-                    }
-
-                    // Scale slider - "RANGE" for pitch bend, "SCALE" for CC
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("\(midiEngine.globalExpression4OutputPitchBend ? "RANGE" : "SCALE"): \(Int(midiEngine.globalExpression4Scale * 100))%")
-                            .font(TEFonts.mono(10, weight: .medium))
-                            .foregroundStyle(TEColors.lightGray)
-                        Slider(value: $midiEngine.globalExpression4Scale, in: 0.05...1.0, step: 0.05)
-                            .tint(TEColors.black)
-                    }
-
-                    Divider()
-
-                    // Dynamic Expression Axes
-                    ForEach(midiEngine.expressionAxes.indices, id: \.self) { index in
-                        let axisNumber = 5 + index
-                        ExpressionAxisRow(axis: midiEngine.expressionAxes[index], midiEngine: midiEngine, commonCCOptions: commonCCOptions, ccDisplayName: ccDisplayName, axisNumber: axisNumber, showToast: showToast)
-                    }
-
+    @ViewBuilder
+    private var expressionSection: some View {
+        if let failure = midiEngine.startupFailure { MIDIStartupWarning(failure: failure) }
+        VStack(alignment: .leading, spacing: 10) {
+            PanelTitle("Global expression")
+            midiSource("Expression source", selection: $midiEngine.globalExpressionSourceName)
+                .onChange(of: midiEngine.globalExpressionSourceName) { stopLearning() }
+            if midiEngine.globalExpressionSourceName != nil {
+                TEToggle(label: "Apply axes 1–4 to chord sounds", isOn: $midiEngine.legacyExpressionAffectChordTargets)
+            } else {
+                EditorHelp("Select a controller to set up expression axes.")
+            }
+        }
+        .editorPanel()
+        if midiEngine.globalExpressionSourceName != nil {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    PanelTitle("Expression axes")
+                    Spacer()
                     if midiEngine.expressionAxes.count < midiEngine.maxExpressionAxes {
                         Button {
                             midiEngine.addExpressionAxis()
-                        } label: {
-                            HStack {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 10, weight: .bold))
-                                Text("ADD ADDITIONAL EXPRESSION")
-                                    .font(TEFonts.mono(10, weight: .bold))
-                                Spacer()
-                            }
-                            .foregroundStyle(TEColors.midGray)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
+                            selectedAxis = 4 + midiEngine.expressionAxes.count
+                        } label: { Label("Add axis", systemImage: "plus") }
+                        .buttonStyle(PanelButtonStyle())
+                        .accessibilityIdentifier("expression.add")
                     }
-                } else {
-                    Text("Select an expression source to show axis mappings.")
-                        .font(TEFonts.mono(9, weight: .medium))
-                        .foregroundStyle(TEColors.midGray)
-                        .fixedSize(horizontal: false, vertical: true)
+                }
+                EditorTabs(selection: $selectedAxis, pages: Array(1...(midiEngine.expressionAxes.count + 4))) { "\($0)" }
+                    .accessibilityLabel("Expression axes")
+                PanelTitle("Axis \(selectedAxis)")
+                switch selectedAxis {
+                case 1:
+                    axisInput(enabled: $midiEngine.globalExpressionEnabled, cc: $midiEngine.globalExpressionInputCC,
+                              channel: $midiEngine.globalExpressionInputChannel)
+                    ccPicker("Output CC", selection: $midiEngine.globalExpressionOutputCC)
+                    ramp($midiEngine.globalExpressionRampTime)
+                case 2:
+                    axisInput(enabled: $midiEngine.globalExpression2Enabled, cc: $midiEngine.globalExpression2InputCC,
+                              channel: $midiEngine.globalExpression2InputChannel)
+                    ccPicker("Output CC", selection: $midiEngine.globalExpression2OutputCC)
+                    TEToggle(label: "Invert (127 to 0)", isOn: $midiEngine.globalExpression2Invert)
+                    ramp($midiEngine.globalExpression2RampTime)
+                case 3:
+                    axisInput(enabled: $midiEngine.globalExpression3Enabled, cc: $midiEngine.globalExpression3InputCC,
+                              channel: $midiEngine.globalExpression3InputChannel)
+                    pitchOutput(bend: $midiEngine.globalExpression3OutputPitchBend,
+                                down: $midiEngine.globalExpression3PitchBendDown,
+                                output: $midiEngine.globalExpression3OutputCC, scale: $midiEngine.globalExpression3Scale)
+                case 4:
+                    axisInput(enabled: $midiEngine.globalExpression4Enabled, cc: $midiEngine.globalExpression4InputCC,
+                              channel: $midiEngine.globalExpression4InputChannel)
+                    pitchOutput(bend: $midiEngine.globalExpression4OutputPitchBend,
+                                down: $midiEngine.globalExpression4PitchBendDown,
+                                output: $midiEngine.globalExpression4OutputCC, scale: $midiEngine.globalExpression4Scale)
+                default:
+                    if let axis = midiEngine.expressionAxes[safe: selectedAxis - 5] { additionalAxis(axis) }
                 }
             }
+            .editorPanel()
         }
     }
-    
+
     @ViewBuilder
-    private func ccLearnButton(isLearning: Binding<Bool>, onLearn: @escaping (Int, Int, String?) -> Void) -> some View {
-        Button {
-            if isLearning.wrappedValue {
-                // Cancel learning
-                isLearning.wrappedValue = false
-                midiEngine.isCCLearningMode = false
-                midiEngine.onCCLearn = nil
-            } else {
-                // Start learning
-                isLearning.wrappedValue = true
-                midiEngine.isCCLearningMode = true
-                midiEngine.onCCLearn = { cc, channel, sourceName in
-                    onLearn(cc, channel, sourceName)
-                    isLearning.wrappedValue = false
-                    midiEngine.isCCLearningMode = false
-                    midiEngine.onCCLearn = nil
-                    showToast("LEARNED CC\(cc) CH\(channel)")
+    private func axisInput(enabled: Binding<Bool>, cc: Binding<Int>, channel: Binding<Int>) -> some View {
+        TEToggle(label: "Enabled", isOn: enabled)
+        HStack {
+            ccPicker("Input CC", selection: cc)
+            learnButton(.axis(selectedAxis)) { number, input, source in
+                cc.wrappedValue = number
+                channel.wrappedValue = input
+                if midiEngine.globalExpressionSourceName == nil, let source {
+                    midiEngine.globalExpressionSourceName = source
                 }
             }
-        } label: {
-            Text(isLearning.wrappedValue ? "CANCEL" : "LEARN")
-                .font(TEFonts.mono(10, weight: .bold))
-                .foregroundStyle(isLearning.wrappedValue ? .white : TEColors.orange)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(isLearning.wrappedValue ? TEColors.orange : Color.clear)
-                .overlay(
-                    Rectangle()
-                        .strokeBorder(TEColors.orange, lineWidth: 2)
-                )
         }
     }
-    
-    private var commonCCOptions: [(Int, String)] {
-        [
-            (1, "CC1 - MODULATION"),
-            (2, "CC2 - BREATH"),
-            (7, "CC7 - VOLUME"),
-            (11, "CC11 - EXPRESSION"),
-            (64, "CC64 - SUSTAIN"),
-            (74, "CC74 - FILTER"),
-        ]
-    }
-    
-    private func ccDisplayName(_ cc: Int) -> String {
-        switch cc {
-        case 1: return "CC1 MOD"
-        case 2: return "CC2 BREATH"
-        case 7: return "CC7 VOL"
-        case 11: return "CC11 EXPR"
-        case 64: return "CC64 SUST"
-        case 74: return "CC74 FILT"
-        default: return "CC\(cc)"
+
+    @ViewBuilder
+    private func pitchOutput(bend: Binding<Bool>, down: Binding<Bool>, output: Binding<Int>, scale: Binding<Double>) -> some View {
+        TEToggle(label: "Output as pitch bend", isOn: bend)
+            .accessibilityIdentifier("expression.pitch")
+        if bend.wrappedValue {
+            TEToggle(label: "Bend down (vibrato)", isOn: down)
+        } else {
+            ccPicker("Output CC", selection: output)
         }
+        let label = bend.wrappedValue ? "Bend range" : "Scale"
+        LabeledContent(label, value: scale.wrappedValue.formatted(.percent.precision(.fractionLength(0))))
+            .monospacedDigit()
+        Slider(value: scale, in: 0.05...1, step: 0.05)
+            .accessibilityLabel(label)
+            .frame(minHeight: 44)
     }
-    
-    private var globalExpressionSourcePicker: some View {
-        let connectedNames = Set(midiEngine.connectedSources.map { $0.name })
-        let isOffline = midiEngine.globalExpressionSourceName != nil && !connectedNames.contains(midiEngine.globalExpressionSourceName!)
-        
-        var options: [(key: String?, value: String)] = [(nil, "NONE (DISABLED)")]
-        options += midiEngine.connectedSources.map { ($0.name as String?, $0.name.uppercased()) }
-        if let savedSource = midiEngine.globalExpressionSourceName, isOffline {
-            options.append((savedSource, "\(savedSource.uppercased()) (OFFLINE)"))
-        }
-        
-        let displayValue: String = {
-            guard let sourceName = midiEngine.globalExpressionSourceName else { return "NONE" }
-            return isOffline ? "\(sourceName.uppercased()) (OFFLINE)" : sourceName.uppercased()
-        }()
-        
-        return SettingsPicker(
-            label: "SOURCE",
-            selection: $midiEngine.globalExpressionSourceName,
-            options: options,
-            displayValue: displayValue,
-            valueColor: midiEngine.globalExpressionSourceName == nil ? TEColors.midGray : (isOffline ? TEColors.orange : TEColors.black)
+
+    @ViewBuilder
+    private func ramp(_ value: Binding<Double>) -> some View {
+        LabeledContent("Ramp time", value: String(format: "%.1f s", value.wrappedValue))
+            .monospacedDigit()
+        Slider(value: value, in: 0...2, step: 0.1)
+            .accessibilityLabel("Ramp time")
+            .accessibilityValue(String(format: "%.1f seconds", value.wrappedValue))
+            .frame(minHeight: 44)
+    }
+
+    private func ccPicker(_ label: String, selection: Binding<Int>) -> some View {
+        let options = [(1, "CC 1 · Modulation"), (2, "CC 2 · Breath"), (7, "CC 7 · Volume"),
+                       (11, "CC 11 · Expression"), (64, "CC 64 · Sustain"), (74, "CC 74 · Filter")]
+        let current = options.first { $0.0 == selection.wrappedValue }?.1 ?? "CC \(selection.wrappedValue)"
+        return TEPicker(label: label, selection: selection, options: options, displayValue: current)
+    }
+
+    @ViewBuilder
+    private func additionalAxis(_ axis: ExpressionAxisMapping) -> some View {
+        // Resolve the live axis by ID on every read and write. Removing another row can move it.
+        let binding = Binding(
+            get: { midiEngine.expressionAxes.first { $0.id == axis.id } ?? axis },
+            set: { midiEngine.updateExpressionAxis($0) }
         )
+        TEToggle(label: "Enabled", isOn: binding.enabled)
+        midiSource("Source", selection: binding.sourceName, fallback: "Global source")
+        HStack {
+            ccPicker("Input CC", selection: binding.inputCC)
+            learnButton(.axis(selectedAxis)) { number, channel, source in
+                var updated = binding.wrappedValue
+                updated.inputCC = number
+                updated.inputChannel = channel
+                if let source { updated.sourceName = source }
+                binding.wrappedValue = updated
+            }
+        }
+        pitchOutput(bend: binding.outputAsPitchBend, down: binding.pitchBendDown,
+                    output: binding.outputCC, scale: binding.scale)
+        TEToggle(label: "Apply to chord sounds", isOn: binding.affectChordTargets)
+        Button { axisToRemove = axis } label: { Label("Remove axis", systemImage: "trash") }
+            .buttonStyle(PanelButtonStyle(.destructive))
+            .accessibilityIdentifier("expression.remove")
     }
-    
-    // MARK: - Plugins Section
-    
+
+    // MARK: - Device
+
     private var pluginsSection: some View {
-        TESettingsSection(title: "PLUGINS") {
-            VStack(spacing: 16) {
-                TESettingsRow(label: "INSTRUMENTS") {
-                    Text("\(pluginManager.availableInstruments.count)")
-                        .font(TEFonts.mono(12, weight: .bold))
-                        .foregroundStyle(TEColors.black)
-                }
-                
-                TESettingsRow(label: "EFFECTS") {
-                    Text("\(pluginManager.availableEffects.count)")
-                        .font(TEFonts.mono(12, weight: .bold))
-                        .foregroundStyle(TEColors.black)
-                }
-                
-                Button {
-                    pluginManager.scanForPlugins()
-                } label: {
-                    HStack {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 12, weight: .bold))
-                        Text("RESCAN")
-                            .font(TEFonts.mono(11, weight: .bold))
-                    }
-                    .foregroundStyle(TEColors.black)
+        VStack(alignment: .leading, spacing: 16) {
+            PanelTitle("Installed plugins")
+            LabeledContent("Instruments", value: "\(pluginManager.availableInstruments.count)")
+            LabeledContent("Effects", value: "\(pluginManager.availableEffects.count)")
+            Divider()
+            EditorHelp("If an AUv3 plugin is missing, open its app once, then scan again.")
+            Button { pluginManager.scanForPlugins() } label: {
+                Label(pluginManager.isScanning ? "Scanning…" : "Rescan plugins", systemImage: "arrow.clockwise")
                     .frame(maxWidth: .infinity)
-                    .frame(height: 40)
-                    .background(
-                        Rectangle()
-                            .strokeBorder(TEColors.black, lineWidth: 2)
-                    )
-                }
             }
+            .buttonStyle(PanelButtonStyle())
+            .accessibilityIdentifier("plugins.rescan")
+            .disabled(pluginManager.isScanning)
         }
+        .editorPanel()
     }
-    
-    // MARK: - Appearance Section
 
-    private var appearanceSection: some View {
-        TESettingsSection(title: "APPEARANCE") {
-            VStack(spacing: 16) {
-                HStack {
-                    Text("THEME")
-                        .font(TEFonts.mono(10, weight: .medium))
-                        .foregroundStyle(TEColors.midGray)
-
-                    Spacer()
-
-                    HStack(spacing: 0) {
-                        ForEach(AppAppearance.allCases, id: \.self) { appearance in
-                            Button {
-                                appearanceManager.currentAppearance = appearance
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Image(systemName: appearance.icon)
-                                        .font(.system(size: 10, weight: .bold))
-                                    Text(appearance.displayName)
-                                        .font(TEFonts.mono(9, weight: .bold))
-                                }
-                                .foregroundStyle(appearanceManager.currentAppearance == appearance ? .white : TEColors.black)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 8)
-                                .background(appearanceManager.currentAppearance == appearance ? TEColors.orange : TEColors.cream)
-                            }
-                        }
-                    }
-                    .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
-                }
-
-                Rectangle()
-                    .fill(TEColors.lightGray)
-                    .frame(height: 1)
-
-                // Orientation Lock
-                VStack(spacing: 12) {
-                    TEToggle(label: "LOCK ORIENTATION", isOn: $appearanceManager.isOrientationLocked)
-
-                    if appearanceManager.isOrientationLocked {
+    private var screenSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            PanelTitle("Screen orientation")
+            TEToggle(label: "Lock orientation", isOn: $orientationManager.isOrientationLocked)
+                .accessibilityIdentifier("settings.orientation")
+            if orientationManager.isOrientationLocked {
+                ForEach(LockedOrientation.allCases, id: \.self) { orientation in
+                    let chosen = orientation == orientationManager.lockedOrientation
+                    Button { orientationManager.lockedOrientation = orientation } label: {
                         HStack {
-                            Text("LOCK TO")
-                                .font(TEFonts.mono(10, weight: .medium))
-                                .foregroundStyle(TEColors.midGray)
-
+                            Label(orientation.rawValue, systemImage: orientation.icon)
                             Spacer()
-
-                            HStack(spacing: 0) {
-                                ForEach(LockedOrientation.allCases, id: \.self) { orientation in
-                                    Button {
-                                        appearanceManager.lockedOrientation = orientation
-                                    } label: {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: orientation.icon)
-                                                .font(.system(size: 10, weight: .bold))
-                                            Text(orientation.displayName)
-                                                .font(TEFonts.mono(9, weight: .bold))
-                                        }
-                                        .foregroundStyle(appearanceManager.lockedOrientation == orientation ? .white : TEColors.black)
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 8)
-                                        .background(appearanceManager.lockedOrientation == orientation ? TEColors.orange : TEColors.cream)
-                                    }
-                                }
-                            }
-                            .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
+                            if chosen { Image(systemName: "checkmark") }
                         }
                     }
+                    .buttonStyle(PanelButtonStyle(chosen ? .primary : .secondary))
+                    .accessibilityAddTraits(chosen ? .isSelected : [])
+                    .accessibilityIdentifier("screen.\(orientation.rawValue)")
                 }
+                if orientationManager.lockUnavailable {
+                    EditorHelp("Your preference is saved. This window can’t rotate right now. Try opening Keyframe full screen.", color: ThemeColors.setup.accentInk)
+                        .accessibilityIdentifier("screen.lockUnavailable")
+                }
+            } else {
+                EditorHelp("The screen follows the device when you rotate it.")
             }
         }
+        .editorPanel()
     }
-
-    // MARK: - Session Section
-
-    private var sessionSection: some View {
-        TESettingsSection(title: "SESSION") {
-            VStack(spacing: 16) {
-                TESettingsRow(label: "CURRENT") {
-                    Text(sessionStore.currentSession.name.uppercased())
-                        .font(TEFonts.mono(12, weight: .bold))
-                        .foregroundStyle(TEColors.black)
-                }
-
-                TESettingsRow(label: "PRESETS") {
-                    Text("\(sessionStore.currentSession.songs.count)")
-                        .font(TEFonts.mono(12, weight: .bold))
-                        .foregroundStyle(TEColors.black)
-                }
-
-                TESettingsRow(label: "CHANNELS") {
-                    Text("\(sessionStore.currentSession.channels.count)")
-                        .font(TEFonts.mono(12, weight: .bold))
-                        .foregroundStyle(TEColors.black)
-                }
-
-                // Save button (updates existing saved session or prompts for new name)
-                Button {
-                    if sessionStore.updateSavedSession() {
-                        showToast("SESSION SAVED")
-                    } else {
-                        showingSaveAs = true
-                    }
-                } label: {
-                    Text("SAVE")
-                        .font(TEFonts.mono(11, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 44)
-                        .background(TEColors.orange)
-                        .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
-                }
-
-                HStack(spacing: 12) {
-                    Button {
-                        showingSaveAs = true
-                    } label: {
-                        Text("SAVE AS")
-                            .font(TEFonts.mono(11, weight: .bold))
-                            .foregroundStyle(TEColors.black)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 40)
-                            .background(
-                                Rectangle()
-                                    .strokeBorder(TEColors.black, lineWidth: 2)
-                            )
-                    }
-
-                    Button {
-                        showingSessionList = true
-                    } label: {
-                        Text("LOAD")
-                            .font(TEFonts.mono(11, weight: .bold))
-                            .foregroundStyle(TEColors.black)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 40)
-                            .background(
-                                Rectangle()
-                                    .strokeBorder(TEColors.black, lineWidth: 2)
-                            )
-                    }
-                    .disabled(sessionStore.savedSessions.isEmpty)
-                    .opacity(sessionStore.savedSessions.isEmpty ? 0.5 : 1)
-                }
-
-                HStack(spacing: 12) {
-                    Button {
-                        showingResetChannelsConfirmation = true
-                    } label: {
-                        Text("RESET CHANNELS")
-                            .font(TEFonts.mono(11, weight: .bold))
-                            .foregroundStyle(TEColors.red)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 40)
-                            .background(
-                                Rectangle()
-                                    .strokeBorder(TEColors.red, lineWidth: 2)
-                            )
-                    }
-
-                    Button {
-                        showingResetPresetsConfirmation = true
-                    } label: {
-                        Text("RESET PRESETS")
-                            .font(TEFonts.mono(11, weight: .bold))
-                            .foregroundStyle(TEColors.red)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 40)
-                            .background(
-                                Rectangle()
-                                    .strokeBorder(TEColors.red, lineWidth: 2)
-                            )
-                    }
-                }
-            }
-        }
-    }
-    
-    // MARK: - About Section
 
     private var aboutSection: some View {
-        TESettingsSection(title: "ABOUT") {
-            VStack(spacing: 8) {
-                TESettingsRow(label: "VERSION") {
-                    Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
-                        .font(TEFonts.mono(12, weight: .bold))
-                        .foregroundStyle(TEColors.black)
-                }
-
-                Text("KEYFRAME PERFORMANCE ENGINE")
-                    .font(TEFonts.mono(9, weight: .medium))
-                    .foregroundStyle(TEColors.midGray)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
+        VStack(alignment: .leading, spacing: 18) {
+            KeyframeWordmark().padding(22)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .stagePanel()
+            LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")
+            LabeledContent("Build", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "")
         }
+        .editorPanel()
     }
 
     // MARK: - Reset Functions
@@ -1139,601 +782,140 @@ struct PerformanceSettingsView: View {
         dismiss()
     }
 
+    /// An explicit Save is only confirmed after both the working file and the
+    /// named copy have been written. Neither operation blocks the main queue.
+    private func confirmAfterSaving(_ message: String) {
+        let request = UUID()
+        let sessionID = sessionStore.currentSession.id
+        pendingConfirmation = request
+        toast = nil
+        sessionStore.writePendingSave()
+        sessionStore.afterPendingWrites {
+            guard pendingConfirmation == request, sessionStore.currentSession.id == sessionID else { return }
+            pendingConfirmation = nil
+            if sessionStore.currentSaveFailed {
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+                UIAccessibility.post(notification: .announcement, argument: "Couldn’t save changes. Tap Save to try again.")
+            } else if sessionStore.savedSessions.contains(where: { $0.id == sessionID }) {
+                showToast(message)
+            }
+        }
+    }
+
     private func showToast(_ message: String) {
-        // Haptic feedback
-        let generator = UINotificationFeedbackGenerator()
-        generator.notificationOccurred(.success)
-
-        withAnimation {
-            toastMessage = message
-        }
-
-        // Auto-dismiss after 2 seconds
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-            withAnimation {
-                if toastMessage == message {
-                    toastMessage = nil
-                }
-            }
-        }
-    }
-
-    // MARK: - Helpers
-
-    private func chordPadSourceLabel(isOffline: Bool) -> String {
-        guard let sourceName = midiEngine.chordPadSourceName else {
-            return "NONE"
-        }
-        if isOffline {
-            return "\(sourceName.uppercased()) (OFFLINE)"
-        }
-        return sourceName.uppercased()
-    }
-    
-    /// ChordPad source picker with offline device handling
-    private var chordPadSourcePicker: some View {
-        let connectedNames = Set(midiEngine.connectedSources.map { $0.name })
-        let isOffline = midiEngine.chordPadSourceName != nil && !connectedNames.contains(midiEngine.chordPadSourceName!)
-        
-        // Build options list
-        var options: [(key: String?, value: String)] = [(nil, "NONE (DISABLED)")]
-        options += midiEngine.connectedSources.map { ($0.name as String?, $0.name.uppercased()) }
-        // Show saved offline source as an option to keep it selected
-        if let savedSource = midiEngine.chordPadSourceName, isOffline {
-            options.append((savedSource, "\(savedSource.uppercased()) (OFFLINE)"))
-        }
-        
-        return SettingsPicker(
-            label: "CHORDPAD",
-            selection: $midiEngine.chordPadSourceName,
-            options: options,
-            displayValue: chordPadSourceLabel(isOffline: isOffline),
-            valueColor: midiEngine.chordPadSourceName == nil ? TEColors.midGray : (isOffline ? TEColors.orange : TEColors.black)
-        )
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        toast = Notice(text: message)
     }
 }
 
-// MARK: - TE Settings Section
 
-struct TESettingsSection<Content: View>: View {
-    let title: String
-    @ViewBuilder let content: Content
-    
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(title)
-                .font(TEFonts.mono(10, weight: .bold))
-                .foregroundStyle(TEColors.midGray)
-                .tracking(2)
-            
-            VStack(spacing: 0) {
-                content
-            }
-            .padding(16)
-            .background(
-                Rectangle()
-                    .strokeBorder(TEColors.black, lineWidth: 2)
-                    .background(TEColors.warmWhite)
-            )
-        }
-    }
-}
+// MARK: - Named sessions
 
-// MARK: - TE Settings Row
-
-struct TESettingsRow<Content: View>: View {
-    let label: String
-    @ViewBuilder let content: Content
-    
-    var body: some View {
-        HStack {
-            Text(label)
-                .font(TEFonts.mono(10, weight: .medium))
-                .foregroundStyle(TEColors.midGray)
-            
-            Spacer()
-            
-            content
-        }
-    }
-}
-
-// MARK: - Toast View
-
-struct ToastView: View {
-    let message: String
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 16, weight: .bold))
-                .foregroundStyle(TEColors.green)
-
-            Text(message)
-                .font(TEFonts.mono(12, weight: .bold))
-                .foregroundStyle(.white)
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 14)
-        .background(
-            Capsule()
-                .fill(TEColors.black)
-        )
-        .shadow(color: .black.opacity(0.2), radius: 8, x: 0, y: 4)
-    }
-}
-
-// MARK: - Session List View
-
-struct SessionListView: View {
+private struct SessionListView: View {
     @Environment(\.dismiss) private var dismiss
-    let sessions: [Session]
+    @State private var store = SessionStore.shared
+    @State private var deleting: Session?
     let onLoad: (Session) -> Void
-    let onDelete: (Session) -> Void
 
     var body: some View {
-        ZStack {
-            TEColors.cream.ignoresSafeArea()
-
-            VStack(spacing: 0) {
-                // Header
-                HStack {
-                    Text("SAVED SESSIONS")
-                        .font(TEFonts.display(16, weight: .black))
-                        .foregroundStyle(TEColors.black)
-                        .tracking(2)
-
-                    Spacer()
-
-                    Button {
-                        dismiss()
-                    } label: {
-                        Text("CLOSE")
-                            .font(TEFonts.mono(11, weight: .bold))
-                            .foregroundStyle(TEColors.darkGray)
-                    }
-                }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 16)
-                .background(TEColors.warmWhite)
-
-                Rectangle()
-                    .fill(TEColors.black)
-                    .frame(height: 2)
-
-                if sessions.isEmpty {
-                    Spacer()
-                    VStack(spacing: 12) {
-                        Image(systemName: "folder")
-                            .font(.system(size: 40, weight: .light))
-                            .foregroundStyle(TEColors.midGray)
-                        Text("NO SAVED SESSIONS")
-                            .font(TEFonts.mono(12, weight: .bold))
-                            .foregroundStyle(TEColors.midGray)
-                        Text("Use 'Save As' to save your current session")
-                            .font(TEFonts.mono(10, weight: .medium))
-                            .foregroundStyle(TEColors.midGray)
-                    }
-                    Spacer()
-                } else {
-                    ScrollView {
-                        VStack(spacing: 12) {
-                            ForEach(sessions) { session in
-                                SessionRow(
-                                    session: session,
-                                    onLoad: { onLoad(session) },
-                                    onDelete: { onDelete(session) }
-                                )
-                            }
-                        }
-                        .padding(20)
-                    }
-                }
-            }
-        }
-        .preferredColorScheme(AppearanceManager.shared.colorScheme)
-    }
-}
-
-struct SessionRow: View {
-    let session: Session
-    let onLoad: () -> Void
-    let onDelete: () -> Void
-
-    var body: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(session.name.uppercased())
-                    .font(TEFonts.mono(14, weight: .bold))
-                    .foregroundStyle(TEColors.black)
-
-                HStack(spacing: 12) {
-                    Text("\(session.channels.count) CH")
-                        .font(TEFonts.mono(10, weight: .medium))
-                        .foregroundStyle(TEColors.midGray)
-
-                    Text("\(session.songs.count) PRESETS")
-                        .font(TEFonts.mono(10, weight: .medium))
-                        .foregroundStyle(TEColors.midGray)
-                }
-            }
-
-            Spacer()
-
-            HStack(spacing: 8) {
-                Button(action: onLoad) {
-                    Text("LOAD")
-                        .font(TEFonts.mono(10, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                        .background(TEColors.orange)
-                }
-
-                Button(action: onDelete) {
-                    Image(systemName: "trash")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(TEColors.red)
-                        .padding(8)
-                }
-            }
-        }
-        .padding(16)
-        .background(
-            Rectangle()
-                .strokeBorder(TEColors.black, lineWidth: 2)
-                .background(TEColors.warmWhite)
-        )
-    }
-}
-
-// MARK: - Save Session Sheet
-
-struct SaveSessionSheet: View {
-    @Binding var sessionName: String
-    let onSave: () -> Void
-    let onCancel: () -> Void
-
-    var body: some View {
-        ZStack {
-            TEColors.cream.ignoresSafeArea()
-
-            VStack(spacing: 20) {
-                // Header
-                Text("SAVE SESSION")
-                    .font(TEFonts.display(18, weight: .black))
-                    .foregroundStyle(TEColors.black)
-                    .tracking(2)
-
-                // Text field
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("SESSION NAME")
-                        .font(TEFonts.mono(10, weight: .bold))
-                        .foregroundStyle(TEColors.midGray)
-
-                    TextField("Enter name", text: $sessionName)
-                        .font(TEFonts.mono(14, weight: .bold))
-                        .foregroundStyle(TEColors.black)
-                        .textInputAutocapitalization(.characters)
-                        .padding(12)
-                        .background(
-                            Rectangle()
-                                .strokeBorder(TEColors.black, lineWidth: 2)
-                                .background(TEColors.warmWhite)
-                        )
-                }
-
-                // Buttons
-                HStack(spacing: 12) {
-                    Button(action: onCancel) {
-                        Text("CANCEL")
-                            .font(TEFonts.mono(11, weight: .bold))
-                            .foregroundStyle(TEColors.darkGray)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 44)
-                            .background(
-                                Rectangle()
-                                    .strokeBorder(TEColors.darkGray, lineWidth: 2)
-                            )
-                    }
-
-                    Button(action: onSave) {
-                        Text("SAVE")
-                            .font(TEFonts.mono(11, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 44)
-                            .background(TEColors.orange)
-                            .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
-                    }
-                    .disabled(sessionName.isEmpty)
-                    .opacity(sessionName.isEmpty ? 0.5 : 1)
-                }
-            }
-            .padding(20)
-        }
-        .preferredColorScheme(AppearanceManager.shared.colorScheme)
-    }
-}
-
-// MARK: - Settings Picker (Sheet-based, faster than Menu on iOS 18)
-
-struct SettingsPicker<T: Hashable>: View {
-    let label: String
-    @Binding var selection: T
-    let options: [(key: T, value: String)]
-    let displayValue: String
-    var valueColor: Color = TEColors.black
-    
-    @State private var showingSheet = false
-    
-    var body: some View {
-        HStack {
-            Text(label)
-                .font(TEFonts.mono(10, weight: .medium))
-                .foregroundStyle(TEColors.midGray)
-            
-            Spacer()
-            
-            Button {
-                showingSheet = true
-            } label: {
-                HStack(spacing: 8) {
-                    Text(displayValue)
-                        .font(TEFonts.mono(12, weight: .bold))
-                        .foregroundStyle(valueColor)
-                        .lineLimit(1)
-                    
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(TEColors.darkGray)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(
-                    Rectangle()
-                        .strokeBorder(TEColors.black, lineWidth: 2)
-                )
-            }
-        }
-        .sheet(isPresented: $showingSheet) {
-            SettingsPickerSheet(
-                title: label,
-                selection: $selection,
-                options: options,
-                isPresented: $showingSheet
-            )
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-        }
-    }
-}
-
-struct SettingsPickerSheet<T: Hashable>: View {
-    let title: String
-    @Binding var selection: T
-    let options: [(key: T, value: String)]
-    @Binding var isPresented: Bool
-
-    var body: some View {
-        NavigationStack {
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(options.enumerated()), id: \.element.key) { index, option in
-                        Button {
-                            selection = option.key
-                            isPresented = false
-                        } label: {
-                            HStack {
-                                Text(option.value)
-                                    .font(TEFonts.mono(14, weight: selection == option.key ? .bold : .medium))
-                                    .foregroundStyle(TEColors.black)
-
-                                Spacer()
-
-                                if selection == option.key {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 14, weight: .bold))
-                                        .foregroundStyle(TEColors.orange)
+        VStack(spacing: 0) {
+            EditorHeader(title: "Saved sessions", confirmTitle: "Close") { dismiss() }
+            if store.savedSessions.isEmpty {
+                ContentUnavailableView("No saved sessions", systemImage: "folder",
+                                       description: Text("Use Save as to keep a copy of your open session."))
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        EditorHelp("Loading a saved copy replaces the open session. Save any changes you want to keep first.")
+                        ForEach(store.savedSessions) { session in
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(session.name).panelFont(.headline)
+                                    EditorHelp(session.contentsSummary)
+                                    if store.savedCopyNeedsRetry(session.id) {
+                                        Label("Changes not saved", systemImage: "exclamationmark.triangle")
+                                            .panelFont(.subheadline.weight(.medium))
+                                            .foregroundStyle(ThemeColors.editor.danger)
+                                    } else {
+                                        Text(session.modifiedAt, format: .dateTime.month().day().year().hour().minute())
+                                            .panelFont(.footnote)
+                                            .foregroundStyle(ThemeColors.editor.secondary)
+                                    }
                                 }
+                                Button("Load") { onLoad(session) }
+                                    .buttonStyle(PanelButtonStyle(.primary))
+                                    .accessibilityLabel("Load \(session.name)")
+                                    .accessibilityIdentifier("session.load.\(session.name)")
+                                Button { deleting = session } label: { Image(systemName: "trash") }
+                                    .buttonStyle(PanelButtonStyle(.destructive))
+                                    .accessibilityLabel("Delete \(session.name)")
+                                    .accessibilityIdentifier("session.delete.\(session.name)")
                             }
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 16)
-                            .frame(maxWidth: .infinity)
-                            .background(selection == option.key ? TEColors.orange.opacity(0.1) : Color.clear)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        if index < options.count - 1 {
-                            Rectangle()
-                                .fill(TEColors.lightGray.opacity(0.6))
-                                .frame(height: 1)
+                            .editorPanel()
                         }
                     }
+                    .padding(16)
                 }
-            }
-            .background(TEColors.cream)
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("DONE") {
-                        isPresented = false
-                    }
-                    .font(TEFonts.mono(12, weight: .bold))
-                    .foregroundStyle(TEColors.orange)
-                }
+                .scrollBounceBehavior(.basedOnSize)
             }
         }
-        .preferredColorScheme(AppearanceManager.shared.colorScheme)
+        .foregroundStyle(ThemeColors.setup.primaryText)
+        .background(ThemeColors.setup.windowBackground)
+        .preferredColorScheme(ThemeColors.setup.scheme)
+        .alert("Delete saved session?", isPresented: .init(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+        ), presenting: deleting) { session in
+            Button("Cancel", role: .cancel) {}
+            Button("Delete", role: .destructive) { store.deleteSession(session) }
+        } message: { session in
+            Text("Delete the saved copy of “\(session.name)”? You can’t undo this.")
+        }
     }
 }
 
-// MARK: - Expression Axis Row
+private struct SaveSessionSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var name = ""
+    @FocusState private var focused: Bool
+    let onSave: (String) -> Void
+    private var trimmed: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-struct ExpressionAxisRow: View {
-    let axis: ExpressionAxisMapping
-    let midiEngine: MIDIEngine
-    let commonCCOptions: [(Int, String)]
-    let ccDisplayName: (Int) -> String
-    let axisNumber: Int
-    let showToast: (String) -> Void
-    
-    @State private var isExpanded = false
-    @State private var editedAxis: ExpressionAxisMapping
-    @State private var isLearningInput = false
-    
-    init(axis: ExpressionAxisMapping, midiEngine: MIDIEngine, commonCCOptions: [(Int, String)], ccDisplayName: @escaping (Int) -> String, axisNumber: Int, showToast: @escaping (String) -> Void) {
-        self.axis = axis
-        self.midiEngine = midiEngine
-        self.commonCCOptions = commonCCOptions
-        self.ccDisplayName = ccDisplayName
-        self.axisNumber = axisNumber
-        self.showToast = showToast
-        self._editedAxis = State(initialValue: axis)
-    }
-    
     var body: some View {
-        VStack(spacing: 8) {
-            // Header row - matches AXIS 2, 3, 4 styling
-            HStack {
-                Text("AXIS \(axisNumber)")
-                    .font(TEFonts.mono(10, weight: .bold))
-                    .foregroundStyle(TEColors.midGray)
-                Spacer()
-                Button {
-                    midiEngine.removeExpressionAxis(id: axis.id)
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(TEColors.midGray)
+        VStack(spacing: 0) {
+            EditorHeader(title: "Save session as", cancel: { focused = false; dismiss() }, confirmTitle: "Save",
+                         canConfirm: !trimmed.isEmpty, confirm: save)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    PanelTitle("Session name")
+                    TextField("Name", text: $name)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 48)
+                        .background(ThemeColors.setup.sectionBackground, in: .rect(cornerRadius: ThemeStyle.radius(9)))
+                        .overlay { RoundedRectangle(cornerRadius: ThemeStyle.radius(9)).strokeBorder(focused ? ThemeColors.setup.accentInk : ThemeColors.setup.border,
+                                lineWidth: focused ? 2 : ThemeColors.setup.borderWidth) }
+                        .focused($focused)
+                        .submitLabel(.done)
+                        .onSubmit(save)
+                        .accessibilityLabel("Session name")
+                        .accessibilityIdentifier("session.name")
+                    EditorHelp("You’ll switch to the new copy. Your original saved session stays the same.")
                 }
+                .padding(20)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            
-            TEToggle(label: "ENABLED", isOn: $editedAxis.enabled)
-                .onChange(of: editedAxis.enabled) { _, _ in saveChanges() }
-
-            // Per-axis source picker (nil = use global source)
-            axisSourcePicker
-
-            // Input CC with Learn button
-            HStack(spacing: 12) {
-                SettingsPicker(
-                    label: "INPUT CC",
-                    selection: $editedAxis.inputCC,
-                    options: commonCCOptions,
-                    displayValue: ccDisplayName(editedAxis.inputCC)
-                )
-                .onChange(of: editedAxis.inputCC) { _, _ in saveChanges() }
-                
-                ccLearnButton
-            }
-            
-            TEToggle(label: "OUTPUT AS PITCH BEND", isOn: $editedAxis.outputAsPitchBend)
-                .onChange(of: editedAxis.outputAsPitchBend) { _, _ in saveChanges() }
-            
-            if editedAxis.outputAsPitchBend {
-                TEToggle(label: "BEND DOWN (VIBRATO)", isOn: $editedAxis.pitchBendDown)
-                    .onChange(of: editedAxis.pitchBendDown) { _, _ in saveChanges() }
-            } else {
-                SettingsPicker(
-                    label: "OUTPUT CC",
-                    selection: $editedAxis.outputCC,
-                    options: commonCCOptions,
-                    displayValue: ccDisplayName(editedAxis.outputCC)
-                )
-                .onChange(of: editedAxis.outputCC) { _, _ in saveChanges() }
-            }
-            
-            // Scale slider - "RANGE" for pitch bend (limits bend distance), "SCALE" for CC (multiplies output)
-            VStack(alignment: .leading, spacing: 4) {
-                Text("\(editedAxis.outputAsPitchBend ? "RANGE" : "SCALE"): \(Int(editedAxis.scale * 100))%")
-                    .font(TEFonts.mono(10, weight: .medium))
-                    .foregroundStyle(TEColors.lightGray)
-                Slider(value: $editedAxis.scale, in: 0.05...1.0, step: 0.05)
-                    .tint(TEColors.black)
-                    .onChange(of: editedAxis.scale) { _, _ in saveChanges() }
-            }
-
-            TEToggle(label: "AFFECT CHORD SOUNDS", isOn: $editedAxis.affectChordTargets)
-                .onChange(of: editedAxis.affectChordTargets) { _, _ in saveChanges() }
-
-            Divider()
+            .scrollBounceBehavior(.basedOnSize)
         }
+        .foregroundStyle(ThemeColors.setup.primaryText)
+        .background(ThemeColors.setup.windowBackground)
+        .preferredColorScheme(ThemeColors.setup.scheme)
+        .onAppear { focused = true }
     }
 
-    private var axisSourcePicker: some View {
-        let connectedNames = Set(midiEngine.connectedSources.map { $0.name })
-        let currentSource = editedAxis.sourceName
-        let isOffline = currentSource != nil && !connectedNames.contains(currentSource!)
-
-        var options: [(key: String?, value: String)] = [(nil, "GLOBAL SOURCE")]
-        options += midiEngine.connectedSources.map { ($0.name as String?, $0.name.uppercased()) }
-        if let savedSource = currentSource, isOffline {
-            options.append((savedSource, "\(savedSource.uppercased()) (OFFLINE)"))
-        }
-
-        let displayValue: String = {
-            guard let sourceName = currentSource else { return "GLOBAL" }
-            return isOffline ? "\(sourceName.uppercased()) (OFFLINE)" : sourceName.uppercased()
-        }()
-
-        return SettingsPicker(
-            label: "SOURCE",
-            selection: $editedAxis.sourceName,
-            options: options,
-            displayValue: displayValue,
-            valueColor: currentSource == nil ? TEColors.midGray : (isOffline ? TEColors.orange : TEColors.black)
-        )
-        .onChange(of: editedAxis.sourceName) { _, _ in saveChanges() }
-    }
-
-    private var ccLearnButton: some View {
-        Button {
-            if isLearningInput {
-                isLearningInput = false
-                midiEngine.isCCLearningMode = false
-                midiEngine.onCCLearn = nil
-            } else {
-                isLearningInput = true
-                midiEngine.isCCLearningMode = true
-                midiEngine.onCCLearn = { cc, channel, sourceName in
-                    editedAxis.inputCC = cc
-                    editedAxis.inputChannel = channel
-                    if let source = sourceName {
-                        editedAxis.sourceName = source
-                    }
-                    saveChanges()
-                    isLearningInput = false
-                    midiEngine.isCCLearningMode = false
-                    midiEngine.onCCLearn = nil
-                    let sourceLabel = sourceName?.uppercased() ?? ""
-                    showToast("LEARNED CC\(cc) CH\(channel) \(sourceLabel)")
-                }
-            }
-        } label: {
-            Text(isLearningInput ? "CANCEL" : "LEARN")
-                .font(TEFonts.mono(10, weight: .bold))
-                .foregroundStyle(isLearningInput ? .white : TEColors.orange)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(isLearningInput ? TEColors.orange : Color.clear)
-                .overlay(
-                    Rectangle()
-                        .strokeBorder(TEColors.orange, lineWidth: 2)
-                )
-        }
-    }
-    
-    private func saveChanges() {
-        midiEngine.updateExpressionAxis(editedAxis)
+    private func save() {
+        guard !trimmed.isEmpty else { return }
+        focused = false
+        onSave(trimmed)
+        dismiss()
     }
 }
 
-// MARK: - Preview
-
-#Preview {
-    PerformanceSettingsView()
-}
+#Preview { PerformanceSettingsView() }

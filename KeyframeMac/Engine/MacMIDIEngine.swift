@@ -102,7 +102,7 @@ private struct MIDIRouting {
 
     var isLearningMode = false
     var isCCLearningMode = false
-    var isControlBindingLearning = false
+    var bindingLearnRequest: UUID?
     var isFreezeLearnMode = false
     var learningTarget: MIDILearnTarget?
     var presetTriggerLearnTarget: PresetTriggerLearnTarget?
@@ -129,11 +129,18 @@ final class MacMIDIEngine: ObservableObject {
 
     // MARK: - Singleton
 
+    #if DEBUG && KEYFRAME_REHEARSAL
+    static let shared = MacMIDIEngine(defaults: MacRehearsal.defaults, connectsHardware: false)
+    #else
     static let shared = MacMIDIEngine()
+    #endif
 
     // MARK: - Published Properties
 
     @Published private(set) var isInitialized = false
+    @Published private(set) var startupFailure: OSStatus?
+
+    var isAvailable: Bool { startupFailure == nil }
     @Published private(set) var connectedSources: [MacMIDISourceInfo] = []
     @Published private(set) var lastReceivedMessage: String?
     @Published private(set) var lastActivity: Date?
@@ -198,7 +205,8 @@ final class MacMIDIEngine: ObservableObject {
     @Published var controlBindings: [ControlBinding] = [] {
         didSet { publishRouting() }
     }
-    @Published var isControlBindingLearning = false {
+    var isControlBindingLearning: Bool { bindingLearnRequest != nil }
+    @Published private var bindingLearnRequest: UUID? {
         didSet { publishRouting() }
     }
     private var onControlBindingInputLearned: ((ControlMIDIInput) -> Void)?
@@ -242,6 +250,8 @@ final class MacMIDIEngine: ObservableObject {
 
     /// Callback when song trigger mapping is learned
     var onSongTriggerLearned: ((SongTriggerMapping) -> Void)?
+    // Sheet edits stay local until the user saves. Live Learn still commits immediately.
+    private var captureSongTrigger: ((SongTriggerMapping) -> Void)?
 
     /// Callback to select a song/section when triggered by MIDI
     var onSongTriggerFired: ((UUID, Int?) -> Void)?
@@ -286,15 +296,39 @@ final class MacMIDIEngine: ObservableObject {
     // MARK: - MIDI Output Settings
 
     @Published private(set) var availableDestinations: [MacMIDIDestinationInfo] = []
-    @Published var selectedDestinationEndpoint: MIDIEndpointRef? = nil {
+    @Published private(set) var selectedDestinationEndpoint: MIDIEndpointRef? {
         didSet {
-            if !isRestoringDestination {
-                saveOutputSettings()
-            }
+            if selectedDestinationEndpoint != oldValue { resetTempoTracking() }
         }
     }
-    private var isRestoringDestination = false
-    private var savedDestinationName: String?
+    @Published private var savedDestinationName: String?
+
+    enum Destination: Hashable {
+        case none
+        case offline(String)
+        case port(MIDIEndpointRef)
+    }
+
+    var destination: Destination {
+        get {
+            if let selectedDestinationEndpoint { return .port(selectedDestinationEndpoint) }
+            if let savedDestinationName { return .offline(savedDestinationName) }
+            return .none
+        }
+        set {
+            switch newValue {
+            case .none:
+                selectedDestinationEndpoint = nil
+                savedDestinationName = nil
+            case .port(let endpoint):
+                guard let target = availableDestinations.first(where: { $0.endpoint == endpoint }) else { return }
+                selectedDestinationEndpoint = endpoint
+                savedDestinationName = target.name
+            case .offline: return
+            }
+            saveOutputSettings()
+        }
+    }
 
     @Published var externalMIDIChannel: Int = 1 {
         didSet { saveOutputSettings() }
@@ -479,7 +513,7 @@ final class MacMIDIEngine: ObservableObject {
         routing.chordMapping = chordMapping
         routing.isLearningMode = isLearningMode
         routing.isCCLearningMode = isCCLearningMode
-        routing.isControlBindingLearning = isControlBindingLearning
+        routing.bindingLearnRequest = bindingLearnRequest
         routing.isFreezeLearnMode = isFreezeLearnMode
         routing.learningTarget = learningTarget
         routing.presetTriggerLearnTarget = presetTriggerLearnTarget
@@ -505,12 +539,14 @@ final class MacMIDIEngine: ObservableObject {
     }
 
     func startControlBindingLearn(_ completion: @escaping (ControlMIDIInput) -> Void) {
+        guard isAvailable else { return }
+        cancelPendingLearn()
         onControlBindingInputLearned = completion
-        isControlBindingLearning = true
+        bindingLearnRequest = UUID()
     }
 
     func cancelControlBindingLearn() {
-        isControlBindingLearning = false
+        bindingLearnRequest = nil
         onControlBindingInputLearned = nil
     }
 
@@ -604,29 +640,18 @@ final class MacMIDIEngine: ObservableObject {
         // Helix auto-connect
         defaults.set(autoConnectHelix, forKey: autoConnectHelixKey)
 
-        if let endpoint = selectedDestinationEndpoint,
-           let dest = availableDestinations.first(where: { $0.endpoint == endpoint }) {
-            savedDestinationName = dest.name
-            defaults.set(dest.name, forKey: selectedDestinationKey)
-        }
-    }
-
-    private func restoreSelectedDestination() {
-        if savedDestinationName == nil {
-            savedDestinationName = defaults.string(forKey: selectedDestinationKey)
-        }
-
-        guard let savedName = savedDestinationName else { return }
-
-        isRestoringDestination = true
-        if let dest = availableDestinations.first(where: { $0.name == savedName }) {
-            selectedDestinationEndpoint = dest.endpoint
-            print("MacMIDIEngine: Restored destination '\(savedName)'")
-        }
-        isRestoringDestination = false
+        defaults.set(savedDestinationName, forKey: selectedDestinationKey)
     }
 
     // MARK: - MIDI Setup
+
+    /// A failed service is different from an empty device list. Rescanning
+    /// cannot create the missing MIDI client or its input and output ports.
+    func checkStartup(_ status: OSStatus) -> Bool {
+        guard status != noErr else { return true }
+        startupFailure = status
+        return false
+    }
 
     private func setupMIDI() {
         var status: OSStatus
@@ -635,7 +660,7 @@ final class MacMIDIEngine: ObservableObject {
             self?.handleMIDINotification(notification)
         }
 
-        guard status == noErr else {
+        guard checkStartup(status) else {
             print("MacMIDIEngine: Failed to create client: \(status)")
             return
         }
@@ -654,7 +679,7 @@ final class MacMIDIEngine: ObservableObject {
             self?.handleMIDIEventList(eventList, sourceName: sourceName)
         }
 
-        guard status == noErr else {
+        guard checkStartup(status) else {
             print("MacMIDIEngine: Failed to create input port: \(status)")
             return
         }
@@ -665,7 +690,7 @@ final class MacMIDIEngine: ObservableObject {
             &outputPort
         )
 
-        guard status == noErr else {
+        guard checkStartup(status) else {
             print("MacMIDIEngine: Failed to create output port: \(status)")
             return
         }
@@ -755,36 +780,31 @@ final class MacMIDIEngine: ObservableObject {
     }
 
     func refreshDestinations() {
-        var destinations: [MacMIDIDestinationInfo] = []
-        var helix: MacMIDIDestinationInfo? = nil
-        let destinationCount = MIDIGetNumberOfDestinations()
-
-        for i in 0..<destinationCount {
-            let destination = MIDIGetDestination(i)
-            let name = getEndpointName(destination) ?? "Unknown"
-
-            let info = MacMIDIDestinationInfo(endpoint: destination, name: name)
-            destinations.append(info)
-
-            // Detect Helix (matches "Helix", "Helix Floor", "Helix LT", "HX Stomp", etc.)
-            if name.lowercased().contains("helix") || name.lowercased().contains("hx stomp") || name.lowercased().contains("hx effects") {
-                helix = info
-            }
+        guard isInitialized else { return }
+        let destinations = (0..<MIDIGetNumberOfDestinations()).map { index in
+            let endpoint = MIDIGetDestination(index)
+            return MacMIDIDestinationInfo(endpoint: endpoint, name: getEndpointName(endpoint) ?? "Unknown")
         }
-
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.availableDestinations = destinations
-            self.detectedHelix = helix
-            self.restoreSelectedDestination()
+            self?.setAvailableDestinations(destinations)
+        }
+    }
 
-            // Auto-connect to Helix if enabled and no destination selected
-            if self.autoConnectHelix,
-               let helixDest = helix,
-               self.selectedDestinationEndpoint == nil {
-                self.selectedDestinationEndpoint = helixDest.endpoint
-                print("MacMIDIEngine: Auto-connected to Helix '\(helixDest.name)'")
+    /// A disconnected port must stop receiving messages without erasing its
+    /// name. The same endpoint number can later belong to another device.
+    func setAvailableDestinations(_ destinations: [MacMIDIDestinationInfo]) {
+        availableDestinations = destinations
+        detectedHelix = destinations.last {
+            let name = $0.name.lowercased()
+            return name.contains("helix") || name.contains("hx stomp") || name.contains("hx effects")
+        }
+        if let savedDestinationName {
+            let matches = destinations.filter { $0.name == savedDestinationName }
+            if !matches.contains(where: { $0.endpoint == selectedDestinationEndpoint }) {
+                selectedDestinationEndpoint = matches.first?.endpoint
             }
+        } else if autoConnectHelix, let detectedHelix {
+            destination = .port(detectedHelix.endpoint)
         }
     }
 
@@ -794,7 +814,7 @@ final class MacMIDIEngine: ObservableObject {
             print("MacMIDIEngine: No Helix detected")
             return
         }
-        selectedDestinationEndpoint = helix.endpoint
+        destination = .port(helix.endpoint)
         print("MacMIDIEngine: Connected to Helix '\(helix.name)'")
     }
 
@@ -1010,8 +1030,9 @@ final class MacMIDIEngine: ObservableObject {
         let midiChannel = Int(channel) + 1
         let routing = self.routing
 
-        if routing.isControlBindingLearning {
-            finishControlBindingLearn(ControlMIDIInput(messageType: .noteOn, number: Int(note), channel: midiChannel, sourceName: sourceName))
+        if let request = routing.bindingLearnRequest {
+            let input = ControlMIDIInput(messageType: .noteOn, number: Int(note), channel: midiChannel, sourceName: sourceName)
+            finishControlBindingLearn(input, request: request)
             return
         }
 
@@ -1124,8 +1145,9 @@ final class MacMIDIEngine: ObservableObject {
         let midiChannel = Int(channel) + 1
         let routing = self.routing
 
-        if routing.isControlBindingLearning {
-            finishControlBindingLearn(ControlMIDIInput(messageType: .controlChange, number: Int(cc), channel: midiChannel, sourceName: sourceName))
+        if let request = routing.bindingLearnRequest {
+            let input = ControlMIDIInput(messageType: .controlChange, number: Int(cc), channel: midiChannel, sourceName: sourceName)
+            finishControlBindingLearn(input, request: request)
             return
         }
 
@@ -1247,7 +1269,8 @@ final class MacMIDIEngine: ObservableObject {
         for binding in bindings {
             guard let value = controlValue(for: binding, rawValue: rawValue, isRelease: isRelease) else { continue }
             DispatchQueue.main.async { [weak self] in
-                self?.execute(binding.actions, normalizedValue: value)
+                guard let self, self.controlBindings.contains(binding) else { return }
+                self.execute(binding.actions, normalizedValue: value)
             }
         }
 
@@ -1341,9 +1364,17 @@ final class MacMIDIEngine: ObservableObject {
     // Learning finishes on the main thread. The checks there also ignore further messages
     // that arrived before the learn mode was switched off.
 
-    private func finishControlBindingLearn(_ input: ControlMIDIInput) {
+    // Only one editor can own the next MIDI event, even across Mac windows.
+    private func cancelPendingLearn() {
+        if isControlBindingLearning { cancelControlBindingLearn() }
+        if learningTarget != nil { cancelMIDILearn() }
+        if presetTriggerLearnTarget != nil { cancelPresetTriggerLearn() }
+        if songTriggerLearnTarget != nil { cancelSongTriggerLearn() }
+    }
+
+    private func finishControlBindingLearn(_ input: ControlMIDIInput, request: UUID) {
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.isControlBindingLearning else { return }
+            guard let self, self.bindingLearnRequest == request else { return }
             let completion = self.onControlBindingInputLearned
             self.cancelControlBindingLearn()
             completion?(input)
@@ -1352,6 +1383,8 @@ final class MacMIDIEngine: ObservableObject {
 
     /// Start learning a MIDI CC for the specified target
     func startMIDILearn(for target: MIDILearnTarget) {
+        guard isAvailable else { return }
+        cancelPendingLearn()
         learningTarget = target
         print("MacMIDIEngine: Learning MIDI CC for '\(target.displayName)'")
     }
@@ -1403,10 +1436,12 @@ final class MacMIDIEngine: ObservableObject {
         guard !matchingMappings.isEmpty else { return false }
 
         DispatchQueue.main.async { [weak self] in
-            guard let audioEngine = self?.audioEngine else { return }
+            guard let self, let audioEngine = self.audioEngine else { return }
             let normalizedValue = Float(value) / 127.0
 
-            for mapping in matchingMappings {
+            // The player may have removed this mapping or opened another show
+            // while the message waited for the main queue.
+            for mapping in matchingMappings where self.midiMappings.contains(mapping) {
                 let strip = audioEngine.channelStrips.first { $0.id == mapping.targetChannelId }
 
                 switch mapping.target {
@@ -1436,7 +1471,12 @@ final class MacMIDIEngine: ObservableObject {
     }
 
     /// Load every mapping and trigger from a session (call when session changes)
-    func loadMappings(from session: MacSession) {
+    func loadMappings(from session: MacSession, removingChannel removed: UUID? = nil) {
+        if let removed {
+            if learningTarget?.channelId == removed { cancelMIDILearn() }
+        } else {
+            cancelPendingLearn()
+        }
         midiMappings = session.midiMappings
         controlBindings = session.controlBindings ?? []
         presetTriggerMappings = session.presetTriggerMappings
@@ -1454,6 +1494,8 @@ final class MacMIDIEngine: ObservableObject {
 
     /// Start learning a MIDI trigger for the specified preset
     func startPresetTriggerLearn(forPresetIndex index: Int, presetName: String) {
+        guard isAvailable else { return }
+        cancelPendingLearn()
         presetTriggerLearnTarget = PresetTriggerLearnTarget(presetIndex: index, presetName: presetName)
         print("MacMIDIEngine: Learning preset trigger for '\(presetName)' (index \(index))")
     }
@@ -1499,7 +1541,8 @@ final class MacMIDIEngine: ObservableObject {
         }
 
         DispatchQueue.main.async { [weak self] in
-            self?.onExternalPresetTrigger?(mapping.presetIndex)
+            guard let self, self.presetTriggerMappings.contains(mapping) else { return }
+            self.onExternalPresetTrigger?(mapping.presetIndex)
         }
 
         print("MacMIDIEngine: Preset trigger matched → index \(mapping.presetIndex)")
@@ -1509,7 +1552,11 @@ final class MacMIDIEngine: ObservableObject {
     // MARK: - Song Trigger Learn
 
     /// Start learning a MIDI trigger for a song or section
-    func startSongTriggerLearn(songId: UUID, songName: String, sectionIndex: Int? = nil, sectionName: String? = nil) {
+    func startSongTriggerLearn(songId: UUID, songName: String, sectionIndex: Int? = nil, sectionName: String? = nil,
+                               capture: ((SongTriggerMapping) -> Void)? = nil) {
+        guard isAvailable else { return }
+        cancelPendingLearn()
+        captureSongTrigger = capture
         songTriggerLearnTarget = SongTriggerLearnTarget(
             songId: songId,
             songName: songName,
@@ -1522,6 +1569,7 @@ final class MacMIDIEngine: ObservableObject {
 
     /// Cancel song trigger learn mode
     func cancelSongTriggerLearn() {
+        captureSongTrigger = nil
         songTriggerLearnTarget = nil
     }
 
@@ -1545,7 +1593,12 @@ final class MacMIDIEngine: ObservableObject {
 
         DispatchQueue.main.async { [weak self] in
             guard let self, self.songTriggerLearnTarget == target else { return }
-            self.songTriggerLearnTarget = nil
+            let capture = self.captureSongTrigger
+            self.cancelSongTriggerLearn()
+            if let capture {
+                capture(mapping)
+                return
+            }
 
             self.songTriggerMappings.removeAll {
                 $0.triggerType == type && $0.data1 == data1 && $0.channel == channel && $0.sourceName == sourceName
@@ -1566,7 +1619,8 @@ final class MacMIDIEngine: ObservableObject {
         }
 
         DispatchQueue.main.async { [weak self] in
-            self?.onSongTriggerFired?(mapping.targetSongId, mapping.targetSectionIndex)
+            guard let self, self.songTriggerMappings.contains(mapping) else { return }
+            self.onSongTriggerFired?(mapping.targetSongId, mapping.targetSectionIndex)
         }
 
         print("MacMIDIEngine: Song trigger matched → \(mapping.displayName)")

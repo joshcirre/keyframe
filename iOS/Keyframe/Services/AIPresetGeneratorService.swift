@@ -64,7 +64,7 @@ final class AIPresetGeneratorService {
     /// API key - uses bundled key if available, otherwise falls back to user-configured
     var apiKey: String {
         get {
-            let userKey = UserDefaults.standard.string(forKey: "ai_api_key") ?? ""
+            let userKey = KeyframeApp.preferences.string(forKey: "ai_api_key") ?? ""
             if !userKey.isEmpty { return userKey }
             
             // Fall back to bundled key based on provider
@@ -73,15 +73,15 @@ final class AIPresetGeneratorService {
             case .openai: return Self.bundledOpenAIKey
             }
         }
-        set { UserDefaults.standard.set(newValue, forKey: "ai_api_key") }
+        set { KeyframeApp.preferences.set(newValue, forKey: "ai_api_key") }
     }
     
     /// API provider selection
     var apiProvider: AIProvider {
         get { 
-            AIProvider(rawValue: UserDefaults.standard.string(forKey: "ai_provider") ?? "anthropic") ?? .anthropic
+            AIProvider(rawValue: KeyframeApp.preferences.string(forKey: "ai_provider") ?? "anthropic") ?? .anthropic
         }
-        set { UserDefaults.standard.set(newValue.rawValue, forKey: "ai_provider") }
+        set { KeyframeApp.preferences.set(newValue.rawValue, forKey: "ai_provider") }
     }
     
     /// Whether we have a usable API key (bundled or user-configured)
@@ -119,6 +119,11 @@ final class AIPresetGeneratorService {
         
         defer { isGenerating = false }
         
+        #if DEBUG && targetEnvironment(simulator)
+        // UI tests exercise parsing and the real audio graph, with no provider requests.
+        if Walkthrough.enabled { return try parseResponse(Walkthrough.aiResponse) }
+        #endif
+
         let catalogSummary = catalog.getCatalogSummary()
         let systemPrompt = buildSystemPrompt(catalogSummary: catalogSummary)
         

@@ -1,318 +1,243 @@
 import SwiftUI
 
-/// Main mixer window view - displays all channel strips
 struct MixerView: View {
     @EnvironmentObject var audioEngine: MacAudioEngine
     @EnvironmentObject var midiEngine: MacMIDIEngine
     @EnvironmentObject var sessionStore: MacSessionStore
-    @EnvironmentObject var pluginManager: MacPluginManager
+    @EnvironmentObject var discovery: KeyframeDiscovery
+    @Environment(\.openWindow) private var openWindow
     @ObservedObject var themeProvider: ThemeProvider = .shared
-
-    @State private var showingAddChannel = false
-    @State private var selectedChannelIndex: Int?
-    @State private var showingPresetEditor = false
-    @State private var showPresetGrid = false
-    @State private var showingRenamePopover = false
-    @State private var editingSessionName = ""
-    @State private var showChannelSettings = true  // Collapsible channel settings
+    @State private var selectedChannelID: UUID?
+    @State private var showingSongs = false
+    @State private var showingRename = false
+    @State private var editingName = ""
+    @State private var showInspector = true
+    @State private var pendingRemoval: MacChannelConfiguration?
 
     private var colors: ThemeColors { themeProvider.colors }
+    private var session: MacSession { sessionStore.currentSession }
+    private var currentChannel: MacChannelStrip? {
+        audioEngine.channelStrips.first { $0.id == selectedChannelID }
+    }
 
     var body: some View {
-        ZStack {
+        Group {
             if audioEngine.isRestoringPlugins {
-                // Loading screen while restoring plugins
-                LoadingScreen(progress: audioEngine.restorationProgress, colors: colors)
+                LoadingScreen(audioEngine: audioEngine, colors: colors)
             } else {
-                // Main content: channels + settings panel + master (always visible)
-                HStack(spacing: 0) {
-                    // Left: Mixer/Presets + optional channel settings
-                    HSplitView {
-                        // Main mixer area
-                        VStack(spacing: 0) {
-                            // Header
-                            headerView
-
-                            // Main content
-                            if showPresetGrid {
-                                PresetGridView()
-                                    .background(colors.windowBackground)
-                            } else {
-                                GeometryReader { geometry in
-                                    // Just channel strips (master moved to right)
-                                    channelStripsContent(height: geometry.size.height)
-                                }
-                                .background(colors.windowBackground)
-                            }
-
-                            // Status bar
-                            statusBarView
-                        }
-                        .background(colors.windowBackground)
-
-                        // Channel detail (collapsible)
-                        if showChannelSettings,
-                           let selectedIndex = selectedChannelIndex,
-                           selectedIndex < audioEngine.channelStrips.count {
-                            ChannelDetailView(
-                                channel: audioEngine.channelStrips[selectedIndex],
-                                config: binding(for: selectedIndex),
-                                colors: colors
-                            )
-                            .background(colors.windowBackground)
-                        }
-                    }
-
-                    // Right: Master section (always visible)
-                    GeometryReader { geometry in
-                        masterSection(height: geometry.size.height)
-                    }
-                    .frame(width: 80)
-                }
-            }
-        }
-        .background(colors.windowBackground)
-        .navigationTitle(windowTitle)
-    }
-
-    /// Window title showing document name and dirty indicator
-    private var windowTitle: String {
-        var title = sessionStore.currentSession.displayName
-        if sessionStore.isDocumentDirty {
-            title += " — Edited"
-        }
-        return title
-    }
-
-    // MARK: - Header
-
-    private var headerView: some View {
-        HStack(spacing: 12) {
-            // View toggle
-            HStack(spacing: 0) {
-                Button(action: { showPresetGrid = false }) {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(TEFonts.mono(12, weight: .bold))
-                        .frame(width: 36, height: 28)
-                        .background(!showPresetGrid ? colors.accent : colors.controlBackground)
-                        .foregroundColor(!showPresetGrid ? .white : colors.primaryText)
-                }
-                .buttonStyle(.plain)
-
-                Button(action: { showPresetGrid = true }) {
-                    Image(systemName: "square.grid.2x2")
-                        .font(TEFonts.mono(12, weight: .bold))
-                        .frame(width: 36, height: 28)
-                        .background(showPresetGrid ? colors.accent : colors.controlBackground)
-                        .foregroundColor(showPresetGrid ? .white : colors.primaryText)
-                }
-                .buttonStyle(.plain)
-            }
-            .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-
-            // Session name (clickable to rename) with save button
-            HStack(spacing: 6) {
-                Button(action: {
-                    editingSessionName = sessionStore.currentSession.name
-                    showingRenamePopover = true
-                }) {
-                    HStack(spacing: 6) {
-                        Text(sessionStore.currentSession.name.uppercased())
-                            .font(TEFonts.mono(12, weight: .bold))
-                            .foregroundColor(colors.primaryText)
-
-                        if sessionStore.isDocumentDirty {
-                            Circle()
-                                .fill(colors.accent)
-                                .frame(width: 6, height: 6)
-                        }
-                    }
-                }
-                .buttonStyle(.plain)
-                .popover(isPresented: $showingRenamePopover) {
-                    VStack(spacing: 12) {
-                        Text("SESSION NAME")
-                            .font(TEFonts.mono(10, weight: .bold))
-                            .foregroundColor(colors.secondaryText)
-
-                        TextField("", text: $editingSessionName)
-                            .font(TEFonts.mono(14))
-                            .textFieldStyle(.plain)
-                            .padding(10)
-                            .frame(width: 200)
-                            .background(colors.controlBackground)
-                            .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-                            .onChange(of: editingSessionName) { _, newValue in
-                                let uppercased = newValue.uppercased()
-                                if uppercased != newValue {
-                                    editingSessionName = uppercased
+                VStack(spacing: 0) {
+                    header
+                    Divider()
+                    HStack(spacing: 0) {
+                        HSplitView {
+                            Group {
+                                if showingSongs {
+                                    PresetGridView(themeProvider: themeProvider)
+                                } else if audioEngine.channelStrips.isEmpty {
+                                    emptyState
+                                } else {
+                                    channelStrips
                                 }
                             }
-
-                        HStack(spacing: 8) {
-                            Button("CANCEL") {
-                                showingRenamePopover = false
+                            .frame(minWidth: 315, maxWidth: .infinity, maxHeight: .infinity)
+                            if showInspector, let channel = currentChannel {
+                                ChannelDetailView(channel: channel, config: binding(for: channel), colors: colors)
+                                    .frame(minWidth: 324, idealWidth: 360, maxWidth: 480)
+                                    .id(channel.id)
                             }
-                            .font(TEFonts.mono(10, weight: .bold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(colors.controlBackground)
-                            .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
-
-                            Button("SAVE") {
-                                sessionStore.currentSession.name = editingSessionName
-                                sessionStore.saveCurrentSession()
-                                showingRenamePopover = false
-                            }
-                            .font(TEFonts.mono(10, weight: .bold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .foregroundColor(.white)
-                            .background(colors.accent)
-                            .overlay(Rectangle().strokeBorder(colors.border, lineWidth: 1))
                         }
-                        .buttonStyle(.plain)
+                        Divider()
+                        master
                     }
-                    .padding(16)
-                    .background(colors.windowBackground)
+                    Divider()
+                    status
                 }
-
-                // Compact save button
-                CompactSaveButton(
-                    isDirty: sessionStore.isDocumentDirty,
-                    colors: colors,
-                    onSave: { MacShowController.shared.save() }
-                )
+                .foregroundStyle(colors.primaryText)
+                .background(colors.windowBackground)
             }
+        }
+        .macAppearance(colors)
+        .navigationTitle(session.displayName + (sessionStore.isDocumentDirty ? " — Edited" : ""))
+        .onChange(of: session.id) { _, _ in
+            selectedChannelID = nil
+            pendingRemoval = nil
+            showingRename = false
+        }
+        .alert("Remove channel?", isPresented: .init(
+            get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }
+        ), presenting: pendingRemoval) { config in
+            Button("Remove", role: .destructive) { removeChannel(id: config.id) }
+            Button("Cancel", role: .cancel) {}
+        } message: { config in
+            Text("This removes “\(config.name)”, its plugins and its MIDI mappings from this session.")
+        }
+    }
 
-            Spacer()
-
-            // Current preset indicator
-            if let index = sessionStore.currentPresetIndex,
-               index < sessionStore.currentSession.presets.count {
-                let preset = sessionStore.currentSession.presets[index]
+    private var header: some View {
+        HStack(spacing: 9) {
+            KeyframeMark(height: 18, colors: colors)
+            HStack(spacing: 2) {
+                mode("Mixer", symbol: "slider.horizontal.3", songs: false)
+                mode("Songs", symbol: "music.note.list", songs: true)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(3)
+            .background(colors.field, in: RoundedRectangle(cornerRadius: ThemeStyle.radius(9)))
+            Button {
+                editingName = session.name
+                showingRename = true
+            } label: {
                 HStack(spacing: 6) {
-                    Circle()
-                        .fill(colors.accent)
-                        .frame(width: 8, height: 8)
-                    Text(preset.name.uppercased())
-                        .font(TEFonts.mono(12, weight: .medium))
-                        .foregroundColor(colors.primaryText)
+                    if sessionStore.isDocumentDirty { Circle().fill(colors.accentInk).frame(width: 6, height: 6) }
+                    Text(session.displayName).lineLimit(1).truncationMode(.middle)
+                    Image(systemName: "pencil").panelFont(.caption).foregroundStyle(colors.secondaryText)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(colors.accent.opacity(0.15))
-                .overlay(Rectangle().strokeBorder(colors.accent, lineWidth: 1))
-            }
-
-            Spacer()
-
-            // Add channel button (only in mixer view)
-            if !showPresetGrid {
-                Menu {
-                    Button("Instrument Channel") { addChannel(kind: .instrument) }
-                    Button("Audio Channel") { addChannel(kind: .audioInput) }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(TEFonts.mono(14, weight: .bold))
-                        .frame(width: 32, height: 28)
-                }
-                .buttonStyle(.plain)
-                .menuStyle(.borderlessButton)
-                .background(colors.controlBackground)
-                .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-                .help("Add Channel")
-            }
-
-            // Toggle channel settings sidebar
-            Button(action: { withAnimation(.easeInOut(duration: 0.2)) { showChannelSettings.toggle() } }) {
-                Image(systemName: "sidebar.trailing")
-                    .font(TEFonts.mono(14, weight: .bold))
-                    .frame(width: 32, height: 28)
-                    .foregroundColor(showChannelSettings ? colors.accent : colors.secondaryText)
+                .frame(minHeight: 30)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .background(showChannelSettings ? colors.accent.opacity(0.15) : colors.controlBackground)
-            .overlay(Rectangle().strokeBorder(showChannelSettings ? colors.accent : colors.border, lineWidth: colors.borderWidth))
-            .help(showChannelSettings ? "Hide Channel Settings" : "Show Channel Settings")
+            .panelFont(.system(size: 14, weight: .semibold))
+            .accessibilityLabel("Rename \(session.displayName)")
+            .help("Rename \(session.displayName)")
+            .popover(isPresented: $showingRename) { renameForm }
+            CompactSaveButton(isDirty: sessionStore.isDocumentDirty, colors: colors, onSave: { MacShowController.shared.save() })
+            Spacer(minLength: 0)
+            controls
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(colors.sectionBackground)
+    }
 
-            // Engine toggle
+    private func mode(_ title: String, symbol: String, songs: Bool) -> some View {
+        Button { showingSongs = songs } label: { Label(title, systemImage: symbol) }
+            .buttonStyle(MacButtonStyle(colors, showingSongs == songs ? .primary : .plain))
+            .accessibilityAddTraits(showingSongs == songs ? .isSelected : [])
+            .accessibilityIdentifier("mac.\(title)")
+    }
+
+    private var controls: some View {
+        HStack(spacing: 7) {
+            Button { openWindow(id: "setlist") } label: { Label("Setlist", systemImage: "list.number") }
+                .buttonStyle(MacButtonStyle(colors))
+                .help("Open the setlist window (⌘L)")
+            if !showingSongs {
+                Menu {
+                    Button("Instrument channel") { addChannel(kind: .instrument) }
+                    Button("Audio channel") { addChannel(kind: .audioInput) }
+                } label: {
+                    Label("Channel", systemImage: "plus")
+                        .panelFont(.system(size: 13, weight: .semibold))
+                        .frame(minHeight: 30)
+                }
+                .menuStyle(.borderlessButton)
+                .padding(.horizontal, 8)
+                .frame(minHeight: 30)
+                .background(colors.field, in: RoundedRectangle(cornerRadius: ThemeStyle.radius(7)))
+                .overlay { RoundedRectangle(cornerRadius: ThemeStyle.radius(7)).strokeBorder(colors.border, lineWidth: colors.borderWidth) }
+                .accessibilityLabel("Add channel")
+            }
+            Button {
+                if currentChannel == nil {
+                    selectedChannelID = audioEngine.channelStrips.first?.id
+                    showInspector = true
+                } else {
+                    showInspector.toggle()
+                }
+            } label: {
+                Image(systemName: "sidebar.trailing")
+            }
+            .buttonStyle(MacButtonStyle(colors, showInspector && currentChannel != nil ? .selected : .standard))
+            .disabled(audioEngine.channelStrips.isEmpty)
+            .help(showInspector && currentChannel != nil ? "Hide channel settings" : "Show channel settings")
+            .accessibilityLabel("Channel settings")
+            .accessibilityIdentifier("mac.inspector")
+            SettingsLink { Image(systemName: "gearshape") }
+                .buttonStyle(MacButtonStyle(colors, .plain))
+                .accessibilityLabel("Settings")
+                .help("Settings (⌘,)")
+            Divider().frame(height: 22)
             Button(action: toggleEngine) {
                 Image(systemName: audioEngine.isRunning ? "stop.fill" : "play.fill")
-                    .font(TEFonts.mono(14, weight: .bold))
-                    .frame(width: 32, height: 28)
-                    .foregroundColor(audioEngine.isRunning ? colors.success : colors.secondaryText)
             }
-            .buttonStyle(.plain)
-            .background(colors.controlBackground)
-            .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-            .help(audioEngine.isRunning ? "Stop Engine" : "Start Engine")
+            .buttonStyle(MacButtonStyle(colors, .primary))
+            .accessibilityLabel(audioEngine.isRunning ? "Stop audio engine" : "Start audio engine")
+            .help(audioEngine.isRunning ? "Stop audio engine (Space)" : "Start audio engine (Space)")
+            .accessibilityIdentifier("mac.engine")
+            Button("Panic") { audioEngine.panicAllNotesOff() }
+                .buttonStyle(MacButtonStyle(colors, .mute))
+                .help("All notes off (⌘.)")
+                .accessibilityIdentifier("mac.panic")
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(colors.sectionBackground)
-        .overlay(Rectangle().frame(height: colors.borderWidth).foregroundColor(colors.border), alignment: .bottom)
     }
 
-    // MARK: - Channel Strips
-
-    private func channelStripsContent(height: CGFloat) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(alignment: .top, spacing: 12) {
-                ForEach(Array(audioEngine.channelStrips.enumerated()), id: \.element.id) { index, channel in
-                    TEChannelStripView(
-                        channel: channel,
-                        config: binding(for: index),
-                        isSelected: selectedChannelIndex == index,
-                        onSelect: { selectedChannelIndex = index },
-                        onRemove: { removeChannel(at: index) },
-                        colors: colors,
-                        containerHeight: height - 24  // Account for padding
-                    )
+    private var renameForm: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Session name").panelFont(.headline)
+            TextField("Name", text: $editingName).macField(colors)
+            HStack {
+                Spacer()
+                Button("Cancel") { showingRename = false }.keyboardShortcut(.cancelAction)
+                Button("Save") {
+                    sessionStore.currentSession.name = editingName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    sessionStore.saveCurrentSession()
+                    showingRename = false
                 }
+                .keyboardShortcut(.defaultAction)
+                .disabled(editingName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(16)
+        .frame(width: 315)
+    }
 
-                // Add channel placeholder
-                if audioEngine.channelStrips.isEmpty {
-                    emptyStateView
+    private var channelStrips: some View {
+        ScrollViewReader { reader in
+            ScrollView(.horizontal) {
+                HStack(spacing: 10) {
+                    ForEach(audioEngine.channelStrips) { channel in
+                        TEChannelStripView(
+                            channel: channel, config: binding(for: channel),
+                            isSelected: showInspector && selectedChannelID == channel.id,
+                            onSelect: {
+                                selectedChannelID = channel.id
+                                showInspector = true
+                            },
+                            onRemove: { pendingRemoval = session.channels.first { $0.id == channel.id } },
+                            colors: colors
+                        )
+                    }
                 }
+                .padding(14)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .frame(minHeight: height)
+            .onChange(of: selectedChannelID) { _, id in
+                if let id { reader.scrollTo(id) }
+            }
         }
     }
 
-    private var emptyStateView: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "waveform")
-                .font(.system(size: 48))
-                .foregroundColor(colors.secondaryText)
-
-            Text("NO CHANNELS")
-                .font(TEFonts.mono(14, weight: .bold))
-                .foregroundColor(colors.primaryText)
-
-            Text("Click + to add a channel")
-                .font(TEFonts.mono(11))
-                .foregroundColor(colors.secondaryText)
-
-            Button("ADD CHANNEL") {
-                addChannel(kind: .instrument)
+    private var emptyState: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "pianokeys")
+                .panelFont(.system(size: 32, weight: .medium))
+                .foregroundStyle(colors.accentInk)
+            Text("Add your first channel").panelFont(.title2.bold())
+            Text("Play an instrument with MIDI or bring in a live audio input.")
+                .foregroundStyle(colors.secondaryText)
+                .multilineTextAlignment(.center)
+            HStack(spacing: 8) {
+                Button { addChannel(kind: .instrument) } label: { Label("Instrument", systemImage: "plus") }
+                    .buttonStyle(MacButtonStyle(colors, .primary))
+                    .accessibilityIdentifier("mac.addInstrument")
+                Button { addChannel(kind: .audioInput) } label: { Label("Audio", systemImage: "plus") }
+                    .buttonStyle(MacButtonStyle(colors))
             }
-            .font(TEFonts.mono(11, weight: .bold))
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-            .background(colors.accent)
-            .foregroundColor(.white)
-            .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
+            .padding(.top, 4)
         }
-        .frame(minWidth: 200, minHeight: 300)
-        .padding()
+        .padding(16)
     }
 
-    // MARK: - Master Section
-
-    /// Check if master volume is being learned
     private var isLearningMaster: Bool {
         guard let target = midiEngine.learningTarget else { return false }
         return target.target == .masterVolume
@@ -322,161 +247,94 @@ struct MixerView: View {
         midiEngine.midiMappings.contains { $0.target == .masterVolume }
     }
 
-    private func masterSection(height: CGFloat) -> some View {
-        VStack(spacing: 0) {
-            // Top section (fixed)
-            Text("MASTER")
-                .font(TEFonts.mono(10, weight: .bold))
-                .foregroundColor(colors.secondaryText)
-                .padding(.bottom, 8)
-
-            // Level meter (stretches)
-            TEMeterView(level: audioEngine.peakLevel, colors: colors)
-                .frame(width: 24)
-                .frame(maxHeight: .infinity)
-
-            // Bottom section (fixed)
-            VStack(spacing: 8) {
-                // Master fader - vertical
-                TEVerticalFader(value: $audioEngine.masterVolume, colors: colors)
-                    .frame(width: 44, height: 160)
-                    .overlay(
-                        Rectangle()
-                            .strokeBorder(isLearningMaster ? colors.accent : (hasMasterMapping ? Color.blue : Color.clear), lineWidth: 2)
-                            .animation(.easeInOut(duration: 0.5).repeatForever(autoreverses: true), value: isLearningMaster)
-                    )
+    private var master: some View {
+        VStack(spacing: 10) {
+            Text("Master").panelFont(.headline)
+            HStack(spacing: 8) {
+                TEVerticalFader(value: $audioEngine.masterVolume, colors: colors, label: "Master volume")
+                    .overlay { mappingOutline(learning: isLearningMaster, mapped: hasMasterMapping, colors: colors) }
                     .contextMenu {
                         if isLearningMaster {
-                            Button("Cancel Learn") {
-                                midiEngine.cancelMIDILearn()
-                            }
+                            Button("Cancel Learn") { midiEngine.cancelMIDILearn() }
                         } else {
-                            Button("MIDI Learn Master Volume") {
-                                midiEngine.startMIDILearn(for: .masterVolume)
-                            }
-
-                            if hasMasterMapping {
-                                Button("Clear Master Mapping") {
-                                    if let mapping = midiEngine.midiMappings.first(where: { $0.target == .masterVolume }) {
-                                        midiEngine.removeMapping(mapping)
-                                    }
-                                }
+                            Button("MIDI Learn Master Volume") { midiEngine.startMIDILearn(for: .masterVolume) }
+                                .disabled(!midiEngine.isAvailable)
+                            if let mapping = midiEngine.midiMappings.first(where: { $0.target == .masterVolume }) {
+                                Button("Clear Master Mapping") { midiEngine.removeMapping(mapping) }
                             }
                         }
                     }
-
-                // Volume label
-                Text("\(Int(audioEngine.masterVolume * 100))")
-                    .font(TEFonts.mono(12, weight: .bold))
-                    .foregroundColor(colors.primaryText)
-                    .monospacedDigit()
-
-                // CPU load
-                VStack(spacing: 2) {
-                    Text("CPU")
-                        .font(TEFonts.mono(9, weight: .medium))
-                        .foregroundColor(colors.secondaryText)
-                    Text("\(Int(audioEngine.cpuUsage))%")
-                        .font(TEFonts.mono(11, weight: .bold))
-                        .monospacedDigit()
-                        .foregroundColor(audioEngine.cpuUsage > 80 ? colors.error : colors.primaryText)
-                }
+                    .accessibilityIdentifier("mac.master")
+                TEMeterView(level: audioEngine.peakLevel, colors: colors)
             }
-            .padding(.top, 8)
+            Text(audioEngine.masterVolume.percentLabel)
+                .font(TEFonts.mono(16, weight: .bold))
+            Divider()
+            Text(audioEngine.isRunning ? "CPU \(Int(audioEngine.cpuUsage))%" : "CPU —")
+                .help("Keyframe’s share of the Mac’s total CPU capacity while audio is running")
+                .font(TEFonts.mono(12, weight: .semibold))
+                .foregroundStyle(audioEngine.cpuUsage > 80 ? colors.warning : colors.secondaryText)
         }
-        .frame(width: 80, height: height - 24)  // Account for padding
-        .padding(.vertical, 12)
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 18)
+        .frame(width: 96)
         .background(colors.sectionBackground)
-        .overlay(Rectangle().frame(width: colors.borderWidth).foregroundColor(colors.border), alignment: .leading)
     }
 
-    // MARK: - Status Bar
-
-    private var statusBarView: some View {
-        HStack(spacing: 12) {
-            // Engine status
-            Circle()
-                .fill(audioEngine.isRunning ? colors.success : colors.error)
-                .frame(width: 8, height: 8)
-            Text(audioEngine.isRunning ? "RUNNING" : "STOPPED")
-                .font(TEFonts.mono(10, weight: .medium))
-                .foregroundColor(colors.primaryText)
-
-            Rectangle()
-                .fill(colors.border)
-                .frame(width: 1, height: 12)
-
-            // MIDI activity
-            if let lastActivity = midiEngine.lastActivity,
-               Date().timeIntervalSince(lastActivity) < 1.0 {
-                Circle()
-                    .fill(Color.blue)
-                    .frame(width: 8, height: 8)
-            } else {
-                Circle()
-                    .stroke(colors.secondaryText, lineWidth: 1)
-                    .frame(width: 8, height: 8)
+    private var selectionSummary: String? {
+        if let id = sessionStore.currentSongId, let song = session.songs.first(where: { $0.id == id }) {
+            if let index = sessionStore.currentSectionIndex, song.sections.indices.contains(index) {
+                return "\(song.name)  ›  \(song.sections[index].name)"
             }
-            Text("MIDI: \(midiEngine.connectedSources.count)")
-                .font(TEFonts.mono(10, weight: .medium))
-                .foregroundColor(colors.primaryText)
+            return song.name
+        }
+        if let index = sessionStore.currentPresetIndex, session.presets.indices.contains(index) {
+            return session.presets[index].name
+        }
+        return nil
+    }
 
-            // MIDI Learn indicator
-            if let target = midiEngine.learningTarget {
-                Rectangle()
-                    .fill(colors.border)
-                    .frame(width: 1, height: 12)
-
-                HStack(spacing: 4) {
-                    Circle()
-                        .fill(colors.accent)
-                        .frame(width: 8, height: 8)
-                    Text("LEARNING: \(target.displayName)")
-                        .font(TEFonts.mono(10, weight: .bold))
-                        .foregroundColor(colors.accent)
-
-                    Button(action: { midiEngine.cancelMIDILearn() }) {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.caption)
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundColor(colors.secondaryText)
+    private var status: some View {
+        HStack(spacing: 14) {
+            if let problem = audioEngine.startFailure {
+                Label("Audio failed", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(colors.warning)
+                    .help(problem + " Check Audio settings and press Play to try again.")
+            } else {
+                HStack(spacing: 6) {
+                    Circle().fill(audioEngine.isRunning ? colors.success : colors.secondaryText).frame(width: 7, height: 7)
+                    Text(audioEngine.isRunning ? "Audio on" : "Audio off")
                 }
             }
-
-            Spacer()
-
-            // Mappings count
-            if !midiEngine.midiMappings.isEmpty {
-                Text("\(midiEngine.midiMappings.count) MAPPINGS")
-                    .font(TEFonts.mono(10))
-                    .foregroundColor(colors.secondaryText)
-
-                Rectangle()
-                    .fill(colors.border)
-                    .frame(width: 1, height: 12)
+            if midiEngine.isAvailable {
+                MacMIDIStatus(lastActivity: midiEngine.lastActivity, count: midiEngine.connectedSources.count, colors: colors)
+            } else {
+                Label("MIDI unavailable", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(colors.warning)
+                    .help("Open MIDI settings for recovery steps.")
+                    .fixedSize()
             }
-
-            // BPM
-            Text("\(midiEngine.currentBPM) BPM")
-                .font(TEFonts.mono(11, weight: .bold))
-                .monospacedDigit()
-                .foregroundColor(colors.primaryText)
-
-            Rectangle()
-                .fill(colors.border)
-                .frame(width: 1, height: 12)
-
-            // Scale info
-            Text("\(NoteName.from(midiValue: midiEngine.currentRootNote)?.displayName ?? "?") \(midiEngine.currentScaleType.rawValue)")
-                .font(TEFonts.mono(11, weight: .medium))
-                .foregroundColor(colors.primaryText)
+            if let target = midiEngine.learningTarget {
+                Text("Learning \(target.displayName)").foregroundStyle(colors.accentInk).lineLimit(1)
+                Button("Cancel", action: midiEngine.cancelMIDILearn).controlSize(.small)
+            } else if !midiEngine.midiMappings.isEmpty {
+                Text("\(midiEngine.midiMappings.count) mapped")
+            }
+            Spacer(minLength: 0)
+            if let selectionSummary {
+                Label(selectionSummary, systemImage: "speaker.wave.2.fill")
+                    .fontWeight(.semibold)
+                    .foregroundStyle(colors.primaryText)
+                    .lineLimit(1)
+            }
+            Text("\(midiEngine.currentBPM) BPM").monospacedDigit()
+            Text("\(NoteName.from(midiValue: midiEngine.currentRootNote)?.musicalName ?? "?") \(midiEngine.currentScaleType.rawValue)")
         }
+        .panelFont(.system(size: 12, weight: .medium))
+        .foregroundStyle(colors.secondaryText)
         .padding(.horizontal, 16)
-        .padding(.vertical, 8)
+        .frame(height: 34)
         .background(colors.sectionBackground)
-        .overlay(Rectangle().frame(height: colors.borderWidth).foregroundColor(colors.border), alignment: .top)
     }
 
     // MARK: - Actions
@@ -501,49 +359,76 @@ struct MixerView: View {
             audioInputDisplayName: kind == .audioInput ? audioEngine.currentInputName : nil
         )
         sessionStore.addChannel(config)
-        KeyframeDiscovery.shared.broadcastState()
+        discovery.broadcastState()
 
-        // Select the new channel
-        selectedChannelIndex = audioEngine.channelStrips.count - 1
+        selectedChannelID = channel.id
+        showInspector = true
     }
 
-    private func removeChannel(at index: Int) {
-        audioEngine.removeChannel(at: index)
-        sessionStore.removeChannel(at: index)
-        midiEngine.loadMappings(from: sessionStore.currentSession)
-        KeyframeDiscovery.shared.broadcastState()
-
-        if selectedChannelIndex == index {
-            selectedChannelIndex = nil
-        } else if let selected = selectedChannelIndex, selected > index {
-            selectedChannelIndex = selected - 1
-        }
+    private func removeChannel(id: UUID) {
+        guard let strip = audioEngine.channelStrips.firstIndex(where: { $0.id == id }),
+              let config = session.channels.firstIndex(where: { $0.id == id }) else { return }
+        if selectedChannelID == id { selectedChannelID = nil }
+        audioEngine.removeChannel(at: strip)
+        sessionStore.removeChannel(at: config)
+        midiEngine.loadMappings(from: sessionStore.currentSession, removingChannel: id)
+        discovery.broadcastState()
     }
 
-    /// A channel's configuration, followed by id: a plugin can finish loading after other
-    /// channels were removed and this one moved.
-    private func binding(for index: Int) -> Binding<MacChannelConfiguration> {
-        let channel = audioEngine.channelStrips[index]
-        return Binding(
+    private func binding(for channel: MacChannelStrip) -> Binding<MacChannelConfiguration> {
+        Binding(
             get: {
-                sessionStore.currentSession.channels.first { $0.id == channel.id }
-                    ?? MacChannelConfiguration(id: channel.id, name: channel.name)
+                session.channels.first { $0.id == channel.id } ?? MacChannelConfiguration(id: channel.id, name: channel.name)
             },
-            set: { newValue in
-                sessionStore.updateChannel(newValue)
+            set: { updated in
+                // An AU can finish loading after a different show has opened.
                 guard audioEngine.channelStrips.contains(where: { $0 === channel }) else { return }
-                if newValue.kind == .audioInput, channel.kind != .audioInput {
+                sessionStore.updateChannel(updated)
+                if updated.kind == .audioInput, channel.kind != .audioInput {
                     audioEngine.useAudioInput(for: channel)
-                } else if newValue.kind == .instrument, channel.kind != .instrument {
+                } else if updated.kind == .instrument, channel.kind != .instrument {
                     audioEngine.useInstrumentSource(for: channel)
                 }
-                KeyframeDiscovery.shared.broadcastChannelState()
+                discovery.broadcastChannelState()
             }
         )
     }
 }
 
-// MARK: - TE Channel Strip View
+/// Expire even if audio is stopped and no more MIDI events arrive.
+private struct MacMIDIStatus: View {
+    let lastActivity: Date?
+    let count: Int
+    let colors: ThemeColors
+    @State private var active = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle().fill(active ? colors.success : colors.border).frame(width: 7, height: 7)
+                .accessibilityHidden(true)
+            Text("MIDI \(count)")
+                .accessibilityLabel(count == 1 ? "1 MIDI input" : "\(count) MIDI inputs")
+                .accessibilityValue(active ? "Receiving" : "Idle")
+        }
+        .task(id: lastActivity) {
+            let remaining = (lastActivity?.timeIntervalSinceNow ?? -1) + 1
+            guard remaining > 0 else { active = false; return }
+            active = true
+            do { try await Task.sleep(for: .seconds(min(remaining, 1))) }
+            catch { return }
+            active = false
+        }
+    }
+}
+
+private func mappingOutline(learning: Bool, mapped: Bool, colors: ThemeColors) -> some View {
+    RoundedRectangle(cornerRadius: ThemeStyle.radius(7)).strokeBorder(learning ? colors.accent : (mapped ? colors.input : Color.clear), lineWidth: 2)
+        .allowsHitTesting(false)
+}
+
+private extension Float {
+    var percentLabel: String { "\(Int(((isFinite ? self : 0) * 100).rounded()))%" }
+}
 
 struct TEChannelStripView: View {
     @ObservedObject var channel: MacChannelStrip
@@ -553,9 +438,10 @@ struct TEChannelStripView: View {
     var onSelect: () -> Void
     var onRemove: () -> Void
     let colors: ThemeColors
-    var containerHeight: CGFloat? = nil  // Optional height to stretch to
 
     @State private var showingPluginBrowser = false
+    @State private var unavailable = false
+    @ObservedObject private var editors = PluginWindowManager.shared
 
     /// Check if this channel is the current MIDI learn target
     private var isLearningVolume: Bool {
@@ -576,129 +462,193 @@ struct TEChannelStripView: View {
         midiEngine.midiMappings.contains { $0.target == .channelMute && $0.targetChannelId == channel.id }
     }
 
+
+    private var inputMissing: Bool {
+        config.kind == .instrument && midiEngine.isSourceMissing(channel.midiSourceName)
+    }
+
+    private var sourceStatus: String {
+        if inputMissing { return MacInputWarning.message(for: channel.midiSourceName) }
+        return config.kind == .audioInput ? "Audio input" : (channel.midiSourceName ?? "All MIDI inputs")
+    }
+
+    private var effectWarning: String? {
+        let affected = channel.effectSlots.compactMap { slot -> String? in
+            if slot.keepsSavedState { return "\(slot.info.name) · Saved settings unavailable" }
+            if slot.unit == nil && !channel.isLoading { return "\(slot.info.name) · Not loaded" }
+            return nil
+        }
+        return affected.isEmpty ? nil : affected.joined(separator: ", ")
+    }
+
+    private var marker: String { String(format: "%02d", channel.index + 1) }
+
     var body: some View {
-        VStack(spacing: 0) {
-            // Top section (fixed height)
-            VStack(spacing: 6) {
-                channelNameView
-                instrumentSlotView
-            }
-            .padding(.bottom, 6)
-
-            // Meter section (stretches to fill available space)
-            stretchingMeterView
-
-            // Bottom section (fixed height)
-            VStack(spacing: 6) {
-                volumeFaderView
-                volumeValueView
-                muteSoloButtons
-                removeButton
-            }
-            .padding(.top, 6)
-        }
-        .padding(8)
-        .frame(width: 72, height: containerHeight)
-        .background(isSelected ? colors.accent.opacity(0.1) : colors.controlBackground)
-        .overlay(Rectangle().strokeBorder(isSelected ? colors.accent : colors.border, lineWidth: colors.borderWidth))
-        .onTapGesture { onSelect() }
-        .sheet(isPresented: $showingPluginBrowser) {
-            PluginBrowserView(channel: channel, config: $config)
-        }
-    }
-
-    // Meter that stretches to fill available space
-    private var stretchingMeterView: some View {
-        GeometryReader { geometry in
-            TEMeterView(level: channel.peakLevel, colors: colors)
-                .frame(width: 20, height: geometry.size.height)
-                .frame(maxWidth: .infinity)
-        }
-    }
-
-    // MARK: - Subviews
-
-    private var channelNameView: some View {
-        VStack(spacing: 2) {
-            Text(config.name.uppercased())
-                .font(TEFonts.mono(10, weight: .bold))
-                .foregroundColor(colors.primaryText)
-                .lineLimit(1)
-
-            if midiEngine.isSourceMissing(channel.midiSourceName) {
-                Text("SOURCE MISSING")
-                    .font(TEFonts.mono(7, weight: .bold))
-                    .foregroundColor(colors.warning)
+        VStack(spacing: 9) {
+            Button(action: onSelect) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 5) {
+                        Image(systemName: config.kind == .instrument ? "pianokeys" : "waveform")
+                        Text(marker).font(TEFonts.mono(12, weight: .semibold))
+                        Spacer(minLength: 0)
+                        Image(systemName: "slider.horizontal.3")
+                    }
+                    .foregroundStyle(isSelected ? colors.accentInk : colors.secondaryText)
+                    Text(config.name)
+                        .panelFont(.system(size: 14, weight: .semibold))
+                        .lineLimit(2, reservesSpace: true)
+                        .multilineTextAlignment(.leading)
+                    // Reserve the same height for both states so one missing
+                    // keyboard cannot move a single channel's fader.
+                    Group {
+                        if inputMissing {
+                            HStack(spacing: 3) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                Text("Input offline")
+                            }
+                            .foregroundStyle(colors.warning)
+                        } else {
+                            Text(sourceStatus).foregroundStyle(colors.secondaryText)
+                        }
+                    }
                     .lineLimit(1)
-                    .minimumScaleFactor(0.7)
-                    .help("“\(channel.midiSourceName ?? "")” is not connected. Any source on this MIDI channel can play this instrument until it returns.")
+                    .minimumScaleFactor(0.88)
+                    .frame(height: 15)
+                    .help(sourceStatus)
+                }
+                .panelFont(.system(size: 11, weight: .medium))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Edit \(config.name)")
+            .accessibilityValue(sourceStatus)
+            .accessibilityIdentifier("mac.channel.\(channel.index + 1)")
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .help("Edit \(config.name)")
+            instrumentSlot
+            HStack(spacing: 10) {
+                TEVerticalFader(value: $channel.volume, colors: colors, label: "\(config.name) volume")
+                    .overlay { mappingOutline(learning: isLearningVolume, mapped: hasVolumeMapping, colors: colors) }
+                    .contextMenu { volumeContextMenu }
+                    .accessibilityIdentifier("mac.channel.\(channel.index + 1).volume")
+                TEMeterView(level: channel.peakLevel, colors: colors)
+            }
+            .padding(.horizontal, 8)
+            Text(channel.volume.percentLabel)
+                .font(TEFonts.mono(15, weight: .bold))
+                .accessibilityHidden(true)
+            HStack(spacing: 5) {
+                Button { channel.isMuted.toggle() } label: { Text("M").frame(maxWidth: .infinity) }
+                    .buttonStyle(MacButtonStyle(colors, channel.isMuted ? .mute : .standard))
+                    .overlay { mappingOutline(learning: isLearningMute, mapped: hasMuteMapping, colors: colors) }
+                    .contextMenu { muteContextMenu }
+                    .help(channel.isMuted ? "Unmute \(config.name)" : "Mute \(config.name)")
+                    .accessibilityLabel("Mute \(config.name)")
+                    .accessibilityValue(channel.isMuted ? "On" : "Off")
+                    .accessibilityIdentifier("mac.channel.\(channel.index + 1).mute")
+                Button { channel.isSoloed.toggle() } label: { Text("S").frame(maxWidth: .infinity) }
+                    .buttonStyle(MacButtonStyle(colors, channel.isSoloed ? .selected : .standard))
+                    .help(channel.isSoloed ? "Unsolo \(config.name)" : "Solo \(config.name)")
+                    .accessibilityLabel("Solo \(config.name)")
+                    .accessibilityValue(channel.isSoloed ? "On" : "Off")
+                    .accessibilityIdentifier("mac.channel.\(channel.index + 1).solo")
+            }
+            HStack(spacing: 4) {
+                let warning = effectWarning
+                Button(action: onSelect) {
+                    HStack(spacing: 4) {
+                        if warning != nil { Image(systemName: "exclamationmark.triangle.fill") }
+                        Text("\(config.effects.count) FX")
+                    }
+                    .font(TEFonts.mono(12, weight: .medium))
+                    .foregroundStyle(warning == nil ? colors.secondaryText : colors.warning)
+                }
+                .help(warning ?? "Channel effects")
+                .accessibilityLabel("Effects for \(config.name)")
+                .accessibilityValue(warning ?? "\(config.effects.count)")
+                Spacer(minLength: 0)
+                Button(action: onRemove) { Image(systemName: "trash") }
+                    .help("Remove \(config.name)…")
+                    .accessibilityLabel("Remove \(config.name)")
+            }
+            .buttonStyle(MacButtonStyle(colors, .plain))
+            .foregroundStyle(colors.secondaryText)
         }
-        .frame(width: 56)
+        .padding(11)
+        .frame(width: 132)
+        .background(colors.sectionBackground, in: RoundedRectangle(cornerRadius: ThemeStyle.radius(12)))
+        .overlay {
+            RoundedRectangle(cornerRadius: ThemeStyle.radius(12))
+                .strokeBorder(isSelected ? colors.accentInk : colors.border, lineWidth: isSelected ? 2 : colors.borderWidth)
+                .allowsHitTesting(false)
+        }
+        .alert("No plugin editor", isPresented: $unavailable) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("This Audio Unit didn’t provide an editor. You can still use its sound in the mixer.")
+        }
+        .sheet(isPresented: $showingPluginBrowser) { PluginBrowserSheet(channel: channel, config: $config, colors: colors) }
     }
 
-    private var instrumentSlotView: some View {
+    private var openingInstrument: Bool { editors.waiting.contains(channel.instrumentWindowId) }
+
+    private var instrumentSlot: some View {
         Button(action: instrumentSlotAction) {
-            VStack(spacing: 2) {
+            Group {
                 if config.kind == .audioInput {
-                    Text("AUDIO")
-                        .font(TEFonts.mono(8, weight: .bold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(Color.blue)
+                    Text(config.audioInputDisplayName ?? "System input")
+                } else if openingInstrument {
+                    Label("Cancel", systemImage: "xmark.circle")
                 } else if let info = channel.instrumentInfo {
-                    Text(info.name)
-                        .font(TEFonts.mono(8))
-                        .lineLimit(2)
-                        .foregroundColor(channel.hasUnreadableInstrumentState ? colors.warning : colors.primaryText)
+                    Text(info.name).foregroundStyle(channel.hasUnreadableInstrumentState ? colors.warning : colors.primaryText)
                 } else if let missing = config.instrument {
-                    // Declared in the show but not running here
-                    Text(missing.name)
-                        .font(TEFonts.mono(8))
-                        .lineLimit(2)
-                        .foregroundColor(colors.warning)
+                    Label(missing.name, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(colors.warning)
                         .help("“\(missing.name)” is not loaded on this Mac. It stays in the session.")
                 } else {
-                    Image(systemName: "plus")
-                        .font(TEFonts.mono(12, weight: .bold))
-                        .foregroundColor(colors.secondaryText)
+                    Label("Instrument", systemImage: "plus")
                 }
             }
-            .frame(width: 56, height: 32)
-            .background(colors.controlBackground)
-            .overlay(
-                Rectangle()
-                    .strokeBorder(style: StrokeStyle(lineWidth: colors.borderWidth, dash: channel.instrumentInfo == nil ? [4, 2] : []))
-                    .foregroundColor(colors.border)
-            )
+            .panelFont(.system(size: 12, weight: .medium))
+            .multilineTextAlignment(.center)
+            .lineLimit(2)
+            .padding(.horizontal, 4)
+            .frame(maxWidth: .infinity, minHeight: 38)
+            .background(colors.field, in: RoundedRectangle(cornerRadius: ThemeStyle.radius(7)))
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(config.kind == .audioInput)
+        .help(instrumentLabel)
+        .accessibilityLabel(instrumentLabel)
+        .accessibilityIdentifier("mac.channel.\(channel.index + 1).plugin")
+    }
+
+    private var instrumentLabel: String {
+        if config.kind == .audioInput {
+            return "Input for \(config.name), \(config.audioInputDisplayName ?? "System input")"
+        }
+        if let info = channel.instrumentInfo, channel.isInstrumentLoaded {
+            if openingInstrument { return "Cancel opening \(info.name) for \(config.name)" }
+            return "Open \(info.name) for \(config.name)"
+        }
+        if let missing = config.instrument {
+            return "Choose an instrument for \(config.name). \(missing.name) is unavailable."
+        }
+        return "Choose an instrument for \(config.name)"
     }
 
     private func instrumentSlotAction() {
         guard config.kind == .instrument else { return }
-        if channel.isInstrumentLoaded {
-            // Open plugin editor window
-            PluginWindowManager.shared.openInstrumentEditor(for: channel, channelName: config.name)
+        if openingInstrument {
+            editors.cancelOpening(id: channel.instrumentWindowId)
+        } else if channel.isInstrumentLoaded {
+            editors.openInstrumentEditor(for: channel, channelName: config.name) { unavailable = true }
         } else {
             // Show plugin browser to add instrument
             showingPluginBrowser = true
         }
-    }
-
-    private var volumeFaderView: some View {
-        TEVerticalFader(value: $channel.volume, colors: colors)
-            .frame(width: 44, height: 160)
-            .overlay(
-                Rectangle()
-                    .strokeBorder(isLearningVolume ? colors.accent : (hasVolumeMapping ? Color.blue : Color.clear), lineWidth: 2)
-                    .animation(.easeInOut(duration: 0.5).repeatForever(autoreverses: true), value: isLearningVolume)
-            )
-            .contextMenu {
-                volumeContextMenu
-            }
     }
 
     @ViewBuilder
@@ -711,6 +661,7 @@ struct TEChannelStripView: View {
             Button("MIDI Learn Volume") {
                 midiEngine.startMIDILearn(for: .channelVolume(channelId: channel.id, name: config.name))
             }
+            .disabled(!midiEngine.isAvailable)
 
             if hasVolumeMapping {
                 Button("Clear Volume Mapping") {
@@ -724,38 +675,6 @@ struct TEChannelStripView: View {
         }
     }
 
-    private var volumeValueView: some View {
-        Text("\(Int(channel.volume * 100))")
-            .font(TEFonts.mono(12, weight: .bold))
-            .foregroundColor(colors.primaryText)
-            .monospacedDigit()
-    }
-
-    private var muteSoloButtons: some View {
-        HStack(spacing: 4) {
-            muteButton
-            soloButton
-        }
-    }
-
-    private var muteButton: some View {
-        Button(action: { channel.isMuted.toggle() }) {
-            Text("M")
-                .font(TEFonts.mono(10, weight: .bold))
-                .frame(width: 24, height: 22)
-                .background(channel.isMuted ? colors.error : colors.controlBackground)
-                .foregroundColor(channel.isMuted ? .white : colors.primaryText)
-                .overlay(
-                    Rectangle()
-                        .strokeBorder(isLearningMute ? colors.accent : (hasMuteMapping ? Color.blue : colors.border), lineWidth: colors.borderWidth)
-                )
-        }
-        .buttonStyle(.plain)
-        .contextMenu {
-            muteContextMenu
-        }
-    }
-
     @ViewBuilder
     private var muteContextMenu: some View {
         if isLearningMute {
@@ -766,6 +685,7 @@ struct TEChannelStripView: View {
             Button("MIDI Learn Mute") {
                 midiEngine.startMIDILearn(for: .channelMute(channelId: channel.id, name: config.name))
             }
+            .disabled(!midiEngine.isAvailable)
 
             if hasMuteMapping {
                 Button("Clear Mute Mapping") {
@@ -779,363 +699,152 @@ struct TEChannelStripView: View {
         }
     }
 
-    private var soloButton: some View {
-        Button(action: { channel.isSoloed.toggle() }) {
-            Text("S")
-                .font(TEFonts.mono(10, weight: .bold))
-                .frame(width: 24, height: 22)
-                .background(channel.isSoloed ? colors.warning : colors.controlBackground)
-                .foregroundColor(channel.isSoloed ? TEColors.black : colors.primaryText)
-                .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-        }
-        .buttonStyle(.plain)
-    }
-
-    private var removeButton: some View {
-        Button(action: onRemove) {
-            Image(systemName: "trash")
-                .font(TEFonts.mono(10))
-                .foregroundColor(colors.secondaryText)
-        }
-        .buttonStyle(.plain)
-    }
 }
 
-// MARK: - TE Vertical Fader
-
+// The visible thumb and pointer share the same travel, including at 0 and 100%.
 struct TEVerticalFader: View {
     @Binding var value: Float
     let colors: ThemeColors
-
-    @State private var isDragging = false
+    let label: String
+    private var level: CGFloat { value.isFinite ? CGFloat(min(max(value, 0), 1)) : 0 }
 
     var body: some View {
-        GeometryReader { geometry in
-            let height = max(1, geometry.size.height)  // Avoid division by zero
-            let safeValue = value.isFinite ? value : 0
-
-            ZStack(alignment: .bottom) {
-                // Track background
-                Rectangle()
-                    .fill(colors.controlBackground)
-
-                // Fill
-                Rectangle()
-                    .fill(colors.accent)
-                    .frame(height: max(0, height * CGFloat(safeValue)))
-
-                // Handle line
-                Rectangle()
-                    .fill(colors.border)
-                    .frame(height: 4)
-                    .offset(y: -height * CGFloat(safeValue) + 2)
+        GeometryReader { proxy in
+            let height = max(1, proxy.size.height - 20)
+            ZStack(alignment: .top) {
+                Canvas { context, size in
+                    for i in 0...20 {
+                        let long = i.isMultiple(of: 5)
+                        let inset: CGFloat = long ? 1 : 6
+                        let tick = CGRect(x: inset, y: height * CGFloat(i) / 20 + 10, width: size.width - inset * 2, height: 1)
+                        context.fill(Path(tick), with: .color(colors.primaryText.opacity(long ? 0.30 : 0.14)))
+                    }
+                }
+                Capsule().fill(colors.rail)
+                    .frame(width: 8)
+                    .overlay(alignment: .bottom) {
+                        Capsule().fill(colors.railFill).frame(width: 4, height: height * level)
+                    }
+                    .padding(.vertical, 10)
+                FaderCap(colors: colors)
+                    .frame(maxWidth: 44)
+                    .frame(height: 20)
+                    .offset(y: height * (1 - level))
             }
-            .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { gesture in
-                        isDragging = true
-                        let newValue = 1.0 - Float(gesture.location.y / height)
-                        value = max(0, min(1, newValue))
-                    }
-                    .onEnded { _ in
-                        isDragging = false
-                    }
-            )
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
+                value = min(1, max(0, 1 - Float((drag.location.y - 10) / height)))
+            })
         }
+        .frame(minWidth: 42, minHeight: 64)
+        .focusable()
+        .onKeyPress(.upArrow) { adjust(0.01) }
+        .onKeyPress(.downArrow) { adjust(-0.01) }
+        // Keep the custom drawing and mouse gesture. AppKit needs a slider
+        // role and a numeric range as well as the spoken percentage.
+        .accessibilityRepresentation {
+            Slider(value: $value, in: 0...1) { Text(label) }
+                .accessibilityLabel(label)
+                .accessibilityValue(value.percentLabel)
+                .accessibilityAdjustableAction { direction in
+                    // A stepped slider rounds the saved level before moving it.
+                    _ = adjust(direction == .increment ? 0.01 : -0.01)
+                }
+        }
+        .help("\(label) · Right-click for MIDI Learn")
+    }
+
+    private func adjust(_ step: Float) -> KeyPress.Result {
+        // The macOS key callback can run inside a SwiftUI view update.
+        // Read the live binding on the next turn so repeated steps accumulate.
+        DispatchQueue.main.async { value = min(1, max(0, value + step)) }
+        return .handled
     }
 }
-
-// MARK: - TE Meter View
 
 struct TEMeterView: View {
     let level: Float
     let colors: ThemeColors
 
-    private let segmentCount = 12
-
     var body: some View {
-        GeometryReader { geometry in
-            let height = max(1, geometry.size.height)  // Avoid division by zero
-            let safeLevel = level.isFinite ? level : 0
-
-            VStack(spacing: 1) {
-                ForEach((0..<segmentCount).reversed(), id: \.self) { index in
-                    let segmentDB = dBForSegment(index)
-                    let isLit = Double(safeLevel) >= segmentDB
-
-                    Rectangle()
-                        .fill(colorForSegment(index, isLit: isLit))
-                        .frame(height: max(0, height / CGFloat(segmentCount) - 1))
-                }
-            }
-            .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-        }
-    }
-
-    private func dBForSegment(_ index: Int) -> Double {
-        let range = 60.0
-        return -range + (Double(index) / Double(segmentCount - 1)) * range
-    }
-
-    private func colorForSegment(_ index: Int, isLit: Bool) -> Color {
-        let db = dBForSegment(index)
-
-        if !isLit {
-            return colors.controlBackground
-        }
-
-        if db > -6 {
-            return colors.error
-        } else if db > -12 {
-            return colors.warning
-        } else {
-            return colors.success
-        }
+        let fraction = level.isFinite ? CGFloat(min(1, max(0, (level + 60) / 60))) : 0
+        MeterLights(fraction: fraction, colors: colors, steps: 24, warningStart: 0.8, clipStart: 0.9)
+            .frame(width: 7)
+            .padding(.vertical, 10)
     }
 }
 
-// MARK: - Plugin Browser View (keep existing, just style it)
-
-struct PluginBrowserView: View {
-    @Environment(\.dismiss) var dismiss
-    @ObservedObject var channel: MacChannelStrip
-    @Binding var config: MacChannelConfiguration
-    @ObservedObject var themeProvider: ThemeProvider = .shared
-
-    @StateObject private var pluginManager = MacPluginManager.shared
-
-    @State private var selectedTab = 0
-    @State private var searchText = ""
-
-    private var colors: ThemeColors { themeProvider.colors }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            // Header
-            HStack {
-                Text("PLUGIN BROWSER")
-                    .font(TEFonts.mono(14, weight: .bold))
-                    .foregroundColor(colors.primaryText)
-                Spacer()
-                Button("DONE") { dismiss() }
-                    .font(TEFonts.mono(11, weight: .bold))
-            }
-            .padding()
-            .background(colors.sectionBackground)
-
-            // Tabs
-            HStack(spacing: 0) {
-                Button(action: { selectedTab = 0 }) {
-                    Text("INSTRUMENTS")
-                        .font(TEFonts.mono(11, weight: .bold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .background(selectedTab == 0 ? colors.accent : colors.controlBackground)
-                        .foregroundColor(selectedTab == 0 ? .white : colors.primaryText)
-                }
-                .buttonStyle(.plain)
-
-                Button(action: { selectedTab = 1 }) {
-                    Text("EFFECTS")
-                        .font(TEFonts.mono(11, weight: .bold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .background(selectedTab == 1 ? colors.accent : colors.controlBackground)
-                        .foregroundColor(selectedTab == 1 ? .white : colors.primaryText)
-                }
-                .buttonStyle(.plain)
-            }
-            .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-            .padding(.horizontal)
-
-            // Search
-            TextField("SEARCH", text: $searchText)
-                .font(TEFonts.mono(12))
-                .textFieldStyle(.plain)
-                .padding(8)
-                .background(colors.controlBackground)
-                .overlay(Rectangle().strokeBorder(colors.border, lineWidth: colors.borderWidth))
-                .padding()
-
-            // Plugin list
-            List {
-                ForEach(filteredPlugins) { plugin in
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(plugin.name)
-                                .font(TEFonts.mono(12, weight: .medium))
-                                .foregroundColor(colors.primaryText)
-                            Text(plugin.manufacturerName)
-                                .font(TEFonts.mono(10))
-                                .foregroundColor(colors.secondaryText)
-                        }
-                        Spacer()
-                    }
-                    .padding(.vertical, 8)
-                    .padding(.horizontal, 4)
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        loadPlugin(plugin)
-                    }
-                }
-            }
-            .listStyle(.plain)
-        }
-        .frame(minWidth: 400, idealWidth: 450, minHeight: 500, idealHeight: 600)
-        .background(colors.windowBackground)
-    }
-
-    private var filteredPlugins: [MacPluginInfo] {
-        let plugins = selectedTab == 0 ? pluginManager.availableInstruments : pluginManager.availableEffects
-
-        if searchText.isEmpty {
-            return plugins
-        }
-
-        return plugins.filter {
-            $0.name.localizedCaseInsensitiveContains(searchText) ||
-            $0.manufacturerName.localizedCaseInsensitiveContains(searchText)
-        }
-    }
-
-    private func loadPlugin(_ plugin: MacPluginInfo) {
-        let configBinding = $config
-        let channelName = config.name
-
-        if selectedTab == 0 {
-            let instrument = MacPluginConfiguration(plugin)
-            channel.loadInstrument(instrument) { [channel] success, error in
-                guard success else { return }
-                configBinding.wrappedValue.instrument = instrument
-
-                // Auto-open the plugin editor window
-                PluginWindowManager.shared.openInstrumentEditor(
-                    for: channel,
-                    channelName: channelName
-                )
-            }
-        } else {
-            let effect = MacPluginConfiguration(plugin)
-            channel.addEffect(effect) { [channel] success, error in
-                guard success else { return }
-                configBinding.wrappedValue.insertEffect(effect, inOrderOf: channel.effectSlots)
-
-                // Auto-open the effect editor window
-                if let effectIndex = channel.effectSlots.firstIndex(where: { $0.id == effect.id }) {
-                    PluginWindowManager.shared.openEffectEditor(
-                        for: channel,
-                        effectIndex: effectIndex,
-                        channelName: channelName
-                    )
-                }
-            }
-        }
-
-        dismiss()
-    }
-}
-
-// MARK: - Compact Save Button (for header)
 
 struct CompactSaveButton: View {
     let isDirty: Bool
     let colors: ThemeColors
-    /// Returns true when the document was written
     let onSave: () -> Bool
-
-    @State private var showSavedFeedback = false
+    @State private var saved = false
+    @State private var reset: Task<Void, Never>?
 
     var body: some View {
-        Button(action: {
+        Button {
             guard onSave() else { return }
-
-            // Show "saved" feedback
-            withAnimation(.easeInOut(duration: 0.15)) {
-                showSavedFeedback = true
+            reset?.cancel()
+            saved = true
+            reset = Task {
+                try? await Task.sleep(for: .seconds(1.4))
+                if !Task.isCancelled { saved = false }
             }
-
-            // Reset after delay
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
-                withAnimation(.easeOut(duration: 0.2)) {
-                    showSavedFeedback = false
-                }
-            }
-        }) {
-            Image(systemName: showSavedFeedback ? "checkmark" : "square.and.arrow.down")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundColor(showSavedFeedback ? colors.success : (isDirty ? colors.accent : colors.secondaryText))
+        } label: {
+            Image(systemName: saved && !isDirty ? "checkmark" : "square.and.arrow.down")
+                .foregroundStyle(saved && !isDirty ? colors.success : (isDirty ? colors.accentInk : colors.secondaryText))
         }
-        .buttonStyle(.plain)
-        .help(isDirty ? "Save Session (unsaved changes)" : "Save Session")
+        .buttonStyle(MacButtonStyle(colors, .plain))
+        .accessibilityLabel(saved && !isDirty ? "Saved" : "Save session")
+        .help(isDirty ? "Save session (unsaved changes)" : "Save session")
+        .onDisappear { reset?.cancel() }
     }
 }
 
-// MARK: - Loading Screen
-
-/// Loading screen displayed during app startup while plugins are being restored
 struct LoadingScreen: View {
-    let progress: String
+    @ObservedObject var audioEngine: MacAudioEngine
     let colors: ThemeColors
-
-    @State private var dotCount = 0
-    @State private var logoScale: CGFloat = 0.8
-    @State private var timer: Timer?
+    @State private var takingTime = false
 
     var body: some View {
-        ZStack {
-            colors.windowBackground.ignoresSafeArea()
-
-            VStack(spacing: 32) {
-                // Logo
-                VStack(spacing: 8) {
-                    Text("KEYFRAME")
-                        .font(TEFonts.display(32, weight: .black))
-                        .foregroundColor(colors.primaryText)
-                        .tracking(6)
-                        .scaleEffect(logoScale)
-
-                    Rectangle()
-                        .fill(colors.accent)
-                        .frame(width: 120, height: 4)
-                }
-
-                // Loading indicator
-                VStack(spacing: 16) {
-                    // Animated dots
-                    HStack(spacing: 8) {
-                        ForEach(0..<3, id: \.self) { index in
-                            Circle()
-                                .fill(index <= dotCount ? colors.accent : colors.secondaryText.opacity(0.3))
-                                .frame(width: 10, height: 10)
-                        }
+        VStack(spacing: 20) {
+            HStack(spacing: 10) {
+                KeyframeMark(height: 18, colors: colors)
+                Text("KEYFRAME")
+                    .panelFont(.system(size: 23, weight: .black))
+                    .tracking(1.5)
+                    .foregroundStyle(colors.primaryText)
+            }
+            ProgressView().controlSize(.small)
+            Text(audioEngine.restorationProgress.isEmpty ? "Preparing audio…" : audioEngine.restorationProgress)
+                .foregroundStyle(colors.secondaryText)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
+            if takingTime {
+                let waiting = audioEngine.channelStrips.flatMap(\.pendingPluginNames)
+                if !waiting.isEmpty {
+                    VStack(spacing: 8) {
+                        Text("Waiting for \(waiting.joined(separator: ", "))")
+                            .fontWeight(.medium)
+                            .lineLimit(2)
+                            .help(waiting.joined(separator: ", "))
+                        Text("You can skip the remaining plugins for now. Their settings stay in the session.")
+                            .foregroundStyle(colors.secondaryText)
                     }
-
-                    // Progress text
-                    Text(progress.isEmpty ? "INITIALIZING" : progress.uppercased())
-                        .font(TEFonts.mono(11, weight: .medium))
-                        .foregroundColor(colors.secondaryText)
-                        .lineLimit(1)
-                        .frame(maxWidth: 280)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 370)
+                    Button("Continue with loaded plugins", action: audioEngine.continueWithLoadedPlugins)
+                        .buttonStyle(MacButtonStyle(colors))
                 }
             }
         }
-        .onAppear {
-            // Animate logo scale
-            withAnimation(.easeOut(duration: 0.5)) {
-                logoScale = 1.0
-            }
-
-            // Animate loading dots
-            timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { _ in
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    dotCount = (dotCount + 1) % 4
-                }
-            }
+        .task {
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            takingTime = true
         }
-        .onDisappear {
-            timer?.invalidate()
-            timer = nil
-        }
+        .padding(22)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(colors.windowBackground)
     }
 }
