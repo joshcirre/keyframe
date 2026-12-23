@@ -83,6 +83,45 @@ extension AcousticTests {
         XCTAssertEqual(SetlistConverter.problems(in: s, expected: [:], installed: Set(instruments.map(\.id))), [])
     }
 
+    func testBloomMirrorsInputFormatOnMonoAndStereoInterfaces() async throws {
+        try XCTSkipUnless(DeviceInventory.Plugin.installed().contains { $0.id == GuitarSetup.bloomID },
+                          "Install the Bloom app on this test device.")
+        let session = try show()
+        let routes: [(Double, AVAudioChannelCount, AVAudioFrameCount)] = [
+            (44_100, 1, 128), (44_100, 2, 512), (48_000, 1, 128), (96_000, 1, 256)
+        ]
+        for (rate, channels, frames) in routes {
+            let graph = AVAudioEngine()
+            let input = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: rate, channels: channels))
+            let output = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2))
+            try graph.enableManualRenderingMode(.offline, format: output, maximumFrameCount: frames)
+            let signal = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: input, frameCapacity: 4096))
+            XCTAssertTrue(graph.inputNode.setManualRenderingInputPCMFormat(input) { count in
+                signal.frameLength = count
+                for ch in 0..<Int(channels) {
+                    signal.floatChannelData![ch].update(repeating: 0.04, count: Int(count))
+                }
+                return UnsafePointer(signal.audioBufferList)
+            })
+            let engine = AudioEngine(engine: graph, usesAudioSession: false)
+            defer { engine.stop() }
+            await withCheckedContinuation { continuation in
+                engine.restorePlugins(from: session.channels) { continuation.resume() }
+            }
+            engine.recall(session.songs[0])
+            engine.start()
+            let effect = try XCTUnwrap(engine.channelStrips.first?.effects.first?.auAudioUnit)
+            XCTAssertEqual(effect.inputBusses[0].format, output)
+            XCTAssertEqual(effect.outputBusses[0].format, output)
+            XCTAssertTrue(engine.canArmBloom, "No input at \(rate) Hz, \(channels) ch")
+            guard engine.isRunning else { continue }
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: output, frameCapacity: frames))
+            for _ in 0..<10 { XCTAssertEqual(try graph.renderOffline(frames, to: buffer), .success) }
+            XCTAssertGreaterThan(abs(buffer.floatChannelData![0][Int(frames)-1]), 0.001)
+            XCTAssertGreaterThan(abs(buffer.floatChannelData![1][Int(frames)-1]), 0.001)
+        }
+    }
+
     /// Also runs on a clean simulator without a test-only plug-in bundled in the app.
     func testInstalledBloomFromAudioToIndependentSamplerLayers() async throws {
         let installed = DeviceInventory.Plugin.installed()

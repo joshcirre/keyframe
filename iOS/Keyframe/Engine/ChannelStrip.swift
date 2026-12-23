@@ -743,8 +743,7 @@ final class ChannelStrip: Identifiable {
         }
 
         // Build the chain: Source -> Effects -> Mixer
-        // Use nil format to let AVAudioEngine auto-negotiate between nodes.
-        // This avoids kAudioUnitErr_FormatNotSupported (-10868) crashes.
+        // Negotiate automatically except where a node has a specific bus requirement.
         var previousNode: AVAudioNode? = sourceNode
 
         for (i, effect) in effects.enumerated() {
@@ -781,8 +780,17 @@ final class ChannelStrip: Identifiable {
     }
 
     /// The input mixer hands stereo to the effects whatever the hardware provides, because
-    /// many effects refuse mono or multichannel input. Other nodes negotiate their format.
+    /// many effects refuse mono or multichannel input.
     private func connectionFormat(from node: AVAudioNode) -> AVAudioFormat? {
+        // Bloom is an in-place effect. With a nil format, AVAudioEngine can
+        // leave its output at 48 kHz even after connecting a 44.1 kHz input.
+        // Match the actual upstream bus on every rebuild, including route changes.
+        if let unit = node as? AVAudioUnit {
+            let desc = unit.audioComponentDescription
+            let codes = DeviceInventory.Plugin.Codes(type: desc.componentType, subtype: desc.componentSubType,
+                                                       manufacturer: desc.componentManufacturer)
+            if codes.id == GuitarSetup.bloomID { return unit.inputFormat(forBus: 0) }
+        }
         guard node === inputMixer, let engine else { return nil }
         let sampleRate = engine.hardwareOutputFormat.sampleRate
         return AVAudioFormat(standardFormatWithSampleRate: sampleRate > 0 ? sampleRate : 48000, channels: 2)
