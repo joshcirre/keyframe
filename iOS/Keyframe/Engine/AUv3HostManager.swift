@@ -16,6 +16,7 @@ final class AUv3HostManager {
 
     private(set) var availableInstruments: [AVAudioUnitComponent] = []
     private(set) var availableEffects: [AVAudioUnitComponent] = []
+    private(set) var effectVariants = EffectVariants()
     private(set) var isScanning = false
 
     // MARK: - Component Manager
@@ -45,7 +46,7 @@ final class AUv3HostManager {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.scanForPlugins()
+            MainActor.assumeIsolated { self?.scanForPlugins() }
         }
     }
     
@@ -95,6 +96,9 @@ final class AUv3HostManager {
             
             DispatchQueue.main.async {
                 self?.availableInstruments = sortedInstruments
+                self?.effectVariants = EffectVariants(allEffects.map {
+                    ($0.name, $0.manufacturerName, $0.audioComponentDescription.componentType)
+                })
                 self?.availableEffects = allEffects
                 self?.isScanning = false
                 

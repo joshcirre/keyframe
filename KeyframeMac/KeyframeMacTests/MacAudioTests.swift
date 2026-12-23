@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreAudioKit
 import XCTest
 
 // MARK: - Test Plugins
@@ -10,6 +11,13 @@ final class TestAudioUnit: AUAudioUnit {
 
     private(set) var receivedMIDI: [[UInt8]] = []
     var sound = "factory"
+    var holdEditors = false
+    private(set) var editorRequests: [(NSViewController?) -> Void] = []
+
+    override func requestViewController(completionHandler: @escaping (NSViewController?) -> Void) {
+        if holdEditors { editorRequests.append(completionHandler) }
+        else { super.requestViewController(completionHandler: completionHandler) }
+    }
 
     private var outputs: AUAudioUnitBusArray!
     private var inputs: AUAudioUnitBusArray!
@@ -103,6 +111,12 @@ final class TestLoader {
             completion(nil, NSError(domain: "TestLoader", code: 1))
             return
         }
+        // Reserve subclass registration for our test components. Real Apple
+        // instruments must travel through the same loader as the app.
+        guard description.componentManufacturer == TestAudioUnit.manufacturer else {
+            MacChannelStrip.systemLoader(description, completion)
+            return
+        }
         AUAudioUnit.registerSubclass(TestAudioUnit.self, as: description, name: "Keyframe Test Plugin", version: 1)
         let instantiate = { AVAudioUnit.instantiate(with: description, options: [], completionHandler: completion) }
         if held.contains(description.componentSubType) {
@@ -158,6 +172,26 @@ class MacEngineTestCase: XCTestCase {
         try FileManager.default.removeItem(at: directory)
     }
 
+    func makeTrack(_ name: String, level: Float, seconds: Double = 0.2, loops: Bool = false,
+                   rate: Double = 44_100) throws -> BackingTrack {
+        let url = directory.appending(path: "\(name).caf")
+        do {
+            let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: rate, channels: 2))
+            let file = try AVAudioFile(forWriting: url, settings: format.settings)
+            let frames = AVAudioFrameCount(seconds * rate)
+            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frames))
+            buffer.frameLength = frames
+            for channel in 0..<2 {
+                for frame in 0..<Int(frames) { buffer.floatChannelData![channel][frame] = level }
+            }
+            try file.write(from: buffer)
+        }
+        let bookmark = try url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
+        var track = BackingTrack(name: name, fileBookmark: bookmark, filePath: url.path)
+        track.loopEnabled = loops
+        return track
+    }
+
     func makeStore() -> MacSessionStore {
         MacSessionStore(defaults: defaults, recovery: SessionRecovery(directory: unreadableDirectory, defaults: defaults))
     }
@@ -181,6 +215,18 @@ class MacEngineTestCase: XCTestCase {
         try XCTUnwrap(unit?.auAudioUnit as? TestAudioUnit)
     }
 
+    /// A constant source makes changes in the rendered signal measurable.
+    func feedInput(_ level: Float) throws {
+        let input = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: Self.format, frameCapacity: 4096))
+        for channel in 0..<2 {
+            for frame in 0..<4096 { input.floatChannelData![channel][frame] = level }
+        }
+        XCTAssertTrue(engine.inputNode.setManualRenderingInputPCMFormat(Self.format) { frames in
+            input.frameLength = frames
+            return UnsafePointer(input.audioBufferList)
+        })
+    }
+
     /// Loudest sample over a few buffers, after gain changes have settled
     func renderedPeak(buffers: Int = 8) throws -> Float {
         let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: engine.manualRenderingFormat, frameCapacity: 1024))
@@ -198,6 +244,27 @@ class MacEngineTestCase: XCTestCase {
 // MARK: - Audio Tests
 
 final class MacAudioTests: MacEngineTestCase {
+
+    func testCPUMeterCanShowLowSustainedLoadAndReturnToIdle() {
+        for _ in 0..<20 { audioEngine.updateCPUUsage(4) }
+        XCTAssertEqual(audioEngine.cpuUsage, 4)
+        for _ in 0..<20 { audioEngine.updateCPUUsage(0) }
+        XCTAssertEqual(audioEngine.cpuUsage, 0)
+    }
+
+    func testCPUMeterReleasesThreadPorts() {
+        func references() -> mach_port_urefs_t {
+            let thread = mach_thread_self()
+            defer { mach_port_deallocate(mach_task_self_, thread) }
+            var count: mach_port_urefs_t = 0
+            XCTAssertEqual(mach_port_get_refs(mach_task_self_, thread, MACH_PORT_RIGHT_SEND, &count), KERN_SUCCESS)
+            return count
+        }
+
+        let before = references()
+        for _ in 0..<50 { _ = audioEngine.getProcessCPUUsage() }
+        XCTAssertLessThan(references(), before + 10)
+    }
 
     // MARK: - Effects
 
@@ -383,6 +450,82 @@ final class MacAudioTests: MacEngineTestCase {
         XCTAssertEqual(engine.attachedNodes.count, nodesBefore)
     }
 
+    func testReplacingAPlayingInstrumentKeepsTheOldSoundUntilSuccess() throws {
+        restore([MacChannelConfiguration(instrument: TestAudioUnit.instrument("Piano", sound: "Legato"))])
+        let strip = try XCTUnwrap(audioEngine.channelStrips.first)
+        let original = try XCTUnwrap(strip.instrument)
+        audioEngine.start()
+        let level = try renderedPeak()
+        XCTAssertGreaterThan(level, 0.001)
+        loader.unavailable = [8]
+        let rejected = expectation(description: "failed instrument")
+        strip.loadInstrument(TestAudioUnit.plugin("Missing", 8, type: kAudioUnitType_MusicDevice)) { success, _ in
+            XCTAssertFalse(success)
+            rejected.fulfill()
+        }
+        wait(for: [rejected], timeout: 2)
+        XCTAssertTrue(strip.instrument === original)
+        XCTAssertEqual(try testUnit(strip.instrument).sound, "Legato")
+        XCTAssertEqual(try renderedPeak(), level, accuracy: 0.001)
+
+        loader.held = [9]
+        let loaded = expectation(description: "replacement")
+        strip.loadInstrument(TestAudioUnit.plugin("Pad", 9, type: kAudioUnitType_MusicDevice)) { success, _ in
+            XCTAssertTrue(success)
+            loaded.fulfill()
+        }
+        drainMainQueue()
+        XCTAssertTrue(strip.instrument === original)
+        XCTAssertTrue(strip.isLoading)
+        XCTAssertEqual(try renderedPeak(), level, accuracy: 0.001)
+        loader.releaseHeld()
+        wait(for: [loaded], timeout: 5)
+        XCTAssertFalse(strip.isLoading)
+        XCTAssertFalse(strip.instrument === original)
+        XCTAssertEqual(strip.instrumentInfo?.name, "Pad")
+        XCTAssertGreaterThan(try renderedPeak(), 0.001)
+    }
+
+    func testContinueWithLoadedPluginsIgnoresLateInstrumentsAndEffects() throws {
+        loader.held = [10, 11]
+        let heldInstrument = TestAudioUnit.plugin("Slow synth", 11, type: kAudioUnitType_MusicDevice, sound: "Layer")
+        let heldEffect = TestAudioUnit.plugin("Slow effect", 10, sound: "Echo")
+        var session = MacSession()
+        session.channels = [
+            MacChannelConfiguration(instrument: TestAudioUnit.instrument(), effects: [heldEffect]),
+            MacChannelConfiguration(instrument: heldInstrument)
+        ]
+        var completions = 0
+        audioEngine.restoreChannels(from: session.channels) { completions += 1 }
+        let piano = try XCTUnwrap(audioEngine.channelStrips.first)
+        let pad = try XCTUnwrap(audioEngine.channelStrips.last)
+        let waiting = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in piano.isInstrumentLoaded }, object: nil)
+        wait(for: [waiting], timeout: 5)
+        XCTAssertTrue(audioEngine.isRestoringPlugins)
+        XCTAssertEqual(loader.waiting.count, 2)
+        let nodes = engine.attachedNodes.count
+        audioEngine.continueWithLoadedPlugins()
+        audioEngine.continueWithLoadedPlugins()
+        drainMainQueue()
+        XCTAssertFalse(audioEngine.isRestoringPlugins)
+        XCTAssertEqual(completions, 1)
+        XCTAssertFalse(piano.isLoading || pad.isLoading)
+        audioEngine.start()
+        let playing = try renderedPeak()
+        XCTAssertGreaterThan(playing, 0.001)
+        loader.releaseHeld()
+        drainMainQueue(for: 0.4)
+        XCTAssertEqual(try renderedPeak(), playing, accuracy: 0.001)
+        XCTAssertTrue(piano.isInstrumentLoaded)
+        XCTAssertNil(piano.effectSlots[0].unit)
+        XCTAssertNil(pad.instrument)
+        XCTAssertEqual(completions, 1)
+        XCTAssertEqual(engine.attachedNodes.count, nodes)
+        session.captureLiveState(from: audioEngine.channelStrips)
+        XCTAssertEqual(session.channels[0].effects, [heldEffect])
+        XCTAssertEqual(session.channels[1].instrument, heldInstrument)
+    }
+
     func testTheLastRequestedInstrumentWins() throws {
         loader.held = [1]
         let strip = audioEngine.addChannel()
@@ -469,6 +612,93 @@ final class MacAudioTests: MacEngineTestCase {
 
     // MARK: - Output Devices
 
+    func testRefreshingOutputsPreservesSelection() {
+        let selected = audioEngine.outputs.selection
+        for _ in 0..<3 {
+            audioEngine.refreshOutputDevices()
+            drainMainQueue()
+            let devices = audioEngine.outputs.devices
+            XCTAssertEqual(devices.count, Set(devices.map(\.id)).count)
+            XCTAssertTrue(devices.allSatisfy { $0.isOutput && !$0.name.isEmpty })
+            XCTAssertEqual(audioEngine.outputs.selection, selected)
+        }
+    }
+
+    func testOutputSwitchAndReturnToSystemDefaultAreConfirmed() {
+        var requests: [AudioDeviceID?] = []
+        var accepts = true
+        var outputs = MacAudioOutputs(defaults: defaults) { id in
+            requests.append(id)
+            return accepts
+        }
+        let stage = AudioDeviceInfo(id: 27, name: "Stage", uid: "usb-1", isOutput: true)
+        let desk = AudioDeviceInfo(id: 12, name: "Desk", uid: "usb-2", isOutput: true)
+        outputs.refresh([stage, desk], restoring: true)
+        XCTAssertEqual(outputs.selection, .system)
+        XCTAssertTrue(requests.isEmpty)
+        outputs.select(.device(27))
+        XCTAssertEqual(outputs.selectedDevice?.name, "Stage")
+        XCTAssertEqual(defaults.string(forKey: "mac.selectedOutputDevice"), "usb-1")
+
+        accepts = false
+        outputs.select(.device(12))
+        XCTAssertTrue(outputs.problem?.contains("Desk") == true)
+        outputs.select(.system)
+        XCTAssertNotNil(outputs.problem)
+        XCTAssertEqual(outputs.selection, .device(27))
+        XCTAssertEqual(defaults.string(forKey: "mac.selectedOutputDevice"), "usb-1")
+        accepts = true
+        outputs.select(.system)
+        XCTAssertNil(outputs.problem)
+        XCTAssertEqual(outputs.selection, .system)
+        XCTAssertNil(defaults.object(forKey: "mac.selectedOutputDevice"))
+        XCTAssertEqual(requests, [27, 12, nil, nil])
+    }
+
+    func testOutputRestoreUsesUIDAndRefreshNeverMovesTheShow() {
+        defaults.set("usb-1", forKey: "mac.selectedOutputDevice")
+        var requests: [AudioDeviceID?] = []
+        var outputs = MacAudioOutputs(defaults: defaults) { id in requests.append(id); return true }
+        let stage = AudioDeviceInfo(id: 27, name: "Stage", uid: "usb-1", isOutput: true)
+        let other = AudioDeviceInfo(id: 27, name: "Other", uid: "different", isOutput: true)
+        let returned = AudioDeviceInfo(id: 98, name: "Stage", uid: "usb-1", isOutput: true)
+        outputs.refresh([stage], restoring: true)
+        XCTAssertEqual(outputs.selection, .device(27))
+        outputs.refresh([other])
+        XCTAssertEqual(outputs.selection, .unavailable)
+        XCTAssertNil(outputs.selectedDevice)
+        outputs.refresh([other, returned])
+        XCTAssertEqual(requests, [27])
+        XCTAssertEqual(outputs.selection, .unavailable)
+        outputs.select(.device(98))
+        XCTAssertEqual(outputs.selection, .device(98))
+        XCTAssertEqual(requests, [27, 98])
+        outputs.refresh([])
+        outputs.select(.device(98))
+        XCTAssertNotNil(outputs.problem)
+        XCTAssertEqual(outputs.selection, .unavailable)
+        XCTAssertEqual(requests, [27, 98])
+        XCTAssertEqual(defaults.string(forKey: "mac.selectedOutputDevice"), "usb-1")
+    }
+
+    func testMissingOrRejectedInterfaceLeavesSavedOutputAvailableForRetry() {
+        defaults.set("usb-1", forKey: "mac.selectedOutputDevice")
+        let stage = AudioDeviceInfo(id: 98, name: "Stage", uid: "usb-1", isOutput: true)
+        var outputs = MacAudioOutputs(defaults: defaults) { $0 == nil }
+        outputs.refresh([], restoring: true)
+        XCTAssertEqual(outputs.selection, .unavailable)
+        outputs.scanFailed()
+        XCTAssertNotNil(outputs.problem)
+        outputs.refresh([stage], restoring: true)
+        XCTAssertEqual(outputs.selection, .unavailable)
+        XCTAssertNotNil(outputs.problem)
+        XCTAssertEqual(defaults.string(forKey: "mac.selectedOutputDevice"), "usb-1")
+        outputs.select(.system)
+        XCTAssertNil(outputs.problem)
+        XCTAssertNil(defaults.object(forKey: "mac.selectedOutputDevice"))
+        XCTAssertEqual(outputs.selection, .system)
+    }
+
     func testDeviceWithManyStreamsIsReadWithoutOverrunning() {
         let bufferCount = 12
         let byteSize = AudioBufferList.sizeInBytes(maximumBuffers: bufferCount)
@@ -490,14 +720,7 @@ final class MacAudioTests: MacEngineTestCase {
 
     func testEveryAudioChannelHearsTheInput() throws {
         let level: Float = 0.25
-        let input = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: Self.format, frameCapacity: 4096))
-        for channel in 0..<2 {
-            for frame in 0..<4096 { input.floatChannelData![channel][frame] = level }
-        }
-        XCTAssertTrue(engine.inputNode.setManualRenderingInputPCMFormat(Self.format) { frames in
-            input.frameLength = frames
-            return UnsafePointer(input.audioBufferList)
-        })
+        try feedInput(level)
 
         restore([MacChannelConfiguration(kind: .audioInput), MacChannelConfiguration(kind: .audioInput)])
         XCTAssertEqual(engine.outputConnectionPoints(for: engine.inputNode, outputBus: 0).count, 2)
@@ -518,24 +741,6 @@ final class MacAudioTests: MacEngineTestCase {
 
     // MARK: - Backing Track
 
-    private func makeTrack(_ name: String, level: Float, seconds: Double = 0.2, loops: Bool = false) throws -> BackingTrack {
-        let url = directory.appending(path: "\(name).caf")
-        do {
-            let file = try AVAudioFile(forWriting: url, settings: Self.format.settings)
-            let frames = AVAudioFrameCount(seconds * 44_100)
-            let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frames))
-            buffer.frameLength = frames
-            for channel in 0..<2 {
-                for frame in 0..<Int(frames) { buffer.floatChannelData![channel][frame] = level }
-            }
-            try file.write(from: buffer)
-        }
-        let bookmark = try url.bookmarkData(options: .withSecurityScope, includingResourceValuesForKeys: nil, relativeTo: nil)
-        var track = BackingTrack(name: name, fileBookmark: bookmark, filePath: url.path)
-        track.loopEnabled = loops
-        return track
-    }
-
     func testAMissingTrackDoesNotPlayThePreviousOne() throws {
         audioEngine.start()
         audioEngine.loadAndPlayBackingTrack(try makeTrack("First", level: 0.3))
@@ -551,18 +756,77 @@ final class MacAudioTests: MacEngineTestCase {
         XCTAssertLessThan(try renderedPeak(), 0.01)
     }
 
+    func testALoopDoesNotWaitForTheMainThreadAtTheSeam() throws {
+        audioEngine.start()
+        audioEngine.loadAndPlayBackingTrack(try makeTrack("Loop", level: 0.3, loops: true))
+
+        // Render across frame 8,820 before the main queue can do any work.
+        // Even a single zero at this seam would put a click in the signal.
+        _ = try renderedPeak(buffers: 8)
+        let audio = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: engine.manualRenderingFormat, frameCapacity: 4_096))
+        XCTAssertEqual(try engine.renderOffline(4_096, to: audio), .success)
+        for channel in 0..<2 {
+            let samples = UnsafeBufferPointer(start: audio.floatChannelData![channel], count: Int(audio.frameLength))
+            XCTAssertGreaterThan(samples.min() ?? 0, 0.2)
+        }
+    }
+
+    func testLongLoopWrapsWhileConvertingSampleRate() throws {
+        // Too large for the short loop cache. The player must stream and convert
+        // from 48 kHz to the output's 44.1 kHz, including after a seek.
+        audioEngine.start()
+        let song = try makeTrack("Stream", level: 0.3, seconds: 4, loops: true, rate: 48_000)
+        XCTAssertTrue(audioEngine.loadBackingTrack(song))
+        audioEngine.seekBackingTrack(to: 3.96)
+        audioEngine.startBackingTrack()
+        drainMainQueue(for: 0.05)
+        XCTAssertEqual(try renderedPeak(buffers: 8), 0.3, accuracy: 0.02)
+        drainMainQueue(for: 0.12)
+        XCTAssertTrue(audioEngine.isBackingTrackPlaying)
+        XCTAssertLessThan(audioEngine.backingTrackPosition, 0.25)
+        XCTAssertGreaterThan(audioEngine.backingTrackPosition, 0.05)
+        XCTAssertEqual(try renderedPeak(), 0.3, accuracy: 0.02)
+        audioEngine.stopBackingTrack()
+        XCTAssertLessThan(try renderedPeak(), 0.01)
+    }
+
+    func testSeekWhilePausedAndReplaceALoopingTrack() throws {
+        audioEngine.start()
+        audioEngine.loadAndPlayBackingTrack(try makeTrack("Loop", level: 0.3, loops: true))
+        XCTAssertGreaterThan(try renderedPeak(), 0.2)
+        audioEngine.pauseBackingTrack()
+        audioEngine.seekBackingTrack(to: 0.18)
+        XCTAssertFalse(audioEngine.isBackingTrackPlaying)
+        audioEngine.seekBackingTrack(to: .nan)
+        XCTAssertEqual(audioEngine.backingTrackPosition, 0.18, accuracy: 0.001)
+        XCTAssertLessThan(try renderedPeak(), 0.01)
+        audioEngine.startBackingTrack()
+        XCTAssertGreaterThan(try renderedPeak(), 0.2)
+
+        // Finish callbacks for the old loop must leave the next song alone.
+        audioEngine.loadAndPlayBackingTrack(try makeTrack("Next", level: 0.1, seconds: 2))
+        drainMainQueue(for: 0.05)
+        XCTAssertEqual(audioEngine.currentBackingTrack?.name, "Next")
+        XCTAssertTrue(audioEngine.isBackingTrackPlaying)
+        XCTAssertEqual(try renderedPeak(), 0.1, accuracy: 0.02)
+        audioEngine.stopBackingTrack()
+        drainMainQueue(for: 0.05)
+        XCTAssertFalse(audioEngine.isBackingTrackPlaying)
+        XCTAssertEqual(audioEngine.backingTrackPosition, 0)
+        XCTAssertLessThan(try renderedPeak(), 0.01)
+    }
+
     func testALoopingTrackKeepsPlaying() throws {
         audioEngine.start()
         audioEngine.loadAndPlayBackingTrack(try makeTrack("Loop", level: 0.3, loops: true))
 
-        var loudAfterEnd = false
-        for _ in 0..<20 {
+        for pass in 1...20 {
             _ = try renderedPeak(buffers: 12)  // Longer than the track
             drainMainQueue(for: 0.05)
             XCTAssertTrue(audioEngine.isBackingTrackPlaying)
-            loudAfterEnd = try renderedPeak(buffers: 2) > 0.2 || loudAfterEnd
+            XCTAssertGreaterThan(try renderedPeak(buffers: 2), 0.2, "Silent after pass \(pass)")
+            XCTAssertTrue((0..<audioEngine.backingTrackDuration).contains(audioEngine.backingTrackPosition))
         }
-        XCTAssertTrue(loudAfterEnd)
     }
 
     func testATrackThatEndsStops() throws {

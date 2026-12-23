@@ -2,32 +2,6 @@ import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
 
-// MARK: - Design System (Teenage Engineering Inspired)
-
-enum TEColors {
-    static let cream = Color(red: 0.98, green: 0.96, blue: 0.92)
-    static let warmWhite = Color(red: 0.99, green: 0.98, blue: 0.96)
-    static let orange = Color(red: 1.0, green: 0.45, blue: 0.0)
-    static let black = Color(red: 0.08, green: 0.08, blue: 0.08)
-    static let darkGray = Color(red: 0.3, green: 0.3, blue: 0.3)
-    static let midGray = Color(red: 0.6, green: 0.6, blue: 0.6)
-    static let lightGray = Color(red: 0.85, green: 0.83, blue: 0.80)
-    static let red = Color(red: 0.9, green: 0.2, blue: 0.15)
-    static let green = Color(red: 0.2, green: 0.75, blue: 0.3)
-    static let yellow = Color(red: 0.95, green: 0.8, blue: 0.0)
-    static let blue = Color(red: 0.2, green: 0.5, blue: 0.9)
-}
-
-enum TEFonts {
-    static func mono(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
-        .system(size: size, weight: weight, design: .monospaced)
-    }
-    
-    static func display(_ size: CGFloat, weight: Font.Weight = .bold) -> Font {
-        .system(size: size, weight: weight, design: .default)
-    }
-}
-
 // MARK: - View Mode
 
 enum ViewMode: String, CaseIterable {
@@ -52,17 +26,20 @@ struct PerformanceView: View {
     @State private var remoteHost = KeyframeRemoteHost.shared
     @State private var coordinator = PerformanceCoordinator.shared
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @Environment(\.dismiss) private var dismiss
+    @State private var showingHomeConfirmation = false
+
     @State private var viewMode: ViewMode = .perform
-    @State private var selectedChannelIndex: Int?
-    @State private var showingChannelDetail = false
+    @State private var selectedChannel: ChannelConfiguration?
     @State private var showingSettings = false
     @State private var showingNewPresetEditor = false
+    @State private var editPosition = ScrollPosition(edge: .top)
     @State private var editingPreset: PerformanceSong?
     @State private var isChannelsLocked = false
     @State private var showingAIGenerator = false
     @State private var midiPluginPresentation: MIDIPluginPresentation?
+    @State private var midiEditorRequest: UUID?
     @State private var wasIdleTimerDisabled = false
     @AppStorage("performModeSplitRatio") private var splitRatio: Double = 0.6  // Presets take 60% by default
     @AppStorage("isPresetsOnlyMode") private var isPresetsOnlyMode = false  // Hide faders, show only presets
@@ -72,50 +49,36 @@ struct PerformanceView: View {
 
     var body: some View {
         ZStack {
-            TEColors.cream.ignoresSafeArea()
-
+            (viewMode == .perform ? ThemeColors.stage.windowBackground : ThemeColors.setup.windowBackground).ignoresSafeArea()
             if !coordinator.isReady || audioEngine.isRestoringPlugins {
-                // Loading screen
                 LoadingScreen(progress: audioEngine.restorationProgress) {
                     audioEngine.skipRemainingPlugins()
                 }
-            } else if viewMode == .perform {
-                // Fullscreen perform mode - no header, no status bar
-                performModeContent
             } else {
                 VStack(spacing: 0) {
-                    // Header (only in edit mode)
-                    header
-
-                    // Active Song Display (only in edit mode)
-                    if let activeSong = sessionStore.currentSession.activeSong {
-                        ActiveSongBanner(
-                            song: activeSong,
-                            isFreeModeEnabled: isFreeModeEnabled,
-                            freeModeRootNote: freeModeRootNote
-                        )
-                            .padding(.horizontal, 20)
-                            .padding(.top, 12)
+                    if viewMode == .perform {
+                        performanceToolbar
+                        performanceSurface
+                    } else {
+                        editHeader
+                        editModeContent
                     }
-
-                    HStack {
-                        freeModePanel
-                        Spacer()
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.top, 8)
-
-                    // Edit mode content
-                    editModeContent
-
                     EngineStoppedBanner(audioEngine: audioEngine)
-
-                    // Status Bar (only in edit mode)
-                    PerformanceStatusBar(audioEngine: audioEngine, midiEngine: midiEngine, remoteHost: remoteHost, bpm: midiEngine.currentBPM)
+                    PerformanceStatusBar(audioEngine: audioEngine, midiEngine: midiEngine, remoteHost: remoteHost)
+                    #if DEBUG && targetEnvironment(simulator)
+                    if Walkthrough.keyboardProbe || Walkthrough.scenario == "probe" {
+                        Walkthrough.OutputProbe()
+                    }
+                    #endif
                 }
             }
         }
-        .preferredColorScheme(.light)
+        .preferredColorScheme(viewMode == .perform ? ThemeColors.stage.scheme : ThemeColors.setup.scheme)
+        .confirmationDialog("Return to the start screen?", isPresented: $showingHomeConfirmation, titleVisibility: .visible) {
+            Button("Back to start") { dismiss() }
+        } message: {
+            Text("Remote controllers will disconnect. Your session stays open and the audio engine keeps its current state.")
+        }
         .onAppear {
             // The iPad must not lock while someone plays without touching it
             wasIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
@@ -123,7 +86,9 @@ struct PerformanceView: View {
             setupEngines()
         }
         .alert("Session Recovery", isPresented: Binding(
-            get: { sessionStore.recoveryMessage != nil },
+            // A parent alert dismisses the presented Settings sheet. Save failures
+            // are shown inline there so that the player can retry without navigating back.
+            get: { !showingSettings && sessionStore.recoveryMessage != nil },
             set: { if !$0 { sessionStore.recoveryMessage = nil } }
         )) {
             Button("OK", role: .cancel) {}
@@ -133,6 +98,8 @@ struct PerformanceView: View {
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = wasIdleTimerDisabled
             remoteHost.stopAdvertising()
+            midiEditorRequest = nil
+            midiEngine.onPluginVisibilityRequested = nil
         }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
@@ -143,26 +110,22 @@ struct PerformanceView: View {
             default: break
             }
         }
-        .sheet(isPresented: $showingChannelDetail) {
-            if let index = selectedChannelIndex,
-               index < audioEngine.channelStrips.count,
-               index < sessionStore.currentSession.channels.count {
+        .sheet(item: $selectedChannel) { selected in
+            if let channel = audioEngine.channel(id: selected.id),
+               sessionStore.currentSession.channels.contains(where: { $0.id == selected.id }) {
                 ChannelDetailView(
-                    channel: audioEngine.channelStrips[index],
-                    config: binding(for: index),
-                    onDelete: {
-                        deleteChannel(at: index)
-                    }
+                    channel: channel, config: binding(for: selected),
+                    onDelete: { deleteChannel(id: selected.id) }
                 )
+                .preferredColorScheme(viewMode == .perform ? ThemeColors.stage.scheme : ThemeColors.setup.scheme)
+                .presentationSizing(.page)
             } else {
-                MissingChannelDetailView {
-                    selectedChannelIndex = nil
-                    showingChannelDetail = false
-                }
+                MissingChannelDetailView { selectedChannel = nil }
             }
         }
         .sheet(isPresented: $showingSettings) {
             PerformanceSettingsView()
+                .presentationSizing(.page)
         }
         .sheet(item: $editingPreset) { preset in
             // Edit existing preset - item binding ensures correct preset is passed
@@ -171,6 +134,7 @@ struct PerformanceView: View {
                 isNew: false,
                 channels: sessionStore.currentSession.channels
             )
+            .presentationSizing(.page)
         }
         .sheet(isPresented: $showingNewPresetEditor) {
             // New preset
@@ -179,9 +143,11 @@ struct PerformanceView: View {
                 isNew: true,
                 channels: sessionStore.currentSession.channels
             )
+            .presentationSizing(.page)
         }
         .sheet(isPresented: $showingAIGenerator) {
             AIPresetGeneratorView()
+                .presentationSizing(.page)
         }
         .sheet(item: $midiPluginPresentation, onDismiss: {
             sessionStore.syncPluginStateFromAudioEngine()
@@ -194,405 +160,435 @@ struct PerformanceView: View {
         }
     }
     
-    // MARK: - Header
-    
-    private var header: some View {
-        HStack(spacing: 12) {
-            // Logo/Title
-            Text("KEYFRAME")
-                .font(TEFonts.display(18, weight: .black))
-                .foregroundStyle(TEColors.black)
-                .tracking(3)
-            
-            Spacer()
-            
-            // Mode Toggle
-            HStack(spacing: 0) {
-                ForEach(ViewMode.allCases, id: \.self) { mode in
-                    Button {
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            viewMode = mode
+    // MARK: - Perform
+
+    private var performanceToolbar: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 16) {
+                SessionHeader(store: sessionStore, freeKey: isFreeModeEnabled ? freeModeKeyDisplay : nil)
+                    .avoidingWindowControls()
+                    .frame(minWidth: 200, idealWidth: 232, maxWidth: .infinity)
+                freeModePanel.frame(minWidth: 194, alignment: .trailing)
+                performanceActions
+            }
+            .dynamicTypeSize(...(verticalSizeClass == .compact ? DynamicTypeSize.xxxLarge : .accessibility5))
+            VStack(spacing: 8) {
+                SessionHeader(store: sessionStore, freeKey: isFreeModeEnabled ? freeModeKeyDisplay : nil)
+                    .avoidingWindowControls()
+                    .dynamicTypeSize(...(verticalSizeClass == .compact ? DynamicTypeSize.xxxLarge : .accessibility3))
+                ViewThatFits(in: .horizontal) {
+                    // On a short screen keep Free, its key controls and Panic
+                    // on one row, leaving the entire mixer in reach.
+                    HStack(spacing: 8) {
+                        freeButton
+                        if isFreeModeEnabled { keyControls }
+                        Spacer(minLength: 0)
+                        performanceActions
+                    }
+                    .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    .frame(minWidth: 495)
+
+                    VStack(spacing: 8) {
+                        ViewThatFits(in: .horizontal) {
+                            compactActions.dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                            compactActions.dynamicTypeSize(...DynamicTypeSize.large)
                         }
-                    } label: {
-                        Text(mode.rawValue)
-                            .font(TEFonts.mono(10, weight: .bold))
-                            .foregroundStyle(viewMode == mode ? .white : TEColors.black)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(viewMode == mode ? TEColors.orange : TEColors.cream)
+                        if isFreeModeEnabled {
+                            keyControls.frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
                 }
             }
-            .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
-            
-            Spacer()
-            
-            // Power button
-            Button {
-                if audioEngine.isRunning {
-                    audioEngine.stop()
-                } else {
-                    audioEngine.start()
-                }
-            } label: {
-                Circle()
-                    .fill(audioEngine.isRunning ? TEColors.orange : TEColors.lightGray)
-                    .frame(width: 36, height: 36)
-                    .overlay(
-                        Image(systemName: "power")
-                            .font(.system(size: 12, weight: .bold))
-                            .foregroundStyle(audioEngine.isRunning ? .white : TEColors.darkGray)
-                    )
-                    .overlay(Circle().strokeBorder(TEColors.black, lineWidth: 2))
-            }
-            
-            // Settings
-            Button {
-                showingSettings = true
-            } label: {
-                Rectangle()
-                    .fill(TEColors.cream)
-                    .frame(width: 36, height: 36)
-                    .overlay(
-                        Image(systemName: "gearshape.fill")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(TEColors.black)
-                    )
-                    .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
-            }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .background(TEColors.warmWhite)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(ThemeColors.stage.sectionBackground)
+        .overlay(alignment: .bottom) { ThemeColors.stage.border.frame(height: 1) }
     }
-    
-    // MARK: - Perform Mode Content (Fullscreen: adjustable presets/faders split or presets-only)
 
-    private var performModeContent: some View {
-        GeometryReader { geometry in
-            ZStack(alignment: .topTrailing) {
-                if isPresetsOnlyMode {
-                    presetsOnlyContent
-                } else {
-                    splitViewContent(geometry: geometry)
-                }
-
-                VStack {
-                    HStack {
-                        freeModePanel
-                        Spacer()
-                    }
-                    Spacer()
-                }
-
-                // Control buttons (top-right)
-                performModeButtons
-            }
+    // All five actions need a visible label and a full tap target on narrow stages.
+    private var compactActions: some View {
+        HStack(spacing: 8) {
+            freeButton.fixedSize(horizontal: true, vertical: false)
+            Spacer(minLength: 0)
+            performanceActions
         }
     }
 
-    /// Big enough to hit while playing. An iPhone has no room for that.
-    private var controlSize: CGFloat { horizontalSizeClass == .regular ? 44 : 28 }
+    private var freeButton: some View {
+        Button {
+            coordinator.toggleFreeMode()
+        } label: {
+            Text("Free")
+        }
+        .buttonStyle(PanelButtonStyle(isFreeModeEnabled ? .lit : .live))
+        .accessibilityLabel("Free mode")
+        .accessibilityValue(isFreeModeEnabled ? "On" : "Off")
+        .accessibilityHint("Play in a different key without editing the preset")
+        .accessibilityIdentifier("performance.free")
+    }
+
+    private var keyControls: some View {
+        HStack(spacing: 0) {
+            Button { coordinator.shiftFreeModeKey(-1) } label: {
+                Image(systemName: "minus").frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("Key down")
+            .accessibilityIdentifier("performance.lower")
+            Text(freeModeKeyDisplay)
+                .font(TEFonts.mono(18, weight: .bold))
+                .foregroundStyle(ThemeColors.stage.accentInk)
+                .frame(minWidth: 38)
+                .accessibilityLabel("Free key \(NoteName(rawValue: freeModeRootNote)?.spokenName ?? "unknown")")
+            Button { coordinator.shiftFreeModeKey(1) } label: {
+                Image(systemName: "plus").frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("Key up")
+            .accessibilityIdentifier("performance.raise")
+        }
+        .panelFont(.subheadline.bold())
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+        .foregroundStyle(ThemeColors.stage.primaryText)
+        .buttonStyle(PressFeedback())
+        .stagePanel(ThemeColors.stage.controlBackground, radius: 9)
+    }
 
     private var freeModePanel: some View {
         HStack(spacing: 6) {
-            Button {
-                coordinator.toggleFreeMode()
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: isFreeModeEnabled ? "waveform.path" : "waveform.path.badge.minus")
-                        .font(.system(size: 10, weight: .bold))
-                    Text("FREE")
-                        .font(TEFonts.mono(11, weight: .bold))
-                }
-                .foregroundStyle(isFreeModeEnabled ? .white : TEColors.black)
-                .frame(height: controlSize)
-                .padding(.horizontal, 10)
-                .background(isFreeModeEnabled ? TEColors.orange : TEColors.cream.opacity(0.9))
-                .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
-            }
-
-            HStack(spacing: 0) {
-                Button {
-                    coordinator.shiftFreeModeKey(-1)
-                } label: {
-                    Image(systemName: "minus")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(TEColors.black)
-                        .frame(width: controlSize, height: controlSize)
-                        .background(TEColors.cream.opacity(0.95))
-                }
-                .accessibilityLabel("Key down")
-
-                VStack(spacing: 1) {
-                    Text("KEY")
-                        .font(TEFonts.mono(8, weight: .medium))
-                        .foregroundStyle(TEColors.midGray)
-                    Text(freeModeKeyDisplay)
-                        .font(TEFonts.mono(12, weight: .bold))
-                        .foregroundStyle(TEColors.orange)
-                }
-                .frame(width: 52, height: controlSize)
-                .background(TEColors.warmWhite)
-
-                Button {
-                    coordinator.shiftFreeModeKey(1)
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(TEColors.black)
-                        .frame(width: controlSize, height: controlSize)
-                        .background(TEColors.cream.opacity(0.95))
-                }
-                .accessibilityLabel("Key up")
-            }
-            .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
-            .opacity(isFreeModeEnabled ? 1 : 0)
-            .allowsHitTesting(isFreeModeEnabled)
+            if isFreeModeEnabled { keyControls }
+            freeButton
         }
-        .padding(.top, 8)
-        .padding(.leading, 8)
+        .transaction { $0.animation = nil }
     }
 
-    // MARK: - Split View Content (Presets + Faders)
-
-    private func splitViewContent(geometry: GeometryProxy) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 0) {
-                // Left: Song Presets as squares (no long-press edit in perform mode)
-                SongGridView(
-                    songs: sessionStore.currentSession.songs,
-                    activeSongId: sessionStore.currentSession.activeSongId,
-                    isFreeModeEnabled: isFreeModeEnabled,
-                    freeModeRootNote: freeModeRootNote,
-                    isEditMode: false,
-                    onSelectSong: { song in selectSong(song) },
-                    onEditSong: { _ in },
-                    onAddSong: { }
-                )
-                .padding(.top, 60)  // Room for control buttons overlay
-                .frame(width: geometry.size.width * CGFloat(splitRatio))
-                .background(TEColors.cream)
-
-                // Draggable Divider
-                DraggableDivider(splitRatio: $splitRatio, totalWidth: geometry.size.width)
-
-                // Right: Channel Faders (aligned to bottom)
-                VStack {
-                    Spacer()
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(alignment: .bottom, spacing: 8) {
-                            ForEach(Array(audioEngine.channelStrips.enumerated()), id: \.element.id) { index, channel in
-                                PerformChannelStrip(
-                                    channel: channel,
-                                    config: sessionStore.currentSession.channels[safe: index],
-                                    isLocked: isChannelsLocked,
-                                    onEdit: {
-                                        presentChannelDetail(at: index)
-                                    }
-                                )
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 8)
-                    }
-                }
-                .overlay {
-                    if audioEngine.channelStrips.isEmpty { noChannels }
-                }
-            }
-
-            EngineStoppedBanner(audioEngine: audioEngine)
-
-            // Minimal status bar
-            MinimalStatusBar(audioEngine: audioEngine, midiEngine: midiEngine, remoteHost: remoteHost, bpm: midiEngine.currentBPM)
-        }
-    }
-
-    private var noChannels: some View {
-        VStack(spacing: 16) {
-            Text("NO SOUNDS YET")
-                .font(TEFonts.mono(14, weight: .bold))
-                .foregroundStyle(TEColors.black)
-            Text("Add an instrument or an audio input to play.")
-                .font(TEFonts.mono(12))
-                .foregroundStyle(TEColors.darkGray)
-                .multilineTextAlignment(.center)
-            Button {
-                viewMode = .edit
-            } label: {
-                Text("ADD SOUNDS")
-                    .font(TEFonts.mono(12, weight: .bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 20)
-                    .frame(height: 44)
-                    .background(TEColors.black)
-            }
-        }
-        .padding(12)
-    }
-
-    // MARK: - Presets Only Content (Fullscreen presets, no faders)
-
-    private var presetsOnlyContent: some View {
-        VStack(spacing: 0) {
-            SongGridView(
-                songs: sessionStore.currentSession.songs,
-                activeSongId: sessionStore.currentSession.activeSongId,
-                isFreeModeEnabled: isFreeModeEnabled,
-                freeModeRootNote: freeModeRootNote,
-                isEditMode: false,
-                onSelectSong: { song in selectSong(song) },
-                onEditSong: { _ in },
-                onAddSong: { }
-            )
-            .padding(.top, 60)  // Room for control buttons overlay
-            .background(TEColors.cream)
-
-            EngineStoppedBanner(audioEngine: audioEngine)
-
-            // Minimal status bar
-            MinimalStatusBar(audioEngine: audioEngine, midiEngine: midiEngine, remoteHost: remoteHost, bpm: midiEngine.currentBPM)
-        }
-    }
-
-    // MARK: - Perform Mode Buttons (top-right overlay)
-
-    private var performModeButtons: some View {
-        HStack(alignment: .top, spacing: 6) {
-            // Panic - All Notes Off
-            Button {
-                midiEngine.panicAllNotesOff()
-                UINotificationFeedbackGenerator().notificationOccurred(.warning)
-            } label: {
-                Text("PANIC")
-                    .font(TEFonts.mono(11, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 64, height: 44)
-                    .background(TEColors.red)
-                    .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
-            }
-            .accessibilityLabel("Panic, all notes off")
-            .padding(.trailing, 6)
-
-            // Presets-only toggle
-            Button {
-                withAnimation(.easeOut(duration: 0.15)) {
-                    isPresetsOnlyMode.toggle()
-                }
-            } label: {
-                Image(systemName: isPresetsOnlyMode ? "slider.horizontal.3" : "square.grid.2x2")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(TEColors.black)
-                    .frame(width: controlSize, height: controlSize)
-                    .background(TEColors.cream.opacity(0.9))
-                    .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
-            }
-            .accessibilityLabel(isPresetsOnlyMode ? "Show faders" : "Hide faders")
-
-            // Lock button (only visible when faders are shown)
+    private var performanceActions: some View {
+        HStack(spacing: 6) {
             if !isPresetsOnlyMode {
                 Button {
                     isChannelsLocked.toggle()
                 } label: {
                     Image(systemName: isChannelsLocked ? "lock.fill" : "lock.open")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(isChannelsLocked ? .white : TEColors.black)
-                        .frame(width: controlSize, height: controlSize)
-                        .background(isChannelsLocked ? TEColors.black : TEColors.cream.opacity(0.9))
-                        .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
                 }
                 .accessibilityLabel(isChannelsLocked ? "Unlock faders" : "Lock faders")
+                .accessibilityIdentifier("performance.lock")
+                .buttonStyle(PanelButtonStyle(isChannelsLocked ? .lit : .live))
             }
+            Button { isPresetsOnlyMode.toggle() } label: {
+                Image(systemName: isPresetsOnlyMode ? "slider.vertical.3" : "square.grid.2x2")
+            }
+            .accessibilityLabel(isPresetsOnlyMode ? "Show faders" : "Hide faders")
+            .accessibilityIdentifier("performance.mixer")
+            .buttonStyle(PanelButtonStyle(.live))
 
-            // Edit button
+            Button("Edit") { viewMode = .edit }
+                .buttonStyle(PanelButtonStyle(.live))
+                .accessibilityIdentifier("performance.edit")
+
             Button {
-                withAnimation(.easeOut(duration: 0.15)) {
-                    viewMode = .edit
+                midiEngine.panicAllNotesOff()
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            } label: {
+                Text("Panic").fontWeight(.bold)
+            }
+            .buttonStyle(PanelButtonStyle(.panic))
+            .accessibilityLabel("Panic, all notes off")
+            .accessibilityIdentifier("performance.panic")
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var performanceSurface: some View {
+        GeometryReader { geometry in
+            let size = geometry.size
+            let stacked = size.width < 1_100 && size.height > size.width
+            let available = max(1, (stacked ? size.height : size.width) - 44)
+            let limits = PerformanceSplit.limits(available: available, stacked: stacked)
+            let length = available * min(max(splitRatio, limits.lowerBound), limits.upperBound)
+            if isPresetsOnlyMode {
+                presetGrid
+            } else {
+                let layout = stacked ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+                layout {
+                    presetGrid.frame(width: stacked ? nil : length, height: stacked ? length : nil)
+                    DraggableDivider(splitRatio: $splitRatio, stacked: stacked, available: available, limits: limits)
+                    if audioEngine.channelStrips.isEmpty {
+                        noChannels
+                    } else {
+                        mixer
+                    }
+                }
+            }
+        }
+    }
+
+    private var mixer: some View {
+        GeometryReader { geometry in
+            let compact = geometry.size.height < 350
+            let spacing = PerformanceSplit.stripSpacing(height: geometry.size.height)
+            let count = max(1, audioEngine.channelStrips.count)
+            // A four-channel show fits on a 375pt phone with 55pt of usable fader.
+            // Keep more generous sizing for banks that will scroll either way.
+            let minimum: CGFloat = compact && count <= 4 ? 82 : 98
+            let strips = MixerStripLayout(available: geometry.size.width, count: count, minimum: minimum, maximum: 216)
+            ScrollView(.horizontal) {
+                HStack(spacing: 8) {
+                    ForEach(Array(audioEngine.channelStrips.enumerated()), id: \.element.id) { index, channel in
+                        let config = sessionStore.currentSession.channels[safe: index]
+                        PerformChannelStrip(
+                            channel: channel, number: index + 1,
+                            name: config?.name ?? "Channel \(index + 1)",
+                            audioInput: config?.kind == .audioInput,
+                            notice: config?.inputNotice(audio: audioEngine, midi: midiEngine),
+                            bankSize: count > strips.visible ? count : nil,
+                            compact: compact, spacing: spacing, isLocked: isChannelsLocked
+                        ) { selectedChannel = sessionStore.currentSession.channels.first { $0.id == channel.id } }
+                        .frame(width: strips.width)
+                    }
+                }
+                .scrollTargetLayout()
+                .background(LiveScrollTouches())
+                .padding(.vertical, compact ? spacing * 1.5 : 14)
+                .frame(minWidth: max(0, geometry.size.width - 16), minHeight: geometry.size.height)
+            }
+            .scrollTargetBehavior(.viewAligned(limitBehavior: .never))
+            .scrollBounceBehavior(.basedOnSize)
+            .scrollIndicatorsFlash(onAppear: count > strips.visible)
+            // Keep the scroll view itself inside the safe area. In landscape
+            // iOS otherwise draws half a fader beyond the trailing margin.
+            .padding(.horizontal, 8)
+        }
+    }
+
+    private var noChannels: some View {
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: 14) {
+                    if proxy.size.height > 215 && proxy.size.width > 160 {
+                        Image(systemName: "pianokeys")
+                            .panelFont(.system(size: 36, weight: .medium))
+                            .foregroundStyle(ThemeColors.stage.accentInk)
+                    }
+                    Text("No sounds yet")
+                        .panelFont(.title3.bold())
+                        .foregroundStyle(ThemeColors.stage.primaryText)
+                    if proxy.size.height > 155 && proxy.size.width > 148 {
+                        Text("In Edit, add an instrument or an audio input to this session.")
+                            .panelFont(.subheadline)
+                            .foregroundStyle(ThemeColors.stage.secondaryText)
+                            .frame(maxWidth: 260)
+                    }
+                    Button("Add sounds") { viewMode = .edit }
+                        .buttonStyle(PanelButtonStyle(.lit))
+                        .accessibilityIdentifier("performance.addSounds")
+                }
+                .multilineTextAlignment(.center)
+                .padding(8)
+                .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .stagePanel()
+        }
+        .padding(.vertical, 12)
+        .padding(.trailing, 12)
+    }
+
+    // MARK: - Edit
+
+    private var editHeader: some View {
+        ViewThatFits(in: .horizontal) {
+            editControls(inlineTitle: true)
+            VStack(alignment: .leading, spacing: 4) {
+                editControls(inlineTitle: false)
+                sessionTitle
+            }
+        }
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+        .foregroundStyle(ThemeColors.setup.primaryText)
+        .avoidingWindowControls()
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(ThemeColors.setup.sectionBackground)
+    }
+
+    private var sessionTitle: some View {
+        Text(sessionStore.currentSession.name)
+            .panelFont(.headline)
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func editControls(inlineTitle: Bool) -> some View {
+        HStack(spacing: 8) {
+            Button {
+                if remoteHost.connectedDeviceCount > 0 {
+                    showingHomeConfirmation = true
+                } else {
+                    dismiss()
                 }
             } label: {
-                Image(systemName: "pencil")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(TEColors.black)
-                    .frame(width: controlSize, height: controlSize)
-                    .background(TEColors.cream.opacity(0.9))
-                    .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
+                Image(systemName: "house")
             }
-            .accessibilityLabel("Edit")
+            .buttonStyle(PanelButtonStyle(.quiet))
+            .accessibilityLabel("Back to start")
+            .accessibilityHint("Your session stays open")
+            .accessibilityIdentifier("edit.home")
+
+            if inlineTitle { sessionTitle } else { Spacer(minLength: 0) }
+
+            Button {
+                if audioEngine.isRunning { audioEngine.stop() } else { audioEngine.start() }
+            } label: {
+                Image(systemName: "power")
+                    .foregroundStyle(audioEngine.isRunning ? ThemeColors.setup.success : ThemeColors.setup.error)
+            }
+            .buttonStyle(PanelButtonStyle())
+            .accessibilityLabel(audioEngine.isRunning ? "Stop audio" : "Start audio")
+            .accessibilityIdentifier("edit.power")
+            Button { showingSettings = true } label: { Image(systemName: "gearshape.fill") }
+                .buttonStyle(PanelButtonStyle())
+                .accessibilityLabel("Settings")
+                .accessibilityIdentifier("edit.settings")
+            Button("Perform") { viewMode = .perform }
+                .buttonStyle(PanelButtonStyle(.primary))
+                .accessibilityIdentifier("edit.perform")
+                .fixedSize(horizontal: true, vertical: false)
         }
-        .padding(.top, 8)
-        .padding(.trailing, 8)
     }
-    
-    // MARK: - Edit Mode Content (Original layout with clickable channels)
-    
+
     private var editModeContent: some View {
-        ScrollView(.vertical, showsIndicators: true) {
-            VStack(spacing: 0) {
-                // Channel Strips (clickable for editing)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 12) {
-                        ForEach(Array(audioEngine.channelStrips.enumerated()), id: \.element.id) { index, channel in
-                            EditChannelStripView(
-                                channel: channel,
-                                config: sessionStore.currentSession.channels[safe: index],
-                                isSelected: selectedChannelIndex == index
-                            ) {
-                                presentChannelDetail(at: index)
+        GeometryReader { proxy in
+            if proxy.size.width >= 620 && proxy.size.height < 425 {
+                // Leave both sections within reach on a phone in landscape and in short windows.
+                HStack(alignment: .top, spacing: 0) {
+                    ScrollView {
+                        VStack(spacing: 0) {
+                            editChannels(compact: true)
+                            editSummary
+                        }
+                    }
+                    .frame(width: min(380, proxy.size.width * 0.44))
+                    Divider()
+                    ScrollView { presetGrid }.scrollPosition($editPosition)
+                }
+            } else {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        editSummary
+                        editChannels(compact: false)
+                        Divider()
+                        presetGrid
+                    }
+                }
+                .scrollPosition($editPosition)
+            }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .onChange(of: sessionStore.currentSession.songs.count) { old, count in
+            if count > old { editPosition.scrollTo(edge: .bottom) }
+        }
+    }
+
+    private var editSummary: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                SessionHeader(store: sessionStore, freeKey: isFreeModeEnabled ? freeModeKeyDisplay : nil, editing: true)
+                    .frame(minWidth: 320)
+                Spacer(minLength: 0)
+                freeModePanel
+            }
+            VStack(alignment: .leading, spacing: 10) {
+                SessionHeader(store: sessionStore, freeKey: isFreeModeEnabled ? freeModeKeyDisplay : nil, editing: true)
+                freeModePanel
+            }
+        }
+        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(ThemeColors.stage.sectionBackground)
+    }
+
+    @ViewBuilder
+    private var channelActions: some View {
+        Button { addChannel(kind: .instrument) } label: {
+            Label("Instrument", systemImage: "plus")
+        }
+        .accessibilityLabel("Add instrument")
+        .accessibilityIdentifier("edit.instrument")
+        Button { addChannel(kind: .audioInput) } label: {
+            Label("Audio", systemImage: "plus")
+        }
+        .accessibilityLabel("Add audio input")
+        .accessibilityIdentifier("edit.audio")
+        Button { showingAIGenerator = true } label: {
+            Label("AI setup", systemImage: "sparkles")
+        }
+        .accessibilityIdentifier("edit.ai")
+    }
+
+    private func editChannels(compact: Bool) -> some View {
+        VStack(spacing: 12) {
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    PanelTitle("Channels")
+                    Spacer()
+                    channelActions
+                }
+                HStack {
+                    PanelTitle("Channels")
+                    Spacer()
+                    Menu { channelActions } label: { Label("Add", systemImage: "plus") }
+                        .accessibilityLabel("Add channel")
+                        .accessibilityIdentifier("edit.addChannel")
+                }
+                .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+            }
+            .buttonStyle(PanelButtonStyle())
+            if audioEngine.channelStrips.isEmpty {
+                Text("Add an instrument for your keyboard or an audio input for a live source.")
+                    .panelFont(.subheadline)
+                    .foregroundStyle(ThemeColors.setup.secondaryText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .editorPanel()
+            } else {
+                ScrollViewReader { scroll in
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 10) {
+                            ForEach(Array(audioEngine.channelStrips.enumerated()), id: \.element.id) { index, channel in
+                                EditChannelStripView(channel: channel, config: sessionStore.currentSession.channels[safe: index],
+                                                     number: index + 1) {
+                                    selectedChannel = sessionStore.currentSession.channels.first { $0.id == channel.id }
+                                }
                             }
                         }
-                        
-                        AddChannelButton(label: "INST", systemImage: "pianokeys", accent: TEColors.darkGray) {
-                            addChannel(kind: .instrument)
-                        }
-
-                        AddChannelButton(label: "AUDIO", systemImage: "waveform", accent: TEColors.blue) {
-                            addChannel(kind: .audioInput)
-                        }
-                        
-                        AIGeneratorButton {
-                            showingAIGenerator = true
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .onChange(of: audioEngine.channelStrips.count) { old, count in
+                        if count > old, let last = audioEngine.channelStrips.last {
+                            scroll.scrollTo(last.id, anchor: .trailing)
                         }
                     }
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 16)
                 }
-                .frame(height: 200)
-                
-                // Divider
-                Rectangle()
-                    .fill(TEColors.black)
-                    .frame(height: 2)
-                    .padding(.horizontal, 20)
-                
-                // Song Grid
-                SongGridView(
-                    songs: sessionStore.currentSession.songs,
-                    activeSongId: sessionStore.currentSession.activeSongId,
-                    isFreeModeEnabled: isFreeModeEnabled,
-                    freeModeRootNote: freeModeRootNote,
-                    isEditMode: true,
-                    onSelectSong: { song in selectSong(song) },
-                    onEditSong: { preset in
-                        // Setting editingPreset triggers the sheet(item:) presentation
-                        editingPreset = preset
-                    },
-                    onAddSong: {
-                        showingNewPresetEditor = true
-                    },
-                    onMoveSong: { fromIndex, toIndex in
-                        sessionStore.moveSong(from: fromIndex, to: toIndex)
-                    }
-                )
-                .frame(minHeight: 300)  // Ensure grid has minimum height
             }
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, compact ? 10 : 16)
     }
-    
+
+    private var presetGrid: some View {
+        SessionPresetGrid(
+            presets: SessionPresets(sessionStore.currentSession), editing: viewMode == .edit,
+            store: sessionStore, coordinator: coordinator,
+            editingPreset: $editingPreset, showingNewPresetEditor: $showingNewPresetEditor
+        )
+    }
+
     // MARK: - Setup
 
     private func setupEngines() {
         midiEngine.onPluginVisibilityRequested = { [weak audioEngine] channelId, pluginId, isVisible in
+            // An AU can finish opening after the pedal was released, or after a second
+            // request. Only the most recent request can present its editor.
+            midiEditorRequest = nil
             guard isVisible else {
                 midiPluginPresentation = nil
                 return
@@ -600,13 +596,21 @@ struct PerformanceView: View {
             guard let channel = audioEngine?.channel(id: channelId),
                   let effectIndex = channel.effectIndex(id: pluginId) else { return }
 
-            channel.getEffectViewController(at: effectIndex) { viewController in
-                if let viewController {
+            let requestID = UUID()
+            midiEditorRequest = requestID
+            channel.getEffectViewController(at: effectIndex) { [weak channel, weak audioEngine] viewController in
+                guard midiEditorRequest == requestID else { return }
+                midiEditorRequest = nil
+                if let viewController, let channel, audioEngine?.channel(id: channelId) === channel,
+                   channel.effectIndex(id: pluginId) != nil {
                     midiPluginPresentation = MIDIPluginPresentation(viewController: viewController, channel: channel, pluginId: pluginId)
                 }
             }
         }
         coordinator.launchIfNeeded()
+        #if DEBUG && targetEnvironment(simulator)
+        if Walkthrough.enabled { return }
+        #endif
         remoteHost.startAdvertising()
     }
 
@@ -617,7 +621,7 @@ struct PerformanceView: View {
                 id: strip.id,
                 kind: kind,
                 name: kind == .audioInput ? "AUD \(channelNumber)" : "CH \(channelNumber)",
-                midiSourceName: kind == .audioInput ? "__none__" : "__none__",
+                midiSourceName: "__none__",
                 scaleFilterEnabled: kind == .instrument,
                 isChordPadTarget: false,
                 isSingleNoteTarget: false,
@@ -627,102 +631,37 @@ struct PerformanceView: View {
             sessionStore.saveCurrentSession()
             strip.apply(newConfig)
             remoteHost.broadcastState()
-            // Debug: Log state after adding channel
-            logChannelState("After adding \(kind.displayName) channel")
         }
-    }
-
-    private func logChannelState(_ context: String) {
-        print("📊 Channel State [\(context)]:")
-        print("  Configs: \(sessionStore.currentSession.channels.count), Strips: \(audioEngine.channelStrips.count)")
-        for (index, config) in sessionStore.currentSession.channels.enumerated() {
-            let configInput = config.midiSourceName == "__none__" ? "NONE" : (config.midiSourceName ?? "ALL")
-            let stripInfo: String
-            if index < audioEngine.channelStrips.count {
-                let strip = audioEngine.channelStrips[index]
-                let stripInput = strip.midiSourceName == "__none__" ? "NONE" : (strip.midiSourceName ?? "ALL")
-                stripInfo = "strip.input='\(stripInput)'"
-            } else {
-                stripInfo = "NO STRIP"
-            }
-            print("  [\(index)] config.input='\(configInput)' | \(stripInfo)")
-        }
-    }
-    
-    // MARK: - Song Selection
-    
-    private func selectSong(_ song: PerformanceSong) {
-        let generator = UIImpactFeedbackGenerator(style: .medium)
-        generator.impactOccurred()
-
-        coordinator.activateSong(song)
     }
 
     private var freeModeKeyDisplay: String {
-        NoteName(rawValue: freeModeRootNote)?.displayName.uppercased() ?? "?"
+        NoteName(rawValue: freeModeRootNote)?.musicalName ?? "?"
     }
 
-    private func deleteChannel(at index: Int) {
-        showingChannelDetail = false
-        selectedChannelIndex = nil
-
-        // Remove from audio engine
-        audioEngine.removeChannel(at: index)
-
-        // Remove from session config
-        if index < sessionStore.currentSession.channels.count {
-            let channelId = sessionStore.currentSession.channels[index].id
-            sessionStore.removeControlBindings(channelId: channelId)
-            sessionStore.currentSession.channels.remove(at: index)
-            sessionStore.saveCurrentSession()
-        }
-
+    private func deleteChannel(id: UUID) {
+        selectedChannel = nil
+        guard let stripIndex = audioEngine.channelStrips.firstIndex(where: { $0.id == id }),
+              let configIndex = sessionStore.currentSession.channels.firstIndex(where: { $0.id == id }) else { return }
+        audioEngine.removeChannel(at: stripIndex)
+        sessionStore.removeControlBindings(channelId: id)
+        sessionStore.currentSession.channels.remove(at: configIndex)
+        sessionStore.saveCurrentSession()
         audioEngine.setAudioInputEnabled(sessionStore.currentSession.channels.contains { $0.kind == .audioInput })
         remoteHost.broadcastState()
-
-        // Clear selection
-        selectedChannelIndex = nil
     }
 
-    private func presentChannelDetail(at index: Int) {
-        guard index >= 0,
-              index < audioEngine.channelStrips.count,
-              index < sessionStore.currentSession.channels.count else {
-            selectedChannelIndex = nil
-            showingChannelDetail = false
-            return
-        }
-
-        selectedChannelIndex = index
-        showingChannelDetail = true
-    }
-
-    private func binding(for index: Int) -> Binding<ChannelConfiguration> {
+    // Sheet dismissal and session restores can outlive a row index. Never write into its replacement.
+    private func binding(for selected: ChannelConfiguration) -> Binding<ChannelConfiguration> {
         Binding(
-            get: { sessionStore.currentSession.channels[safe: index] ?? ChannelConfiguration() },
+            get: { sessionStore.currentSession.channels.first { $0.id == selected.id } ?? selected },
             set: { newValue in
-                if index < sessionStore.currentSession.channels.count {
-                    let oldValue = sessionStore.currentSession.channels[index]
-                    if oldValue.midiSourceName != newValue.midiSourceName {
-                        let oldDisplay = oldValue.midiSourceName == "__none__" ? "NONE" : (oldValue.midiSourceName ?? "ALL")
-                        let newDisplay = newValue.midiSourceName == "__none__" ? "NONE" : (newValue.midiSourceName ?? "ALL")
-                        print("✏️ Binding[\(index)] input: '\(oldDisplay)' → '\(newDisplay)'")
-                    }
-                    sessionStore.currentSession.channels[index] = newValue
-                    sessionStore.saveCurrentSession()
-
-                    if index < audioEngine.channelStrips.count {
-                        let strip = audioEngine.channelStrips[index]
-                        audioEngine.setAudioInputEnabled(sessionStore.currentSession.channels.contains { $0.kind == .audioInput })
-                        if newValue.kind == .audioInput {
-                            if oldValue.audioInputPortUID != newValue.audioInputPortUID {
-                                audioEngine.setPreferredAudioInput(portUID: newValue.audioInputPortUID)
-                            }
-                        }
-                        audioEngine.setKind(newValue.kind, for: strip)
-                        strip.applyRouting(newValue)
-                    }
-                }
+                guard let index = sessionStore.currentSession.channels.firstIndex(where: { $0.id == selected.id }),
+                      let strip = audioEngine.channel(id: selected.id) else { return }
+                sessionStore.currentSession.channels[index] = newValue
+                sessionStore.saveCurrentSession()
+                audioEngine.setAudioInputEnabled(sessionStore.currentSession.channels.contains { $0.kind == .audioInput })
+                audioEngine.setKind(newValue.kind, for: strip)
+                strip.applyRouting(newValue)
             }
         )
     }
@@ -732,122 +671,165 @@ private struct MissingChannelDetailView: View {
     let onClose: () -> Void
 
     var body: some View {
-        VStack(spacing: 18) {
-            Text("CHANNEL UNAVAILABLE")
-                .font(TEFonts.mono(16, weight: .bold))
-                .foregroundStyle(TEColors.black)
-
-            Text("The selected channel was removed or has not finished syncing.")
-                .font(TEFonts.mono(12))
-                .foregroundStyle(TEColors.darkGray)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 280)
-
-            Button(action: onClose) {
-                Text("CLOSE")
-                    .font(TEFonts.mono(12, weight: .bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 10)
-                    .background(TEColors.black)
-            }
+        ContentUnavailableView {
+            Label("Channel unavailable", systemImage: "waveform")
+        } description: {
+            Text("This channel was removed or is still syncing. Close this panel and try again.")
+        } actions: {
+            Button("Close", action: onClose).buttonStyle(PanelButtonStyle(.primary))
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(TEColors.cream)
+        .background(ThemeColors.setup.windowBackground)
+        .preferredColorScheme(ThemeColors.setup.scheme)
     }
 }
 
-// MARK: - Perform Mode Channel Strip (Direct control)
+// MARK: - Live mixer
 
 struct PerformChannelStrip: View {
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Bindable var channel: ChannelStrip
-    let config: ChannelConfiguration?
-    var isLocked: Bool = false
+    let number: Int
+    let name: String
+    let audioInput: Bool
+    let notice: ChannelConfiguration.InputNotice?
+    let bankSize: Int?
+    let compact: Bool
+    let spacing: CGFloat
+    let isLocked: Bool
     let onEdit: () -> Void
 
-    private var kind: ChannelKind {
-        config?.kind ?? .instrument
-    }
+    private var accent: Color { audioInput ? ThemeColors.stage.input : ThemeColors.stage.accentInk }
 
-    private var accent: Color {
-        kind == .audioInput ? TEColors.blue : TEColors.orange
-    }
-
-    private var stripWidth: CGFloat {
-        horizontalSizeClass == .regular ? 76 : 60
-    }
-
-    private var faderHeight: CGFloat {
-        horizontalSizeClass == .regular ? 190 : 160
+    // A reconnect changes the text, never the fader's travel. Reuse the icon
+    // line, or the second reserved line of the name in a compact strip.
+    @ViewBuilder private var identity: some View {
+        let issue = notice
+        if !compact {
+            HStack(spacing: 3) {
+                if let issue {
+                    Image(systemName: issue.isWarning ? "exclamationmark.triangle.fill" : "square.grid.2x2.fill")
+                    ViewThatFits(in: .horizontal) {
+                        Text(issue.rawValue).fixedSize()
+                        Text(issue.shortLabel).lineLimit(1).minimumScaleFactor(0.8)
+                    }
+                } else {
+                    Image(systemName: audioInput ? "waveform" : "pianokeys")
+                    let position = String(format: "%02d", number)
+                    if let bankSize {
+                        ViewThatFits(in: .horizontal) {
+                            Text("\(position)/\(bankSize)").fixedSize()
+                            Text(position)
+                        }
+                    } else {
+                        Text(position)
+                    }
+                }
+                Spacer(minLength: 0)
+                Image(systemName: isLocked ? "lock.fill" : "slider.horizontal.3")
+                    .foregroundStyle(ThemeColors.stage.secondaryText)
+            }
+            .font(TEFonts.mono(12, weight: .semibold))
+            .foregroundStyle(issue?.isWarning == true ? ThemeColors.stage.warning : accent)
+            .frame(height: 15)
+        }
+        Text(name)
+            .lineLimit(2, reservesSpace: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .opacity(compact && issue != nil ? 0 : 1)
+            .overlay(alignment: .leading) {
+                if compact, let issue {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(name)
+                        Text(issue.shortLabel).foregroundStyle(issue.isWarning ? ThemeColors.stage.warning : accent)
+                    }
+                    .lineLimit(1)
+                }
+            }
+            .panelFont((compact ? Font.footnote : .subheadline).weight(.semibold))
+            .allowsTightening(true)
+            .minimumScaleFactor(0.82)
+            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+            .multilineTextAlignment(.leading)
     }
 
     var body: some View {
-        VStack(spacing: 6) {
-            // Channel name + edit button
-            HStack {
-                Text(config?.name.uppercased() ?? "CH")
-                    .lineLimit(1)
-                    .font(TEFonts.mono(10, weight: .bold))
-                    .foregroundStyle(TEColors.black)
-
-                Spacer()
-
-                if !isLocked {
-                    Button(action: onEdit) {
-                        Image(systemName: "gearshape")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(TEColors.midGray)
-                    }
+        VStack(spacing: spacing) {
+            Button(action: onEdit) {
+                VStack(spacing: 5) {
+                    identity
                 }
+                .foregroundStyle(ThemeColors.stage.primaryText)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
-            .frame(width: stripWidth)
-
-            Text(kind == .audioInput ? "AUD" : "MIDI")
-                .font(TEFonts.mono(8, weight: .bold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(accent)
+            .buttonStyle(.plain)
+            .disabled(isLocked)
+            .accessibilityLabel("Edit \(name)")
+            .accessibilityValue(notice?.rawValue ?? (audioInput ? "Audio input" : "Instrument"))
+            .accessibilityHint(bankSize.map { "Channel \(number) of \($0)" } ?? "")
+            .accessibilityIdentifier("channel.\(number).edit")
 
             PluginWarningButton(channel: channel)
-                .frame(width: stripWidth)
+                .dynamicTypeSize(...(compact ? DynamicTypeSize.xLarge : .xxLarge))
+                .disabled(isLocked)
 
-            // Vertical Fader
-            VerticalFader(value: $channel.volume, isLocked: isLocked)
-                .frame(width: 44, height: faderHeight)
-
-            // Volume value
-            Text("\(Int(channel.volume * 100))")
-                .font(TEFonts.mono(12, weight: .bold))
-                .foregroundStyle(TEColors.black)
-
-            // Mute button
-            Button {
-                if !isLocked {
-                    channel.isMuted.toggle()
-                }
-            } label: {
-                Text("M")
-                    .font(TEFonts.mono(11, weight: .bold))
-                    .foregroundStyle(channel.isMuted ? .white : TEColors.red)
-                    .frame(width: horizontalSizeClass == .regular ? 44 : 36, height: 28)
-                    .background(channel.isMuted ? TEColors.red : TEColors.cream)
-                    .overlay(Rectangle().strokeBorder(TEColors.red, lineWidth: 2))
+            HStack(spacing: 6) {
+                VerticalFader(value: $channel.volume, label: "\(name) volume",
+                              accent: audioInput ? ThemeColors.stage.inputFill : ThemeColors.stage.railFill,
+                              isLocked: isLocked)
+                    .accessibilityIdentifier("channel.\(number).level")
+                ChannelMeter(channel: channel)
+                    .frame(width: 6)
+                    .padding(.vertical, 10)
             }
-            .opacity(isLocked ? 0.5 : 1.0)
+            .frame(minHeight: 44)
+            ChannelLevel(channel: channel, compact: compact)
 
-            // Level meter
-            MeterView(level: channel.peakLevel)
-                .frame(width: 36, height: 32)
+            MuteButton(name: name, isMuted: channel.isMuted, isLocked: isLocked) {
+                guard !isLocked else { return }
+                channel.isMuted.toggle()
+            }
+            .accessibilityIdentifier("channel.\(number).mute")
         }
-        .padding(.vertical, 10)
         .padding(.horizontal, 8)
-        .background(
-            Rectangle()
-                .strokeBorder(TEColors.black, lineWidth: 2)
-                .background(TEColors.cream)
-        )
+        .padding(.vertical, spacing)
+        .stagePanel()
+    }
+}
+
+/// Keep level updates local to the fader and the percentage below it.
+private struct ChannelLevel: View {
+    let channel: ChannelStrip
+    let compact: Bool
+
+    var body: some View {
+        Text("\(Int((channel.volume * 100).rounded()))%")
+            .font(TEFonts.mono(compact ? 13 : 17, weight: .bold))
+            .foregroundStyle(ThemeColors.stage.primaryText)
+            .accessibilityHidden(true)
+    }
+}
+
+struct MuteButton: View {
+    let name: String
+    let isMuted: Bool
+    var isLocked = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(isMuted ? "Muted" : "Mute")
+                .panelFont(.subheadline.weight(.semibold))
+                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .foregroundStyle(isMuted ? ThemeColors.stage.alarmText : ThemeColors.stage.primaryText)
+                .frame(maxWidth: .infinity, minHeight: 44)
+                .stagePanel(isMuted ? ThemeColors.stage.alarm : ThemeColors.stage.controlBackground, radius: 8)
+        }
+        .buttonStyle(PressFeedback())
+        .disabled(isLocked)
+        .accessibilityLabel((isMuted ? "Unmute " : "Mute ") + name)
+        .accessibilityValue(isMuted ? "Muted" : "Unmuted")
     }
 }
 
@@ -864,602 +846,680 @@ struct PluginWarningButton: View {
         if let first = failed.first {
             Button {
                 Task {
-                    for slot in failed {
-                        await channel.retryPlugin(id: slot.id)
-                    }
+                    for slot in failed { await channel.retryPlugin(id: slot.id) }
                 }
             } label: {
                 VStack(spacing: 2) {
-                    Text(failed.count > 1 ? "\(failed.count) FAILED" : first.name.uppercased())
-                        .font(TEFonts.mono(8, weight: .bold))
-                        .lineLimit(1)
-                    HStack(spacing: 3) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 10, weight: .bold))
-                        Text("RETRY")
-                            .font(TEFonts.mono(10, weight: .bold))
+                    Text(failed.count > 1 ? "\(failed.count) failed" : first.name)
+                        .panelFont(.caption)
+                    ViewThatFits(in: .horizontal) {
+                        Label("Retry", systemImage: "exclamationmark.triangle.fill")
+                        Text("Retry")
                     }
+                    .panelFont(.footnote.bold())
                 }
-                .foregroundStyle(.white)
-                .padding(.horizontal, 2)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .foregroundStyle(ThemeColors.stage.alarmText)
+                .padding(.horizontal, 4)
                 .frame(maxWidth: .infinity, minHeight: 44)
-                .background(TEColors.red)
-                .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
+                .background(ThemeColors.stage.alarm, in: .rect(cornerRadius: ThemeStyle.radius(8)))
             }
+            .buttonStyle(PressFeedback())
             .accessibilityLabel("\(failed.map(\.name).joined(separator: ", ")) failed to load. Retry")
+            .accessibilityHint("Open the channel for details and recovery steps.")
+            .accessibilityIdentifier("channel.retry")
         } else if let unreadable = channel.unreadableSlots.first {
-            VStack(spacing: 2) {
-                Text(unreadable.name.uppercased())
-                    .font(TEFonts.mono(8, weight: .bold))
-                Text("DEFAULT SOUND")
-                    .font(TEFonts.mono(8, weight: .bold))
-            }
-            .lineLimit(2)
-            .multilineTextAlignment(.center)
-            .foregroundStyle(TEColors.red)
-            .frame(minHeight: 44)
-            .accessibilityLabel("The saved sound of \(unreadable.name) could not be read")
+            Text("Default sound")
+                .panelFont(.footnote.bold())
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(ThemeColors.stage.error)
+                .accessibilityLabel("The saved sound of \(unreadable.name) could not be read")
         } else if channel.isLoading {
-            Text("LOADING")
-                .font(TEFonts.mono(9, weight: .bold))
-                .foregroundStyle(TEColors.darkGray)
-                .frame(minHeight: 44)
+            ProgressView()
+                .tint(ThemeColors.stage.secondaryText)
+                .accessibilityLabel("Loading plugins")
         }
     }
 }
 
-// MARK: - Engine Stopped Banner
+// MARK: - Engine stopped banner
 
-/// Says why there is no sound and brings it back with one tap. Also says when live input is
-/// being kept silent, which only a change of route can fix.
+/// A lost output needs explicit confirmation before playing through the new route.
 struct EngineStoppedBanner: View {
     var audioEngine: AudioEngine
 
-    private var message: String? {
-        switch audioEngine.status {
-        case .running, .restarting: return audioEngine.isInputSilenced ? "AUDIO INPUT OFF TO PREVENT FEEDBACK" : nil
-        case .stopped: return "AUDIO ENGINE IS OFF"
-        case .interrupted: return "AUDIO INTERRUPTED"
-        case .outputLost(let name): return "\(name.uppercased()) DISCONNECTED"
-        case .failed: return "AUDIO FAILED TO START"
-        }
-    }
-
-    private var detail: String {
-        if case .outputLost = audioEngine.status {
-            return "RECONNECT IT, OR RESUME ON \(audioEngine.currentOutputName.uppercased())"
-        }
-        return isInputNotice ? "CONNECT HEADPHONES OR AN INTERFACE" : "NO SOUND IS PLAYING"
-    }
-
-    private var isInputNotice: Bool {
-        audioEngine.status == .running || audioEngine.status == .restarting
-    }
+    private var status: EngineStatus { audioEngine.status }
 
     var body: some View {
-        if let message {
+        if let message = status.noticeTitle, let detail = status.recoveryHint(output: audioEngine.currentOutputName) {
             HStack(spacing: 12) {
-                Image(systemName: isInputNotice ? "mic.slash.fill" : "speaker.slash.fill")
-                    .font(.system(size: 16, weight: .bold))
-
+                Image(systemName: "speaker.slash.fill")
+                    .panelFont(.headline)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(message)
-                        .font(TEFonts.mono(14, weight: .bold))
-                    Text(detail)
-                        .font(TEFonts.mono(10, weight: .medium))
+                    Text(message).panelFont(.headline)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                    Text(detail).panelFont(.footnote).lineLimit(3)
                 }
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-
-                Spacer()
-
-                if !isInputNotice {
-                    Button {
-                        audioEngine.start()
-                    } label: {
-                        Text(audioEngine.status == .stopped ? "START" : "RESUME")
-                            .font(TEFonts.mono(14, weight: .bold))
-                            .foregroundStyle(TEColors.red)
-                            .frame(width: 110, height: 44)
-                            .background(TEColors.warmWhite)
-                            .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
-                    }
-                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("audio.status")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Button(status.actionTitle) { audioEngine.start() }
+                    .buttonStyle(PanelButtonStyle())
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityIdentifier("audio.resume")
             }
-            .foregroundStyle(.white)
+            .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+            .foregroundStyle(ThemeColors.stage.alarmText)
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
-            .background(isInputNotice ? TEColors.orange : TEColors.red)
+            .background(ThemeColors.stage.alarm)
         }
     }
 }
 
-// MARK: - Vertical Fader
+// MARK: - Vertical fader
+
+/// Decide which axis owns the gesture before it begins. Filtering inside
+/// DragGesture.onChanged is too late: it already blocked the mixer scroll view.
+private struct FaderPan: UIGestureRecognizerRepresentable {
+    let adjust: (CGFloat) -> Void
+
+    final class Direction: NSObject, UIGestureRecognizerDelegate {
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
+            // UIKit can zero the translation just as a slow drag crosses
+            // the recognition threshold. Its velocity still gives the axis.
+            let distance = pan.translation(in: pan.view)
+            let movement = distance == .zero ? pan.velocity(in: pan.view) : distance
+            return abs(movement.y) > abs(movement.x)
+        }
+    }
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Direction { Direction() }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let pan = UIPanGestureRecognizer()
+        pan.maximumNumberOfTouches = 1
+        pan.delegate = context.coordinator
+        return pan
+    }
+
+    func handleUIGestureRecognizerAction(_ pan: UIPanGestureRecognizer, context: Context) {
+        switch pan.state {
+        case .began, .changed, .ended: adjust(context.converter.localLocation.y)
+        default: break
+        }
+    }
+}
+
+/// Resizing changes the scale. Moving the thumb leaves it in place.
+private struct FaderTicks: View {
+    var body: some View {
+        let ink = ThemeColors.stage.primaryText
+        Canvas { context, size in
+            let height = max(0, size.height - 24)
+            for tick in 0...20 {
+                let inset: CGFloat = tick % 5 == 0 ? 0 : 5
+                let width = max(0, size.width - inset * 2)
+                let rect = CGRect(x: inset, y: height * CGFloat(tick) / 20 + 12, width: width, height: 1)
+                context.fill(Path(rect), with: .color(ink.opacity(tick % 5 == 0 ? 0.32 : 0.12)))
+            }
+        }
+    }
+}
 
 struct VerticalFader: View {
     @Binding var value: Float
-    var isLocked: Bool = false
+    let label: String
+    var accent: Color = ThemeColors.stage.railFill
+    var isLocked = false
+
+    private var fraction: CGFloat { value.isFinite ? CGFloat(min(1, max(0, value))) : 0 }
 
     var body: some View {
         GeometryReader { geometry in
-            ZStack(alignment: .bottom) {
-                // Track
-                Rectangle()
-                    .fill(TEColors.lightGray)
-
-                // Fill
-                Rectangle()
-                    .fill(TEColors.orange)
-                    .frame(height: geometry.size.height * CGFloat(value))
-
-                // Border
-                Rectangle()
-                    .strokeBorder(TEColors.black, lineWidth: 2)
-
-                // Handle line
-                Rectangle()
-                    .fill(TEColors.black)
-                    .frame(height: 4)
-                    .offset(y: -geometry.size.height * CGFloat(value) + 2)
+            let height = max(0, geometry.size.height - 24)
+            let y = (1 - fraction) * height
+            ZStack(alignment: .top) {
+                FaderTicks()
+                Capsule()
+                    .fill(ThemeColors.stage.rail)
+                    .frame(width: 10)
+                    .overlay(alignment: .bottom) {
+                        Capsule().fill(isLocked ? ThemeColors.stage.lockedFill : accent)
+                            .frame(width: 4, height: height * fraction)
+                    }
+                    .padding(.vertical, 12)
+                FaderCap(colors: .stage, locked: isLocked)
+                    .frame(maxWidth: 50)
+                    .frame(height: 24)
+                    .shadow(color: ThemeColors.stage.shadow, radius: 3, y: 2)
+                    .offset(y: y)
             }
             .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { gesture in
-                        guard !isLocked else { return }
-                        let percent = 1.0 - Float(gesture.location.y / geometry.size.height)
-                        value = min(max(percent, 0), 1)
-                    }
-            )
-            .opacity(isLocked ? 0.6 : 1.0)
+            .gesture(FaderPan { set($0, height: height) })
+            .onTapGesture { location in set(location.y, height: height) }
         }
+        .frame(minWidth: 44, minHeight: 44)
+        .allowsHitTesting(!isLocked)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue("\(Int((fraction * 100).rounded()))%\(isLocked ? ", locked" : "")")
+        .accessibilityAdjustableAction { direction in
+            guard !isLocked else { return }
+            value = min(1, max(0, value + (direction == .increment ? 0.01 : -0.01)))
+        }
+        .disabled(isLocked)
+    }
+
+    private func set(_ location: CGFloat, height: CGFloat) {
+        guard !isLocked, height > 0 else { return }
+        value = Float(min(1, max(0, 1 - (location - 12) / height)))
     }
 }
 
-// MARK: - Edit Mode Channel Strip (Opens detail on tap)
+/// Observe peak level only in this leaf, never in the whole mixer or pad grid.
+private struct ChannelMeter: View {
+    let channel: ChannelStrip
+
+    var body: some View {
+        let level = channel.peakLevel
+        let fraction = level.isFinite ? CGFloat(min(1, max(0, (level + 60) / 60))) : 0
+        MeterLights(fraction: fraction, colors: .stage)
+    }
+}
+
+// MARK: - Edit channels
 
 struct EditChannelStripView: View {
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     var channel: ChannelStrip
     let config: ChannelConfiguration?
-    let isSelected: Bool
+    let number: Int
     let onTap: () -> Void
 
-    private var kind: ChannelKind {
-        config?.kind ?? .instrument
+    private var name: String { config?.name ?? "Channel \(number)" }
+    private var audioInput: Bool { config?.kind == .audioInput }
+    private var notice: ChannelConfiguration.InputNotice? { config?.inputNotice(audio: .shared, midi: .shared) }
+    private var detail: String {
+        if let notice { return notice.rawValue }
+        if audioInput { return config?.audioInputDisplayName ?? "Audio input" }
+        return config?.instrument?.name ?? "Choose instrument"
     }
 
-    private var accent: Color {
-        kind == .audioInput ? TEColors.blue : TEColors.orange
-    }
-
-    private var stripWidth: CGFloat {
-        horizontalSizeClass == .regular ? 76 : 64
-    }
-    
     var body: some View {
         Button(action: onTap) {
-            VStack(spacing: 8) {
-                // Channel number
-                Text(config?.name.uppercased() ?? "CH")
-                    .lineLimit(1)
-                    .font(TEFonts.mono(10, weight: .bold))
-                    .foregroundStyle(TEColors.black)
-                    .lineLimit(1)
-
-                Text(kind == .audioInput ? "AUD" : "MIDI")
-                    .font(TEFonts.mono(8, weight: .bold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(accent)
-                
-                // Meter
-                MeterView(level: channel.peakLevel, segments: 10)
-                    .frame(width: 24, height: 50)
-
-                // Volume display
-                Text("\(Int(channel.volume * 100))")
-                    .font(TEFonts.mono(14, weight: .bold))
-                    .foregroundStyle(TEColors.black)
-                
-                // Mute indicator
-                ZStack {
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(channel.isMuted ? TEColors.red : TEColors.lightGray)
-                        .frame(width: 32, height: 20)
-                    
-                    Text("M")
-                        .font(TEFonts.mono(10, weight: .bold))
-                        .foregroundStyle(channel.isMuted ? .white : TEColors.darkGray)
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Image(systemName: audioInput ? "waveform" : "pianokeys")
+                        Text(String(format: "%02d", number))
+                        Spacer()
+                        if !channel.failedSlots.isEmpty {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(ThemeColors.stage.error)
+                        }
+                        Image(systemName: "chevron.right").foregroundStyle(ThemeColors.stage.secondaryText)
+                    }
+                    .font(TEFonts.mono(12, weight: .semibold))
+                    .foregroundStyle(audioInput ? ThemeColors.stage.input : ThemeColors.stage.accentInk)
+                    Text(name).panelFont(.headline).foregroundStyle(ThemeColors.stage.primaryText)
+                    Text(detail)
+                        .panelFont(.footnote)
+                        .foregroundStyle(notice?.isWarning == true ? ThemeColors.stage.warning : ThemeColors.stage.secondaryText)
+                    HStack(spacing: 8) {
+                        Text("\(Int((channel.volume * 100).rounded()))%")
+                        if channel.isMuted { Text("Muted").foregroundStyle(ThemeColors.stage.error) }
+                        Spacer(minLength: 0)
+                        if !channel.effects.isEmpty { Text("\(channel.effects.count) FX") }
+                    }
+                    .font(TEFonts.mono(12, weight: .bold))
+                    .foregroundStyle(ThemeColors.stage.primaryText)
+                    .padding(.top, 4)
                 }
-                
-                // Effects loaded indicator
-                Circle()
-                    .fill(!channel.effects.isEmpty ? accent : TEColors.lightGray)
-                    .frame(width: 8, height: 8)
+                .lineLimit(1)
+                ChannelMeter(channel: channel).frame(width: 5, height: 88)
             }
-            .frame(width: stripWidth)
-            .padding(.vertical, 12)
-            .padding(.horizontal, 8)
-            .background(
-                RoundedRectangle(cornerRadius: 0)
-                    .strokeBorder(TEColors.black, lineWidth: isSelected ? 3 : 2)
-                    .background(isSelected ? TEColors.warmWhite : TEColors.cream)
-            )
+            .padding(14)
+            .frame(width: 192)
+            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
+            .stagePanel()
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressFeedback())
+        .accessibilityLabel("Edit \(name)")
+        .accessibilityValue("\(detail), \(Int((channel.volume * 100).rounded()))%, \(channel.isMuted ? "muted" : "unmuted")")
+        .accessibilityIdentifier("edit.channel.\(number)")
     }
 }
 
-// MARK: - Active Song Banner
+// Fader moves update the session. Pass only the values used by the header
+// and pads so SwiftUI can leave those views alone while the mixer changes.
+private struct SessionPresets: Equatable {
+    let name: String
+    let songs: [PerformanceSong]
+    let activeSongId: UUID?
 
-struct ActiveSongBanner: View {
-    let song: PerformanceSong
-    var isFreeModeEnabled: Bool = false
-    var freeModeRootNote: Int? = nil
-
-    private var freeModeKeyDisplay: String? {
-        guard isFreeModeEnabled,
-              let freeModeRootNote,
-              let note = NoteName(rawValue: freeModeRootNote) else { return nil }
-        return note.displayName.uppercased()
+    init(_ session: Session) {
+        name = session.name
+        songs = session.songs
+        activeSongId = session.activeSongId
     }
-    
+
+    var activeSong: PerformanceSong? { songs.first { $0.id == activeSongId } }
+}
+
+private struct SessionHeader: View {
+    let store: SessionStore
+    let freeKey: String?
+    var editing = false
+
     var body: some View {
-        HStack(spacing: 0) {
-            // Song name
-            VStack(alignment: .leading, spacing: 2) {
-                Text("NOW")
-                    .font(TEFonts.mono(9, weight: .medium))
-                    .foregroundStyle(TEColors.midGray)
-                
-                Text(song.name.uppercased())
-                    .font(TEFonts.display(20, weight: .black))
-                    .foregroundStyle(TEColors.black)
-                    .lineLimit(1)
+        ActiveSongBanner(presets: SessionPresets(store.currentSession), freeKey: freeKey, editing: editing)
+    }
+}
 
-                if let freeModeKeyDisplay {
-                    Text("FREE MODE - CHORD KEY \(freeModeKeyDisplay)")
-                        .font(TEFonts.mono(9, weight: .bold))
-                        .foregroundStyle(TEColors.orange)
-                }
-            }
-            
-            Spacer()
-            
-            // Data blocks
-            HStack(spacing: 12) {
-                DataBlock(label: "KEY", value: song.keyShortName.uppercased())
+private struct ActiveSongBanner: View {
+    let presets: SessionPresets
+    var freeKey: String?
+    var editing = false
+    private let midi = MIDIEngine.shared
+    private var recalled: PerformanceSong? { PerformanceCoordinator.shared.lastRecalledSong }
+    private var pending: Bool { presets.activeSong?.needsRecall(after: recalled) ?? false }
+    private var liveSong: PerformanceSong? {
+        if recalled?.id == presets.activeSongId { return presets.activeSong }
+        return recalled ?? presets.activeSong
+    }
 
-                if let freeModeKeyDisplay {
-                    DataBlock(label: "FREE", value: freeModeKeyDisplay, highlight: true)
+    var body: some View {
+        Group {
+            if editing {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        title.frame(minWidth: 160, idealWidth: 220)
+                        details
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        title
+                        details
+                    }
                 }
-
-                if song.transposeEnabled {
-                    DataBlock(label: "PLAY", value: song.playedKeyShortName.uppercased())
-                    DataBlock(label: "TRN", value: song.transposeSemitoneDisplay, highlight: true)
+            } else {
+                HStack(spacing: 12) {
+                    title
+                    details
                 }
-
-                if let bpm = song.bpm {
-                    DataBlock(label: "BPM", value: "\(bpm)")
-                }
-                
-                DataBlock(
-                    label: "MODE",
-                    value: {
-                        switch song.filterMode {
-                        case .off: return "OFF"
-                        case .snap: return "SNP"
-                        case .block: return "BLK"
-                        }
-                    }(),
-                    highlight: song.filterMode == .block
-                )
             }
         }
-        .padding(12)
-        .background(
-            Rectangle()
-                .strokeBorder(TEColors.black, lineWidth: 2)
-                .background(TEColors.warmWhite)
+        // Let titles truncate instead of shrinking the toolbar and moving
+        // Panic and the live faders when a shorter title is recalled.
+        .lineLimit(1, reservesSpace: true)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("performance.current")
+    }
+
+    private var title: some View {
+        let heading = liveSong.map { song in
+            PresetTitles(presets.songs.lazy.map(\.songName)).heading(song.name, in: song.songName)
+        }
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(pending ? "Tap a preset to apply" : heading?.secondary ?? presets.name)
+                .panelFont(.footnote.weight(.medium))
+                .foregroundStyle(pending ? ThemeColors.stage.accentInk : ThemeColors.stage.secondaryText)
+            Text(heading?.primary ?? "No preset selected")
+                .panelFont(.title2.bold())
+                .foregroundStyle(ThemeColors.stage.primaryText)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private var details: some View {
+        if let song = liveSong {
+            HStack(spacing: 12) {
+                data(freeKey == nil ? "Key" : "Free", freeKey ?? key(midi.currentChordRootNote),
+                     spoken: spokenKey(midi.currentChordRootNote))
+                if midi.currentTransposeSemitones != 0 && freeKey == nil {
+                    data("Play", key(midi.currentRootNote), spoken: spokenKey(midi.currentRootNote))
+                    if editing {
+                        data("Shift", String(format: "%+d ST", midi.currentTransposeSemitones),
+                             spoken: "\(midi.currentTransposeSemitones) semitones")
+                    }
+                }
+                if song.bpm != nil || pending { data("BPM", String(midi.currentBPM)) }
+                if editing { data("Filter", midi.isScaleFilterEnabled ? midi.filterMode.rawValue : "Off") }
+            }
+        }
+    }
+
+    private func key(_ note: Int) -> String {
+        (NoteName(rawValue: note)?.musicalName ?? "?") + (midi.currentScaleType == .minor ? "m" : "")
+    }
+
+    private func spokenKey(_ note: Int) -> String {
+        "\(NoteName(rawValue: note)?.spokenName ?? "unknown") \(midi.currentScaleType.rawValue)"
+    }
+
+    private func data(_ label: String, _ value: String, spoken: String? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label).panelFont(.caption.weight(.medium)).foregroundStyle(ThemeColors.stage.secondaryText)
+                .dynamicTypeSize(...DynamicTypeSize.xLarge)
+            Text(value)
+                .accessibilityLabel(spoken ?? value)
+                .panelFont(.system(.body, design: .monospaced, weight: .bold))
+                .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                .foregroundStyle(ThemeColors.stage.primaryText)
+        }
+        .frame(minWidth: 36)
+        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+// MARK: - Presets
+
+private struct SessionPresetGrid: View {
+    let presets: SessionPresets
+    let editing: Bool
+    let store: SessionStore
+    let coordinator: PerformanceCoordinator
+    @Binding var editingPreset: PerformanceSong?
+    @Binding var showingNewPresetEditor: Bool
+
+    var body: some View {
+        SongGridView(
+            songs: presets.songs,
+            titles: PresetTitles(presets.songs.lazy.map(\.songName)),
+            activeSongId: presets.activeSongId,
+            needsRecall: presets.activeSong?.needsRecall(after: coordinator.lastRecalledSong) ?? false,
+            isFreeModeEnabled: coordinator.isFreeModeEnabled,
+            freeModeRootNote: coordinator.freeModeRootNote,
+            isEditMode: editing,
+            onSelectSong: { song in
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                coordinator.activateSong(song)
+            },
+            onEditSong: { editingPreset = $0 },
+            onAddSong: { showingNewPresetEditor = true },
+            onMoveSong: { store.moveSong(from: $0, to: $1) }
         )
     }
 }
 
-struct DataBlock: View {
-    let label: String
-    let value: String
-    var highlight: Bool = false
-    
-    var body: some View {
-        VStack(spacing: 2) {
-            Text(label)
-                .font(TEFonts.mono(8, weight: .medium))
-                .foregroundStyle(TEColors.midGray)
-            
-            Text(value)
-                .font(TEFonts.mono(14, weight: .bold))
-                .foregroundStyle(highlight ? TEColors.orange : TEColors.black)
-        }
-        .frame(minWidth: 40)
-    }
-}
-
-// MARK: - Meter View
-
-struct MeterView: View {
-    let level: Float
-    var segments: Int = 8
-
-    private var normalizedLevel: CGFloat {
-        // Guard against NaN and infinite values
-        guard level.isFinite else { return 0 }
-
-        let minDb: Float = -60
-        let maxDb: Float = 0
-        let clamped = min(max(level, minDb), maxDb)
-        return CGFloat((clamped - minDb) / (maxDb - minDb))
-    }
-
-    var body: some View {
-        GeometryReader { geometry in
-            let spacing: CGFloat = 1
-            let totalSpacing = spacing * CGFloat(segments - 1)
-            // Guard against invalid frame dimensions when geometry is zero or too small
-            let availableHeight = geometry.size.height - totalSpacing
-            let segmentHeight = availableHeight > 0 ? availableHeight / CGFloat(segments) : 1
-
-            ZStack(alignment: .bottom) {
-                // Background
-                VStack(spacing: spacing) {
-                    ForEach(0..<segments, id: \.self) { _ in
-                        Rectangle()
-                            .fill(TEColors.lightGray)
-                            .frame(height: segmentHeight)
-                    }
-                }
-
-                // Active segments
-                VStack(spacing: spacing) {
-                    ForEach(0..<segments, id: \.self) { i in
-                        let segmentLevel = CGFloat(segments - i) / CGFloat(segments)
-                        let isActive = normalizedLevel >= segmentLevel
-                        let color: Color = i < 1 ? TEColors.red : (i < 2 ? TEColors.yellow : TEColors.green)
-
-                        Rectangle()
-                            .fill(isActive ? color : Color.clear)
-                            .frame(height: segmentHeight)
-                    }
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Add Channel Button
-
-struct AddChannelButton: View {
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    let label: String
-    let systemImage: String
-    let accent: Color
-    let action: () -> Void
-
-    private var buttonWidth: CGFloat {
-        horizontalSizeClass == .regular ? 76 : 64
-    }
-    
-    var body: some View {
-        Button(action: action) {
-            VStack(spacing: 8) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 24, weight: .bold))
-                    .foregroundStyle(accent)
-                
-                Text(label)
-                    .font(TEFonts.mono(10, weight: .bold))
-                    .foregroundStyle(accent)
-            }
-            .frame(maxHeight: .infinity)
-            .frame(width: buttonWidth)
-            .padding(.horizontal, 8)
-            .background(
-                RoundedRectangle(cornerRadius: 0)
-                    .strokeBorder(accent, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
-            )
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-// MARK: - AI Generator Button
-
-struct AIGeneratorButton: View {
-    let action: () -> Void
-    
-    var body: some View {
-        Button(action: action) {
-            VStack(spacing: 8) {
-                Image(systemName: "sparkles")
-                    .font(.system(size: 24, weight: .bold))
-                    .foregroundStyle(TEColors.orange)
-                
-                Text("AI")
-                    .font(TEFonts.mono(10, weight: .bold))
-                    .foregroundStyle(TEColors.orange)
-            }
-            .frame(maxHeight: .infinity)
-            .frame(width: 64)
-            .padding(.horizontal, 8)
-            .background(
-                RoundedRectangle(cornerRadius: 0)
-                    .strokeBorder(TEColors.orange, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
-            )
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-// MARK: - Song Grid View
-
-struct SongGridView: View {
+private struct SongGridView: View {
     let songs: [PerformanceSong]
+    let titles: PresetTitles
     let activeSongId: UUID?
-    var isFreeModeEnabled: Bool = false
-    var freeModeRootNote: Int? = nil
+    let needsRecall: Bool
+    let isFreeModeEnabled: Bool
+    let freeModeRootNote: Int
     let isEditMode: Bool
     let onSelectSong: (PerformanceSong) -> Void
     let onEditSong: (PerformanceSong) -> Void
     let onAddSong: () -> Void
-    var onMoveSong: ((Int, Int) -> Void)?
+    let onMoveSong: (Int, Int) -> Void
 
     @State private var draggingSongId: UUID?
-    @State private var isReorderMode: Bool = false
+    @State private var isReorderMode = false
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Reorder toolbar (edit mode only)
-            if isEditMode {
-                HStack {
-                    Spacer()
-
-                    Button {
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            isReorderMode.toggle()
-                            if !isReorderMode {
-                                draggingSongId = nil
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: isReorderMode ? "checkmark" : "arrow.up.arrow.down")
-                                .font(.system(size: 11, weight: .bold))
-                            Text(isReorderMode ? "DONE" : "REORDER")
-                                .font(TEFonts.mono(10, weight: .bold))
-                        }
-                        .foregroundStyle(isReorderMode ? .white : TEColors.darkGray)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(isReorderMode ? TEColors.orange : TEColors.lightGray)
-                        .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
+        if isEditMode {
+            VStack(alignment: .leading, spacing: 12) {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        PanelTitle("Presets")
+                        Spacer(minLength: 0)
+                        editActions
                     }
-
-                    Button(action: onAddSong) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "plus")
-                                .font(.system(size: 11, weight: .bold))
-                            Text("NEW")
-                                .font(TEFonts.mono(10, weight: .bold))
-                        }
-                        .foregroundStyle(TEColors.darkGray)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(TEColors.lightGray)
-                        .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
+                    VStack(alignment: .leading, spacing: 8) {
+                        PanelTitle("Presets")
+                        HStack(spacing: 8) { editActions }
+                            .dynamicTypeSize(...DynamicTypeSize.accessibility1)
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
+                if songs.isEmpty {
+                    Text("Use New to save a key, tempo and mix for a song or section.")
+                        .panelFont(.subheadline)
+                        .foregroundStyle(ThemeColors.setup.secondaryText)
+                } else {
+                    Text(isReorderMode ? "Drag a preset to move it." : "Tap to play. Use the pencil or hold a preset to edit it.")
+                        .panelFont(.subheadline)
+                        .foregroundStyle(ThemeColors.setup.secondaryText)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 162), spacing: 10)], spacing: 10) {
+                        ForEach(Array(songs.enumerated()), id: \.element.id) { index, song in
+                            editPad(song, index: index)
+                        }
+                    }
+                }
             }
-
-            // Grid content
-            GeometryReader { geometry in
-                let itemCount = songs.count
-                let spacing: CGFloat = 6  // Minimal spacing between items
-                let padding: CGFloat = 6  // Minimal outer margin
-                let availableWidth = max(1, geometry.size.width - (padding * 2))
-                let availableHeight = max(1, geometry.size.height - (padding * 2))
-
-                // Calculate optimal grid dimensions
-                let (columns, rows) = calculateGrid(itemCount: max(1, itemCount), availableWidth: availableWidth, availableHeight: availableHeight)
-
-                // Calculate item sizes to fill the space exactly (guard against zero/negative)
-                let totalHorizontalSpacing = spacing * CGFloat(max(0, columns - 1))
-                let totalVerticalSpacing = spacing * CGFloat(max(0, rows - 1))
-                let itemWidth = max(1, (availableWidth - totalHorizontalSpacing) / CGFloat(max(1, columns)))
-                let itemHeight = max(1, (availableHeight - totalVerticalSpacing) / CGFloat(max(1, rows)))
-
-                let gridColumns = Array(repeating: GridItem(.fixed(itemWidth), spacing: spacing), count: columns)
-
-                LazyVGrid(columns: gridColumns, spacing: spacing) {
-                    ForEach(Array(songs.enumerated()), id: \.element.id) { index, song in
-                        SongGridButton(
-                            song: song,
-                            isActive: song.id == activeSongId,
-                            freeBadgeText: freeBadgeText(for: song),
-                            isDragging: draggingSongId == song.id,
-                            isReorderMode: isReorderMode,
-                            isLargeText: !isEditMode,  // Large text only in perform mode
-                            onTap: {
-                                if !isReorderMode {
-                                    onSelectSong(song)
-                                }
-                            },
-                            onLongPress: {
-                                if !isReorderMode {
-                                    onEditSong(song)
-                                }
-                            }
-                        )
-                        .frame(height: itemHeight)
-                        .onDrag {
-                            if isReorderMode {
-                                draggingSongId = song.id
-                                return NSItemProvider(object: song.id.uuidString as NSString)
-                            }
-                            return NSItemProvider()
-                        }
-                        .onDrop(of: [.text], delegate: SongDropDelegate(
-                            song: song,
-                            songs: songs,
-                            draggingSongId: $draggingSongId,
-                            isReorderMode: isReorderMode,
-                            onMoveSong: onMoveSong
-                        ))
-                    }
-                }
-                .padding(padding)
+            .padding(14)
+        } else if songs.isEmpty {
+            ContentUnavailableView("No presets", systemImage: "square.grid.2x2", description: Text("Choose Edit, then New to set up your first preset."))
+        } else {
+            PerformanceGrid(items: songs, active: activeSongId) { index, song in
+                button(song, index: index)
             }
         }
     }
 
-    /// Calculate optimal grid layout to fill available space
-    private func calculateGrid(itemCount: Int, availableWidth: CGFloat, availableHeight: CGFloat) -> (columns: Int, rows: Int) {
-        guard itemCount > 0 else { return (1, 1) }
-
-        // Try different column counts and find the one that fills space best
-        var bestColumns = 1
-        var bestScore: CGFloat = 0
-
-        for cols in 1...max(1, itemCount) {
-            let rows = Int(ceil(Double(itemCount) / Double(cols)))
-            let cellWidth = availableWidth / CGFloat(cols)
-            let cellHeight = availableHeight / CGFloat(rows)
-
-            // Score based on how square the cells are and how well they fill space
-            let cellAspect = cellWidth / cellHeight
-            let aspectScore = 1.0 / (abs(cellAspect - 1.5) + 0.1)  // Prefer slightly wide cells (1.5:1)
-            let fillScore = CGFloat(itemCount) / CGFloat(cols * rows)  // How much of grid is used
-
-            let score = aspectScore * fillScore
-
-            if score > bestScore {
-                bestScore = score
-                bestColumns = cols
+    @ViewBuilder
+    private var editActions: some View {
+        if songs.count > 1 {
+            Button(isReorderMode ? "Done" : "Reorder") {
+                isReorderMode.toggle()
+                draggingSongId = nil
             }
+            .buttonStyle(PanelButtonStyle(isReorderMode ? .lit : .secondary))
+            .accessibilityIdentifier("edit.reorder")
         }
-
-        let bestRows = Int(ceil(Double(itemCount) / Double(bestColumns)))
-        return (bestColumns, bestRows)
+        Button(action: onAddSong) { Label("New", systemImage: "plus") }
+            .buttonStyle(PanelButtonStyle(.primary))
+            .accessibilityLabel("New preset")
+            .accessibilityIdentifier("edit.new")
     }
 
-    private func freeBadgeText(for song: PerformanceSong) -> String? {
-        guard isFreeModeEnabled,
-              song.id == activeSongId,
-              let freeModeRootNote,
-              let note = NoteName(rawValue: freeModeRootNote) else { return nil }
-        return "FREE \(note.displayName.uppercased())"
+    private func editingLabel(_ song: PerformanceSong) -> String {
+        guard let title = song.songName, !title.isEmpty, title != song.name else { return song.name }
+        return "\(song.name) in \(title)"
+    }
+
+    @ViewBuilder
+    private func editPad(_ song: PerformanceSong, index: Int) -> some View {
+        if isReorderMode {
+            pad(song, index: index)
+                .frame(height: 132)
+                .contentShape(Rectangle())
+                .onDrag {
+                    draggingSongId = song.id
+                    return NSItemProvider(object: song.id.uuidString as NSString)
+                }
+                .onDrop(of: [.text], delegate: SongDropDelegate(
+                    song: song, songs: songs, draggingSongId: $draggingSongId,
+                    isReorderMode: isReorderMode, onMoveSong: onMoveSong
+                ))
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("reorder.\(index + 1)")
+                .accessibilityLabel("Move \(editingLabel(song))")
+                .accessibilityValue("Position \(index + 1) of \(songs.count)")
+                .accessibilityAdjustableAction { direction in
+                    let target = index + (direction == .increment ? 1 : -1)
+                    if songs.indices.contains(target) { onMoveSong(index, target) }
+                }
+        } else {
+            ZStack(alignment: .topTrailing) {
+                button(song, index: index)
+                    .highPriorityGesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in
+                        UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+                        onEditSong(song)
+                    })
+                Button { onEditSong(song) } label: {
+                    Image(systemName: "pencil")
+                        .panelFont(.body.weight(.semibold))
+                        .foregroundStyle(song.id == activeSongId && !needsRecall ? ThemeColors.setup.padText : ThemeColors.setup.detailText)
+                        .frame(width: 44, height: 44)
+                }
+                .buttonStyle(PressFeedback())
+                .accessibilityLabel("Edit \(editingLabel(song))")
+                .accessibilityIdentifier("preset.\(index + 1).edit")
+            }
+            .frame(height: 132)
+        }
+    }
+
+    private func button(_ song: PerformanceSong, index: Int) -> some View {
+        let key = isFreeModeEnabled && song.id == activeSongId && !needsRecall
+            ? "Free key \(NoteName(rawValue: freeModeRootNote)?.spokenName ?? song.spokenKey)"
+            : song.spokenKey
+        return Button { onSelectSong(song) } label: { pad(song, index: index) }
+            .buttonStyle(PressFeedback())
+            .accessibilityLabel([song.songName, song.name, key, song.bpm.map { "\($0) BPM" }]
+                .compactMap { $0 }.joined(separator: ", "))
+            .accessibilityValue(needsRecall && song.id == activeSongId ? "Tap to apply" : "")
+            .accessibilityAddTraits(song.id == activeSongId && !needsRecall ? .isSelected : [])
+            .accessibilityIdentifier("preset.\(index + 1)")
+    }
+
+    private func pad(_ song: PerformanceSong, index: Int) -> some View {
+        PresetPad(number: index + 1, title: titles.heading(song.name, in: song.songName),
+                  key: song.musicalKey, bpm: song.bpm,
+                  playedKey: song.transposeEnabled ? song.playedKey : nil,
+                  freeKey: isFreeModeEnabled && song.id == activeSongId && !needsRecall ? NoteName(rawValue: freeModeRootNote)?.musicalName : nil,
+                  isActive: song.id == activeSongId && !needsRecall, editing: isEditMode, reordering: isReorderMode,
+                  pending: song.id == activeSongId && needsRecall)
+    }
+}
+
+/// The scroll view is only active when all the pads will not fit at a playable size.
+/// Scroll just enough to reveal a selection made by a pedal or remote.
+struct PerformanceGrid<Item: Identifiable, Content: View>: View {
+    let items: [Item]
+    let active: Item.ID?
+    @ViewBuilder let content: (Int, Item) -> Content
+
+    var body: some View {
+        GeometryReader { proxy in
+            let metrics = PresetGridMetrics(count: items.count, size: proxy.size)
+            ScrollViewReader { scroll in
+                ScrollView {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 1), spacing: metrics.gap), count: metrics.columns),
+                              spacing: metrics.gap) {
+                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                            content(index, item).frame(height: metrics.cellHeight)
+                        }
+                    }
+                    .padding(metrics.inset)
+                    .background(LiveScrollTouches())
+                    .frame(minHeight: proxy.size.height)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .onChange(of: active, initial: true) { _, id in
+                    if let id { scroll.scrollTo(id) }
+                }
+                // A change of shape can clip the selected row even when the
+                // number of rows and columns stays the same.
+                .onChange(of: proxy.size) {
+                    if let active { scroll.scrollTo(active, anchor: .center) }
+                }
+            }
+        }
+    }
+}
+
+struct PresetPad: View {
+    let number: Int
+    let title: PresetTitles.Heading
+    let key: String?
+    let bpm: Int?
+    var playedKey: String?
+    var freeKey: String?
+    let isActive: Bool
+    var editing = false
+    var reordering = false
+    var pending = false
+
+    private var palette: ThemeColors { editing ? .setup : .stage }
+    private var ink: Color { isActive ? palette.padText : palette.primaryText }
+    private var secondary: Color {
+        if isActive { return palette.padText }
+        return palette.secondaryText
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let small = proxy.size.width < 180 || proxy.size.height < 124
+            // A long song can borrow space around the section name. Keep the
+            // pad and its key and tempo fixed when the active indicator moves.
+            let contextLines = proxy.size.height >= (small ? 104 : 140) ? 3 : 2
+            let size = min(proxy.size.width * 0.16, proxy.size.height * 0.24)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(String(format: "%02d", number))
+                        .font(TEFonts.mono(12, weight: .semibold))
+                        .fixedSize()
+                    if let context = title.secondary {
+                        Text(context)
+                            .panelFont(.system(size: small ? 12 : 14, weight: .medium))
+                            .lineLimit(contextLines)
+                            .allowsTightening(true)
+                            .minimumScaleFactor(0.92)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Spacer(minLength: 0)
+                    }
+                    if reordering {
+                        Image(systemName: "line.3.horizontal")
+                    } else if editing {
+                        Color.clear.frame(width: 28, height: 1)
+                    } else if pending {
+                        Image(systemName: "arrow.clockwise").panelFont(.footnote.bold()).foregroundStyle(palette.accentInk)
+                    } else if isActive {
+                        Image(systemName: "speaker.wave.2.fill").panelFont(.footnote)
+                            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+                    }
+                }
+                .foregroundStyle(secondary)
+                .layoutPriority(1)
+                Text(title.primary)
+                    .font(TEFonts.display(editing ? 21 : max(18, min(44, size)), weight: .bold))
+                    .tracking(-0.4)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.7)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                ViewThatFits(in: .horizontal) {
+                    padMetadata(compact: false)
+                    padMetadata(compact: true)
+                }
+                .layoutPriority(1)
+            }
+            .foregroundStyle(ink)
+            .padding(small ? 10 : 14)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(isActive ? palette.selectedPad : palette.idlePad, in: .rect(cornerRadius: ThemeStyle.radius(12)))
+            .overlay {
+                RoundedRectangle(cornerRadius: ThemeStyle.radius(12))
+                    .strokeBorder(pending ? palette.accentInk : (isActive ? palette.padOutline : palette.border),
+                                  lineWidth: pending ? 2 : palette.borderWidth)
+            }
+        }
+    }
+
+    private func padMetadata(compact: Bool) -> some View {
+        HStack(spacing: 6) {
+            if let freeKey {
+                Text("Free \(freeKey)")
+            } else if let key {
+                Text(key).lineLimit(compact && key.count > 9 ? 2 : 1)
+                if let playedKey { Text("Play \(playedKey)") }
+            }
+            if let bpm {
+                Spacer(minLength: 0)
+                Text(compact ? "\(bpm)" : "\(bpm) BPM")
+            }
+        }
+        .foregroundStyle(secondary)
+        .font(TEFonts.mono(compact ? 11 : 13, weight: .semibold))
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
     }
 }
 
@@ -1500,418 +1560,219 @@ struct SongDropDelegate: DropDelegate {
     }
 }
 
-// MARK: - Song Grid Button
+// MARK: - Status and layout
 
-struct SongGridButton: View {
-    let song: PerformanceSong
-    let isActive: Bool
-    var freeBadgeText: String? = nil
-    var isDragging: Bool = false
-    var isReorderMode: Bool = false
-    var isLargeText: Bool = false  // Use large dynamic text (for perform mode)
-    let onTap: () -> Void
-    let onLongPress: () -> Void
-
-    @State private var isPressed = false
-
-    var body: some View {
-        GeometryReader { geometry in
-            // Calculate font sizes - large dynamic sizing for perform mode, fixed for edit mode
-            // Guard against zero dimensions during initial layout
-            let minDimension = max(1, min(geometry.size.width, geometry.size.height))
-            let nameFontSize: CGFloat = isLargeText
-                ? max(16, min(minDimension * 0.35, 48))  // 35% of cell, clamped 16-48
-                : 14
-            let songNameFontSize: CGFloat = isLargeText ? max(12, nameFontSize * 0.5) : 11
-            let metaFontSize: CGFloat = isLargeText ? max(9, minDimension * 0.09) : 9
-            let subMetaFontSize: CGFloat = isLargeText ? max(8, metaFontSize * 0.82) : 8
-
-            Button(action: onTap) {
-                ZStack {
-                    VStack(spacing: isLargeText ? minDimension * 0.03 : 4) {
-                        Spacer(minLength: 4)
-
-                        // Preset name (main)
-                        Text(song.name.uppercased())
-                            .font(TEFonts.mono(nameFontSize, weight: isLargeText ? .black : .bold))
-                            .foregroundStyle(isActive ? .white : TEColors.black)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.center)
-                            .minimumScaleFactor(isLargeText ? 0.5 : 1.0)
-
-                        // Song name (if set)
-                        if let songName = song.songName, !songName.isEmpty {
-                            Text(songName.uppercased())
-                                .font(TEFonts.mono(songNameFontSize, weight: .medium))
-                                .foregroundStyle(isActive ? .white.opacity(0.7) : TEColors.midGray)
-                                .lineLimit(1)
-                        }
-
-                        VStack(spacing: 2) {
-                            Text(song.keyShortName.uppercased())
-                                .font(TEFonts.mono(metaFontSize, weight: .bold))
-                                .foregroundStyle(isActive ? .white.opacity(0.95) : TEColors.orange)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.7)
-
-                            if song.transposeEnabled {
-                                Text(song.playedKeyShortName.uppercased())
-                                    .font(TEFonts.mono(subMetaFontSize, weight: .medium))
-                                    .foregroundStyle(isActive ? .white.opacity(0.72) : TEColors.darkGray)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.7)
-                            }
-                        }
-
-                        Spacer(minLength: 4)
-                    }
-                    .padding(.horizontal, isLargeText ? 8 : 4)
-
-                    // BPM indicator (top-left orange dot if BPM is set)
-                    if song.bpm != nil {
-                        VStack {
-                            HStack {
-                                Circle()
-                                    .fill(TEColors.orange)
-                                    .frame(width: isLargeText ? 10 : 8, height: isLargeText ? 10 : 8)
-                                    .padding(6)
-                                Spacer()
-                            }
-                            Spacer()
-                        }
-                    }
-
-                    if let freeBadgeText {
-                        VStack {
-                            HStack {
-                                Spacer()
-                                Text(freeBadgeText)
-                                    .font(TEFonts.mono(isLargeText ? 9 : 8, weight: .bold))
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 4)
-                                    .background(TEColors.orange)
-                                    .overlay(Rectangle().strokeBorder(TEColors.black, lineWidth: 1.5))
-                                    .padding(6)
-                            }
-                            Spacer()
-                        }
-                    }
-
-                    // Drag handle indicator in reorder mode
-                    if isReorderMode {
-                        VStack {
-                            HStack {
-                                Spacer()
-                                Image(systemName: "line.3.horizontal")
-                                    .font(.system(size: 14, weight: .bold))
-                                    .foregroundStyle(isActive ? .white.opacity(0.7) : TEColors.midGray)
-                                    .padding(6)
-                            }
-                            Spacer()
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(
-                    RoundedRectangle(cornerRadius: 0)
-                        .fill(isActive ? TEColors.orange : TEColors.warmWhite)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 0)
-                        .strokeBorder(
-                            isDragging ? TEColors.orange : (isReorderMode ? TEColors.darkGray : TEColors.black),
-                            lineWidth: isDragging ? 4 : (isActive ? 3 : 2)
-                        )
-                )
-                .overlay(
-                    // Dashed border in reorder mode
-                    RoundedRectangle(cornerRadius: 0)
-                        .strokeBorder(TEColors.orange, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
-                        .opacity(isReorderMode && !isDragging ? 1 : 0)
-                )
-                .scaleEffect(isPressed && !isReorderMode ? 0.96 : 1.0)
-                .opacity(isDragging ? 0.6 : 1.0)
-                .animation(.easeOut(duration: 0.1), value: isPressed)
-                .animation(.easeOut(duration: 0.15), value: isDragging)
-                .animation(.easeOut(duration: 0.15), value: isReorderMode)
-            }
-            .buttonStyle(.plain)
-        }
-        .simultaneousGesture(
-            LongPressGesture(minimumDuration: 0.5)
-                .onEnded { _ in
-                    guard !isReorderMode else { return }
-                    let generator = UIImpactFeedbackGenerator(style: .heavy)
-                    generator.impactOccurred()
-                    onLongPress()
-                }
-        )
-        .contentShape(Rectangle())
-        .simultaneousGesture(
-            // In reorder mode, use a large minimumDistance so .onDrag can take over.
-            // In normal mode, minimumDistance: 0 tracks press state for the scale effect.
-            DragGesture(minimumDistance: isReorderMode ? 1000 : 0)
-                .onChanged { _ in
-                    if !isReorderMode { isPressed = true }
-                }
-                .onEnded { _ in isPressed = false }
-        )
-    }
-}
-
-// MARK: - Performance Status Bar
-
-struct PerformanceStatusBar: View {
+private struct PerformanceStatusBar: View {
     var audioEngine: AudioEngine
     var midiEngine: MIDIEngine
     var remoteHost: KeyframeRemoteHost
-    var bpm: Int = 90
-
-    var body: some View {
-        HStack(spacing: 20) {
-            // Engine status
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(audioEngine.isRunning ? TEColors.green : TEColors.red)
-                    .frame(width: 8, height: 8)
-
-                Text(audioEngine.isRunning ? "RUN" : "OFF")
-                    .font(TEFonts.mono(10, weight: .bold))
-                    .foregroundStyle(TEColors.black)
-            }
-
-            // MIDI
-            HStack(spacing: 6) {
-                Rectangle()
-                    .fill(midiEngine.lastActivity != nil ? TEColors.orange : TEColors.lightGray)
-                    .frame(width: 8, height: 8)
-
-                Text("MIDI \(midiEngine.connectedSources.count)")
-                    .font(TEFonts.mono(10, weight: .medium))
-                    .foregroundStyle(TEColors.darkGray)
-            }
-
-            // BPM
-            Text("\(bpm) BPM")
-                .font(TEFonts.mono(10, weight: .bold))
-                .foregroundStyle(TEColors.orange)
-
-            // Remote host
-            HStack(spacing: 6) {
-                Rectangle()
-                    .fill(remoteHost.isAdvertising ? TEColors.green : TEColors.lightGray)
-                    .frame(width: 8, height: 8)
-
-                Text(remoteHost.connectedDeviceCount > 0 ? "REMOTE \(remoteHost.connectedDeviceCount)" : "REMOTE")
-                    .font(TEFonts.mono(10, weight: .medium))
-                    .foregroundStyle(TEColors.darkGray)
-            }
-
-            SetlistNotice()
-
-            Spacer()
-
-            // DSP Load
-            Text("DSP \(Int(audioEngine.cpuUsage))%")
-                .font(TEFonts.mono(10, weight: .medium))
-                .foregroundStyle(audioEngine.cpuUsage > 80 ? TEColors.red : TEColors.darkGray)
-        }
-        .padding(.horizontal, 20)
-        .padding(.vertical, 10)
-        .background(TEColors.lightGray)
-    }
-}
-
-// MARK: - Minimal Status Bar (for perform mode)
-
-struct MinimalStatusBar: View {
-    var audioEngine: AudioEngine
-    var midiEngine: MIDIEngine
-    var remoteHost: KeyframeRemoteHost
-    var bpm: Int = 90
 
     private var failedPluginCount: Int {
         audioEngine.channelStrips.reduce(0) { $0 + $1.failedSlots.count }
     }
 
     var body: some View {
-        HStack(spacing: 16) {
-            // Engine status
-            HStack(spacing: 4) {
-                Circle()
-                    .fill(audioEngine.isRunning ? TEColors.green : TEColors.red)
-                    .frame(width: 6, height: 6)
-
-                Text(audioEngine.isRunning ? "RUN" : "OFF")
-                    .font(TEFonts.mono(9, weight: .bold))
-                    .foregroundStyle(TEColors.black)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 18) {
+                audioStatus
+                otherStatus
+                SetlistNotice()
+                load
             }
-
-            // Failed plugins (the strips that show them are hidden in presets-only mode)
-            if failedPluginCount > 0 {
-                Text("PLUGINS FAILED \(failedPluginCount)")
-                    .font(TEFonts.mono(9, weight: .bold))
-                    .foregroundStyle(TEColors.red)
+            // Choose the same row count with and without a feedback warning.
+            .frame(minWidth: audioEngine.channelStrips.contains { $0.kind == .audioInput } ? 680 : 0)
+            VStack(spacing: 5) {
+                HStack(spacing: 6) {
+                    audioStatus
+                    Spacer(minLength: 0)
+                    load
+                }
+                HStack(spacing: 12) {
+                    otherStatus
+                    SetlistNotice()
+                }
             }
-
-            // MIDI count
-            HStack(spacing: 4) {
-                Rectangle()
-                    .fill(midiEngine.lastActivity != nil ? TEColors.orange : TEColors.midGray)
-                    .frame(width: 6, height: 6)
-
-                Text("MIDI \(midiEngine.connectedSources.count)")
-                    .font(TEFonts.mono(9, weight: .medium))
-                    .foregroundStyle(TEColors.darkGray)
-            }
-
-            // BPM
-            Text("\(bpm) BPM")
-                .font(TEFonts.mono(9, weight: .bold))
-                .foregroundStyle(TEColors.orange)
-
-            HStack(spacing: 4) {
-                Rectangle()
-                    .fill(remoteHost.isAdvertising ? TEColors.green : TEColors.midGray)
-                    .frame(width: 6, height: 6)
-
-                Text(remoteHost.connectedDeviceCount > 0 ? "REMOTE \(remoteHost.connectedDeviceCount)" : "REMOTE")
-                    .font(TEFonts.mono(9, weight: .medium))
-                    .foregroundStyle(TEColors.darkGray)
-            }
-
-            SetlistNotice()
-
-            Spacer()
-
-            // DSP Load
-            Text("DSP \(Int(audioEngine.cpuUsage))%")
-                .font(TEFonts.mono(9, weight: .medium))
-                .foregroundStyle(audioEngine.cpuUsage > 80 ? TEColors.red : TEColors.darkGray)
         }
+        .font(TEFonts.mono(11, weight: .semibold))
+        .foregroundStyle(ThemeColors.stage.secondaryText)
+        .lineLimit(1)
         .padding(.horizontal, 16)
-        .padding(.vertical, 6)
-        .background(TEColors.lightGray.opacity(0.6))
+        .padding(.vertical, 9)
+        .background(ThemeColors.stage.sectionBackground)
+    }
+
+    private var audioStatus: some View {
+        HStack(spacing: 6) {
+            if audioEngine.isRunning, let warning = audioEngine.liveInputWarning {
+                // Instruments keep playing. Use the existing footer so a route change
+                // cannot resize a fader in the middle of a drag.
+                Text("\(Image(systemName: "mic.slash.fill"))  \(warning.stageLabel)")
+                    .panelFont(.system(size: 12, weight: .bold))
+                    .foregroundStyle(ThemeColors.stage.accentText)
+                    .padding(.horizontal, 6)
+                    .background {
+                        RoundedRectangle(cornerRadius: ThemeStyle.radius(4)).fill(ThemeColors.stage.accent).padding(.vertical, -2)
+                    }
+                    .accessibilityLabel(warning.detail)
+                    .accessibilityIdentifier(warning.identifier)
+            } else {
+                Circle().fill(audioEngine.isRunning ? ThemeColors.stage.success : ThemeColors.stage.error).frame(width: 7, height: 7)
+                Text(audioEngine.isRunning ? "Audio on" : "Audio off")
+            }
+            if failedPluginCount > 0 {
+                Text("\(failedPluginCount) failed").foregroundStyle(ThemeColors.stage.error)
+                    .accessibilityLabel(failedPluginCount == 1 ? "1 plugin failed" : "\(failedPluginCount) plugins failed")
+            }
+        }
+        .frame(height: 14)
+    }
+
+    private var otherStatus: some View {
+        Group {
+            MIDIInputStatus(engine: midiEngine)
+            Text("\(midiEngine.currentBPM) BPM").frame(minWidth: 47, alignment: .leading)
+            HStack(spacing: 5) {
+                Circle().fill(remoteHost.isAdvertising ? ThemeColors.stage.success : ThemeColors.stage.secondaryText).frame(width: 6, height: 6)
+                Text("Remote \(remoteHost.connectedDeviceCount)")
+            }
+        }
+    }
+
+    private var load: some View {
+        let percent = Int(audioEngine.cpuUsage)
+        let value = percent == 100 ? "≥100%" : "\(percent)%"
+        return Text(audioEngine.isRunning ? "CPU \(value)" : "CPU —")
+            .foregroundStyle(audioEngine.isRunning && percent > 80 ? ThemeColors.stage.error : ThemeColors.stage.secondaryText)
+            .frame(minWidth: 62, alignment: .trailing)
+            .accessibilityLabel("App CPU")
+            .accessibilityValue(audioEngine.isRunning ? "\(value) of one core" : "Not measuring")
+            .accessibilityIdentifier("performance.cpu")
     }
 }
 
-// MARK: - Draggable Divider
+/// Only this small status view observes incoming MIDI. One delayed update resets
+/// the lamp after the last packet, even when the audio engine is idle.
+private struct MIDIInputStatus: View {
+    var engine: MIDIEngine
+    @State private var active = false
+
+    var body: some View {
+        let last = engine.lastActivity
+        let count = engine.connectedSources.count
+        let failed = engine.startupFailure != nil
+        let countLabel = count == 1 ? "1 MIDI input" : "\(count) MIDI inputs"
+        HStack(spacing: 5) {
+            Circle().fill(failed ? ThemeColors.stage.warning : (active ? ThemeColors.stage.accentInk : ThemeColors.setup.secondaryText))
+                .frame(width: 6, height: 6)
+                .accessibilityHidden(true)
+            Text(failed ? "MIDI !" : "MIDI \(count)")
+                .foregroundStyle(failed ? ThemeColors.stage.warning : ThemeColors.stage.secondaryText)
+                .accessibilityLabel(failed ? "MIDI unavailable" : countLabel)
+                .accessibilityValue(failed ? "See MIDI input in Settings" : (active ? "Receiving" : "Idle"))
+                .accessibilityIdentifier("performance.midi")
+        }
+        .task(id: last) {
+            let remaining = (last?.timeIntervalSinceNow ?? -1) + 1
+            guard remaining > 0 else { active = false; return }
+            active = true
+            do { try await Task.sleep(for: .seconds(min(1, remaining))) }
+            catch { return }
+            active = false
+        }
+    }
+}
+
+enum PerformanceSplit {
+    /// A compact strip can have four 44-point controls including Retry and
+    /// a 16-point readout. Reduce its four gaps and inner/outer padding first.
+    static func stripSpacing(height: CGFloat) -> CGFloat {
+        if height >= 350 { return 10 }
+        return min(4, max(1, ((height - (4 * 44 + 16)) / 9).rounded(.down)))
+    }
+
+    static func limits(available: CGFloat, stacked: Bool) -> ClosedRange<Double> {
+        guard available > 0 else { return 0.5...0.5 }
+        // Reserve room for at least one usable channel and one pad at every split.
+        let low = min(0.5, max(0.3, 144 / available))
+        let high = max(low, min(0.8, 1 - (stacked ? 234 : 116) / available))
+        return low...high
+    }
+}
 
 struct DraggableDivider: View {
     @Binding var splitRatio: Double
-    let totalWidth: CGFloat
+    let stacked: Bool
+    let available: CGFloat
+    let limits: ClosedRange<Double>
+    @GestureState private var isDragging = false
+    @State private var dragStartRatio: Double?
 
-    @State private var isDragging = false
-    @State private var dragStartRatio: Double = 0
-
-    private let minRatio: Double = 0.3
-    private let maxRatio: Double = 0.8
+    private var ratio: Double { min(max(splitRatio, limits.lowerBound), limits.upperBound) }
 
     var body: some View {
-        Rectangle()
-            .fill(isDragging ? TEColors.orange : TEColors.black)
-            .frame(width: isDragging ? 8 : 4)
-            .contentShape(Rectangle().inset(by: -30))  // Larger hit target for touch
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        if !isDragging {
-                            // Capture the starting ratio when drag begins
-                            isDragging = true
-                            dragStartRatio = splitRatio
-                            let generator = UIImpactFeedbackGenerator(style: .light)
-                            generator.impactOccurred()
-                        }
-                        // Use translation from drag start, not absolute location
-                        let deltaRatio = Double(value.translation.width / totalWidth)
-                        let proposedRatio = dragStartRatio + deltaRatio
-                        splitRatio = min(max(proposedRatio, minRatio), maxRatio)
-                    }
-                    .onEnded { _ in
-                        isDragging = false
-                        let generator = UIImpactFeedbackGenerator(style: .light)
-                        generator.impactOccurred()
-                    }
-            )
-            .animation(.easeOut(duration: 0.1), value: isDragging)
+        ZStack {
+            Rectangle().fill(ThemeColors.stage.border)
+                .frame(width: stacked ? nil : 1, height: stacked ? 1 : nil)
+            Capsule()
+                .fill(isDragging ? ThemeColors.stage.accentInk : ThemeColors.stage.secondaryText)
+                .frame(width: stacked ? 52 : 5, height: stacked ? 5 : 52)
+        }
+        .frame(width: stacked ? nil : 44, height: stacked ? 44 : nil)
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+            .updating($isDragging) { _, state, _ in state = true }
+            .onChanged { gesture in
+                if dragStartRatio == nil {
+                    dragStartRatio = ratio
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                }
+                let translation = stacked ? gesture.translation.height : gesture.translation.width
+                setRatio((dragStartRatio ?? ratio) + translation / max(1, available))
+            }
+            .onEnded { _ in
+                dragStartRatio = nil
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            })
+        .onChange(of: isDragging) { if !isDragging { dragStartRatio = nil } }
+        .accessibilityElement()
+        .accessibilityLabel("Preset area")
+        .accessibilityValue("\(Int((ratio * 100).rounded()))%")
+        .accessibilityAdjustableAction { direction in
+            setRatio(ratio + (direction == .increment ? 0.05 : -0.05))
+        }
+        .accessibilityIdentifier("performance.split")
+    }
+
+    private func setRatio(_ proposed: Double) {
+        splitRatio = min(max(proposed, limits.lowerBound), limits.upperBound)
     }
 }
 
-// MARK: - Loading Screen
+// MARK: - Loading
 
 struct LoadingScreen: View {
     let progress: String
     let onContinueWithout: () -> Void
 
-    @State private var dotCount = 0
-    @State private var logoScale: CGFloat = 0.8
-
     var body: some View {
-        ZStack {
-            TEColors.black.ignoresSafeArea()
-
-            VStack(spacing: 32) {
-                // Logo
-                VStack(spacing: 8) {
-                    Text("KEYFRAME")
-                        .font(TEFonts.display(32, weight: .black))
-                        .foregroundStyle(TEColors.cream)
-                        .tracking(6)
-                        .scaleEffect(logoScale)
-
-                    Rectangle()
-                        .fill(TEColors.orange)
-                        .frame(width: 120, height: 4)
-                }
-
-                // Loading indicator
-                VStack(spacing: 16) {
-                    // Animated dots
-                    HStack(spacing: 8) {
-                        ForEach(0..<3, id: \.self) { index in
-                            Circle()
-                                .fill(index <= dotCount ? TEColors.orange : TEColors.darkGray)
-                                .frame(width: 10, height: 10)
-                        }
-                    }
-
-                    // Progress text
-                    Text(progress.isEmpty ? "INITIALIZING" : progress.uppercased())
-                        .font(TEFonts.mono(11, weight: .medium))
-                        .foregroundStyle(TEColors.midGray)
-                        .lineLimit(1)
-                        .frame(maxWidth: 280)
-                }
-
-                // A plugin that hangs must never keep the performer off stage
-                if !progress.isEmpty {
-                    Button(action: onContinueWithout) {
-                        Text("CONTINUE WITHOUT")
-                            .font(TEFonts.mono(12, weight: .bold))
-                            .foregroundStyle(TEColors.cream)
-                            .frame(width: 220, height: 44)
-                            .overlay(Rectangle().strokeBorder(TEColors.midGray, lineWidth: 2))
-                    }
+        VStack(spacing: 24) {
+            KeyframeWordmark()
+            ProgressView().tint(ThemeColors.stage.accentInk)
+            Text(progress.isEmpty ? "Preparing audio…" : progress)
+                .panelFont(.body)
+                .foregroundStyle(ThemeColors.stage.secondaryText)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 420)
+            if !progress.isEmpty {
+                Button("Continue without remaining plugins", action: onContinueWithout)
+                    .buttonStyle(PanelButtonStyle(.live))
                     .accessibilityHint("Skips plugins that have not loaded yet")
-                }
+                    .accessibilityIdentifier("loading.skip")
             }
         }
-        .onAppear {
-            // Animate logo scale
-            withAnimation(.easeOut(duration: 0.5)) {
-                logoScale = 1.0
-            }
-        }
-        .task {
-            // Animate loading dots
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(400))
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    dotCount = (dotCount + 1) % 4
-                }
-            }
-        }
+        .padding()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ThemeColors.stage.windowBackground.ignoresSafeArea())
     }
 }
 

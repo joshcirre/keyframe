@@ -1,129 +1,62 @@
 # Keyframe
 
-A professional music performance system for live musicians and producers. Keyframe consists of two companion apps—a Mac desktop workstation and an iOS performance engine/remote controller—that work together seamlessly over your local network.
+Prepare a show, play Audio Units and live inputs, or control a second Keyframe device from across the stage. The iPad and iPhone can perform offline. The Mac app has its own mixer, song editor and session files.
 
-## Overview
+## Choose a workflow
 
-**Keyframe Mac** is your creative studio: compose sessions with multiple songs, each containing sections with distinct plugin configurations, channel mixing, backing tracks, and keyboard zone assignments.
+| Goal | Where to start |
+| --- | --- |
+| Perform on this iPad or iPhone | Choose **Play**. Tap a preset to recall it. **Edit** opens the channel and preset editors. |
+| Use this device as a controller | Choose **Remote control**, then select a Keyframe host on the same network. Both apps can share channel levels, pan, mute and master volume. Mac hosts show song sections on the pads. Older hosts may only show the master fader. |
+| Prepare the iPad library on a Mac | Use the **KeyframeKit** command line or MCP server. On the iPad, open **Mac setlists** to pair or review deliveries. |
+| Change the appearance | Tap the theme name on Start or use **Edit → Settings → Appearance** on iPad and iPhone. On Mac, open **Settings → Appearance**. |
+| Build a Mac session | Open **Mixer** to set up local sounds, then **Songs** to create songs with sections. The Mac **Setlist** window orders presets saved in that Mac session. |
 
-**Keyframe iOS** has two modes:
-- **Play**: A complete standalone performance engine with 4-channel mixing, full AUv3 hosting, built-in scale filtering, and chord generation
-- **Remote Control**: Control a Keyframe Mac or an iPhone/iPad in Play
+The Mac session, its preset list and the KeyframeKit library have different roles. Saving a section in **Songs** does not create a Mac preset or send it to the iPad. Check the iPad’s last reported inventory before planning around a particular plugin.
 
-## Features
+## Play on iPad or iPhone
 
-### Mac App
+- Add an instrument or an audio input under **Edit**. For a new instrument, choose a MIDI source as well as a plugin. The input starts off. The live mixer marks a disabled input or a disconnected device above the fader.
+- For live audio, allow microphone access when iOS asks. If access is off, enable Keyframe under **Settings → Privacy & Security → Microphone**. Instruments can still play. Connect headphones or an audio interface before monitoring a microphone.
+- Tap a channel name to change its sound, effects and routing. Its editor follows the display mode of the screen that opened it. Use **Mapping** on a loaded instrument to bind a controller to an Audio Unit parameter.
+- Tap the pencil or hold a pad in **Edit** to change its key, tempo, ChordPad behavior, MIDI messages or saved mix. Editing the active preset leaves the current sound in place until you tap the pad again.
+- A controller selected as the **ChordPad source** uses its own note map and MIDI channels. In the instrument’s **MIDI** tab, choose **ChordPad target** for chords or **Single note target** for the secondary zone. A part can play this way even with the direct keyboard input set to None.
+- Drag vertically to adjust a level. Swipe horizontally across the mixer for more channels. Lock the mixer to keep faders and mutes fixed while changing presets. **Panic** releases held notes.
+- Use **Edit → Settings** for saved sessions, audio, MIDI, expression, ChordPad mapping, plugins, screen orientation and sync. Master volume and audio errors appear under **Audio**. A disconnected MIDI output keeps its saved name until you choose a different destination or **None**.
 
-#### Session Management
-- Document-based sessions with auto-save
-- Songs → Sections hierarchy (Intro, Verse, Chorus, Bridge, etc.)
-- Setlists for live performance ordering
-- Complete state recall per section
+The iOS player offers major and natural minor. The Mac offers 13 scales. Snap moves an out-of-scale note to a scale tone. Block drops it.
 
-#### Mixer & Plugins
-- Multi-channel audio mixer with metering
-- AU/VST3 plugin hosting (instruments + effects)
-- Per-channel: 1 instrument + up to 4 insert effects
-- Master bus with effects chain and limiter
-- Full plugin state persistence
+## Prepare an iPad setlist on a Mac
 
-#### MIDI & Performance
-- Keyboard zone splitting with per-zone transposition
-- Built-in scale filtering (13 scale types)
-- Diatonic chord engine
-- MIDI Learn for controllers
-- Song/section triggering via MIDI
+From the repository root, run `swift run --package-path KeyframeKit keyframe help` to see available commands. Run `keyframe mcp` with the built executable to serve the same library over standard input and output.
 
-#### Additional Features
-- Network remote control via iOS
-- Dark/Light mode
-- BPM and key per song
+1. For nearby sync, open **Mac setlists → Pair a Mac** on the iPad. Keep the code visible while pairing from the Mac. Use `keyframe help pair-ipad` for the options.
+2. Check the last inventory with `get-ipad` and `list-plugins`. Use `save-song` and `save-setlist` to prepare the running order. Check it against the reported setup with `check-setlist`.
+3. Run `sync-ipad` when ready to send **all** setlists. It uses available iCloud Drive and nearby connections. For nearby sync, keep Keyframe open on the iPad.
+4. On the iPad, check the delivery under **Mac setlists**. Save any live changes before choosing **Open**. Receiving a setlist leaves the current performance alone. A receipt confirms delivery, but the sound still needs a rehearsal with the intended devices.
 
-### iOS App
+## Mac sessions
 
-#### Play (Standalone Performance)
-- 4-channel mixer with volume, pan, mute
-- AUv3 instrument and effect hosting
-- Built-in scale filtering and chord generation
-- Session save/restore
-- MIDI input from hardware controllers
-- MIDI output (Network MIDI, Bluetooth)
-- Background audio support
+The Mac hosts Audio Units. Choose channels in **Mixer**, adjust volume and pan, mute or solo, and use the inspector for plugins and MIDI controls. **Songs** groups sections with their saved mix and MIDI settings. **Setlist** lets you order existing Mac presets, add notes and move between entries. The picker needs a session that contains presets. **Settings → Appearance** applies one light or dark preference to the Mac windows.
 
-#### Remote Control (Mac or iOS Controller)
-- Automatic Mac, iPhone, and iPad discovery via Bonjour
-- Preset/section grid for one-tap selection
-- Bi-directional master volume sync
-- Bi-directional layer volume, pan, and mute sync with iOS performance hosts
-- Real-time section display
-- Auto-reconnect on network changes
+If a plugin stalls during restore, you can wait or choose **Continue with loaded plugins**. A warning on the FX button identifies channels with a skipped or unreadable effect. The saved settings remain in the session. Reopen the session to load those plugins again.
 
-#### New Features (v1.1)
-- **MIDI Freeze/Hold**: Sustain notes indefinitely via pedal (sustain or toggle mode)
-- **Simple Looper**: Record from master output, loop playback survives preset changes
+In **Settings → Audio**, choosing **System default** switches Keyframe back to the Mac’s current output. It leaves the system preference alone. In **MIDI**, the destination picker keeps a disconnected output by name. Select **None** to forget it. With automatic Helix connection enabled, refreshing an empty selection can connect a detected Helix.
 
-## Scale Types
+If a named MIDI input is offline on the Mac, an otherwise unmatched controller on the same MIDI channel may play that instrument until its saved input returns. Check **Input offline** before playing. The iPad and iPhone keep the named route.
 
-Both apps include 13 built-in scale types:
-- Major, Minor, Harmonic Minor, Melodic Minor
-- Dorian, Phrygian, Lydian, Mixolydian, Locrian
-- Pentatonic Major, Pentatonic Minor, Blues
-- Chromatic
+## Building and testing
 
-With two filter modes:
-- **Snap**: Quantize out-of-scale notes to nearest scale degree
-- **Block**: Silently drop out-of-scale notes
+Use Xcode with the iOS 18 and macOS 14 deployment targets or later. Open either project from the repository root.
 
-## Network Architecture
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                    Local Network                         │
-│                                                          │
-│  ┌──────────────────┐  TCP/Bonjour  ┌────────────────┐  │
-│  │  Keyframe Mac    │◄─────────────►│  Keyframe iOS  │  │
-│  │                  │               │  (Remote Mode) │  │
-│  │  • Sessions      │  Broadcasts:  │                │  │
-│  │  • Presets       │  • Section    │  • Discover    │  │
-│  │  • Plugins       │  • Volume     │  • Select      │  │
-│  │  • Backing       │               │  • Sync        │  │
-│  └──────────────────┘               └────────────────┘  │
-│                                                          │
-│  ┌──────────────────┐                                   │
-│  │  Keyframe iOS    │  (No network required)            │
-│  │  (Local Mode)    │                                   │
-│  │                  │                                   │
-│  │  Standalone      │                                   │
-│  │  Performance     │                                   │
-│  └──────────────────┘                                   │
-└─────────────────────────────────────────────────────────┘
-```
-
-## Requirements
-
-### Mac App
-- macOS 13.0 or later
-- Apple Silicon or Intel
-
-### iOS App
-- iOS 18.0 or later
-- iPhone or iPad
-
-## Building
-
-### Mac
 ```bash
-cd KeyframeMac
-open KeyframeMac.xcodeproj
-# Build and run in Xcode
+open KeyframeMac/KeyframeMac.xcodeproj
+open iOS/Keyframe.xcodeproj
 ```
 
-### iOS
-```bash
-cd iOS/Keyframe
-open Keyframe.xcodeproj
-# Build and run in Xcode
-```
+Both [the iPad rehearsal](iOS/Rehearse.command) and [the Mac rehearsal](KeyframeMac/Rehearse.command) build separate, silent Debug apps. Run either script on the Mac. The iPad version uses a dedicated simulator. Choose **Play** to try the pads and mixer. The Mac version opens the mixer with four channels. Choose **Songs** or press ⌘L for **Setlist**. Each launch resets the sample show. Use copies if you open or save files in the Mac rehearsal.
+
+The **Keyframe** scheme runs the iOS unit tests. **KeyframeUITests** runs a separate simulator walkthrough with a temporary library. **KeyframeMac** includes Mac engine, document, MIDI and view tests. See [the native walkthrough](docs/UI-walkthrough.md) for commands, coverage and the hardware rehearsal checklist.
 
 ### Website
 ```bash
@@ -145,10 +78,14 @@ keyframe/
 │   └── Views/                   # SwiftUI views
 │
 ├── iOS/Keyframe/                # iOS app
-│   ├── Engine/                  # Audio, MIDI, Looper engines
+│   ├── Engine/                  # Audio, MIDI and Audio Unit hosting
 │   ├── Models/                  # Session, PerformanceSong models
 │   ├── Network/                 # Bonjour browser, TCP client
 │   └── Views/                   # SwiftUI views
+│
+├── KeyframeKit/                # iPad library, sync, CLI and MCP server
+├── iOS/KeyframeUITests/        # Simulator walkthrough
+├── docs/                       # Native review and device checks
 │
 ├── website/                     # Next.js marketing and release site
 │   ├── app/                     # Pages, metadata, privacy, support
@@ -161,11 +98,9 @@ keyframe/
 
 ## Design
 
-Keyframe uses a design language inspired by Teenage Engineering:
-- Minimal, focused interface
-- Orange, cream, and black color palette
-- Monospace typography
-- High contrast for stage visibility
+Choose from eight built-in themes. **Studio** pairs graphite and orange on stage with warm paper in the editor. **Auto** switches between the two on iPad and iPhone. Choose **Light** or **Dark** to keep one appearance. The Mac uses its saved Light or Dark choice. Your theme stays on this device, even when you open another show.
+
+See [Themes](docs/Themes.md) for the preset list, a Swift example, icon generation and contrast tests. Both apps use [the same theme definitions](Shared/InstrumentTheme.swift). Readouts keep fixed-width digits so pitch, level and tempo changes stay in place.
 
 ## License
 

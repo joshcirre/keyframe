@@ -271,7 +271,7 @@ extension Tool {
             return result
         },
 
-        Tool(name: "pair_ipad", summary: "Pairs an iPad nearby, so that it accepts setlists from this Mac. Ask the person for the 4-character code that Keyframe shows on the iPad, under Settings › MAC SYNC › PAIR A MAC. A code works for one try.", effect: .syncs, fields: [
+        Tool(name: "pair_ipad", summary: "Pairs an iPad nearby, so that it accepts setlists from this Mac. Use the 4-character code shown on the iPad under Mac setlists › Pair a Mac. Keep that screen open. Each code works once.", effect: .syncs, fields: [
             .required("code", .string("The code on the iPad, such as K7PM"))
         ]) { library, arguments in
             let code = try PairingCode(arguments["code"] as? String ?? "")

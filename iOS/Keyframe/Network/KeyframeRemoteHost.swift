@@ -306,3 +306,24 @@ final class KeyframeRemoteHost {
         }
     }
 }
+
+#if DEBUG && targetEnvironment(simulator)
+extension KeyframeRemoteHost {
+    /// Exercise the real host and controller together without a Bonjour service
+    /// or a second machine. Only the test listener differs from a live connection.
+    func startWalkthroughHost(ready: @escaping @MainActor (UInt16) -> Void) throws {
+        let options = NWParameters.tcp
+        options.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        let local = try NWListener(using: options)
+        listener = local
+        local.stateUpdateHandler = { [weak local] state in
+            guard case .ready = state, let port = local?.port?.rawValue else { return }
+            Task { @MainActor in ready(port) }
+        }
+        local.newConnectionHandler = { [weak self] connection in
+            Task { @MainActor in self?.handleNewConnection(connection) }
+        }
+        local.start(queue: .main)
+    }
+}
+#endif

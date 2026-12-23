@@ -30,6 +30,8 @@ final class OrientationManager {
         }
     }
 
+    private(set) var lockUnavailable = false
+
     // MARK: - Persistence
 
     @ObservationIgnored private let orientationLockKey = "ios.orientationLocked"
@@ -38,7 +40,7 @@ final class OrientationManager {
     // MARK: - Initialization
 
     private init() {
-        let defaults = UserDefaults.standard
+        let defaults = KeyframeApp.preferences
 
         // Load orientation lock settings
         let savedIsLocked = defaults.bool(forKey: orientationLockKey)
@@ -58,35 +60,35 @@ final class OrientationManager {
         isOrientationLocked = savedIsLocked
         lockedOrientation = savedLockedOrientation
 
-        // Apply on init (delayed to ensure windows exist)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            if self?.isOrientationLocked == true {
-                self?.applyOrientationLock()
-            }
-        }
     }
 
     // MARK: - Orientation Lock
 
+    func restoreLock() {
+        if isOrientationLocked { applyOrientationLock() }
+    }
+
     private func applyOrientationLock() {
-        DispatchQueue.main.async {
-            if self.isOrientationLocked {
-                let mask: UIInterfaceOrientationMask = self.lockedOrientation == .portrait ? .portrait : .landscape
-                AppDelegate.orientationLock = mask
-                if let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
-                    windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: mask))
-                }
-            } else {
-                AppDelegate.orientationLock = .all
-                if let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
-                    windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .all))
-                }
-            }
+        lockUnavailable = false
+        let mask: UIInterfaceOrientationMask = isOrientationLocked
+            ? (lockedOrientation == .portrait ? .portrait : .landscape) : .all
+        AppDelegate.orientationLock = mask
+
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+            .first(where: { $0.activationState == .foregroundActive }) else { return }
+        var controller = scene.keyWindow?.rootViewController
+        while let current = controller {
+            current.setNeedsUpdateOfSupportedInterfaceOrientations()
+            controller = current.presentedViewController
+        }
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { [weak self] _ in
+            guard let self, self.isOrientationLocked, AppDelegate.orientationLock == mask else { return }
+            self.lockUnavailable = true
         }
     }
 
     private func saveSettings() {
-        let defaults = UserDefaults.standard
+        let defaults = KeyframeApp.preferences
         defaults.set(isOrientationLocked, forKey: orientationLockKey)
         defaults.set(lockedOrientation.rawValue, forKey: lockedOrientationKey)
     }

@@ -64,6 +64,9 @@ final class AudioRestoreTests: XCTestCase {
 
         let strip = engine.channelStrips[0]
         XCTAssertEqual(strip.failedSlots.map(\.id), [missing.id])
+        // Retrying an unavailable plugin must preserve its saved patch and bypass.
+        await strip.retryPlugin(id: missing.id)
+        XCTAssertEqual(strip.failedSlots.map(\.id), [missing.id])
         XCTAssertEqual(try wetDryMix(of: strip.effects[0]), 37, accuracy: 0.01)
 
         // Index 1 is still the delay for controls, bypass lists and the UI
@@ -389,6 +392,68 @@ final class AudioRestoreTests: XCTestCase {
 
     // MARK: - Audio Input
 
+    func testDeniedInputKeepsTheInstrumentPlayableAndTheMixIntact() async throws {
+        try feedInput(0.5)
+        let engine = makeEngine()
+        let input = ChannelConfiguration(kind: .audioInput, volume: 0.75)
+        let keys = ChannelConfiguration(instrument: .sampler, midiSourceName: nil)
+        let midi = MIDIEngine(defaults: defaults, sessionStore: SessionStore(directory: directory))
+        midi.setAudioEngine(engine)
+        midi.updateSourceNames([1: "Stage keys"])
+        engine.inputPermissionChanged(.denied)
+        XCTAssertNil(engine.liveInputWarning, "Instrument-only shows need no microphone permission")
+        await restore([input, keys], on: engine)
+        engine.start()
+        defer { engine.stop() }
+        XCTAssertTrue(engine.isRunning)
+        XCTAssertEqual(engine.liveInputWarning, .permission)
+        XCTAssertEqual(input.inputNotice(audio: engine, midi: midi), .micDenied)
+        XCTAssertNil(keys.inputNotice(audio: engine, midi: midi))
+
+        let blocked = try render(cycles: 8).peak
+        XCTAssertLessThan(blocked, 0.0001)
+        midi.receive([.init(status: 0x90, data1: 60, data2: 110)], from: 1)
+        let played = try render(cycles: 12).peak
+        XCTAssertGreaterThan(played, 0.01)
+        midi.panicAllNotesOff()
+        _ = try render(cycles: 80)
+        XCTAssertLessThan(try render(cycles: 4).peak, 0.0001)
+
+        engine.inputPermissionChanged(.granted)
+        XCTAssertNil(engine.liveInputWarning)
+        let active = try render(cycles: 8).peak
+        XCTAssertGreaterThan(active, 0.1)
+        engine.inputPermissionChanged(.denied)
+        _ = try render(cycles: 8)
+        let deniedAgain = try render(cycles: 4).peak
+        XCTAssertLessThan(deniedAgain, 0.0001)
+        let strip = try XCTUnwrap(engine.channel(id: input.id))
+        XCTAssertEqual(strip.volume, 0.75)
+        XCTAssertFalse(strip.isMuted)
+        XCTAssertTrue(engine.isRunning)
+        print("Input permission. Blocked \(blocked), sampler \(played), input \(active), blocked again \(deniedAgain)")
+    }
+
+    func testPermissionResponseAfterAnInputIsRemoved() async throws {
+        try feedInput(0.5)
+        let engine = makeEngine()
+        engine.inputPermissionChanged(.undetermined)
+        engine.start()
+        XCTAssertNotNil(engine.addChannel(kind: .audioInput))
+        XCTAssertEqual(engine.liveInputWarning, .pending)
+        XCTAssertLessThan(try render(cycles: 8).peak, 0.0001)
+        engine.removeChannel(at: 0)
+        engine.stop()
+        engine.inputPermissionChanged(.granted)
+        XCTAssertNil(engine.liveInputWarning)
+        XCTAssertTrue(engine.channelStrips.isEmpty)
+        XCTAssertFalse(engine.shouldBePlaying)
+        XCTAssertFalse(engine.isRunning)
+        engine.start()
+        defer { engine.stop() }
+        XCTAssertLessThan(try render(cycles: 4).peak, 0.0001)
+    }
+
     func testTwoInputChannelsBothReceiveTheHardwareInput() async throws {
         try feedInput(0.5)
         let engine = makeEngine()
@@ -460,6 +525,276 @@ final class AudioRestoreTests: XCTestCase {
         XCTAssertLessThan(try render(cycles: 1).peak, 0.001)
     }
 
+    // MARK: - Instrument output
+
+    func testSamplerRespondsToRoutingSustainAndPanic() async throws {
+        let engine = makeEngine()
+        let channel = ChannelConfiguration(instrument: .sampler, midiSourceName: "Stage keys")
+        await restore([channel], on: engine)
+        let midi = MIDIEngine(defaults: defaults, sessionStore: SessionStore(directory: directory))
+        midi.setAudioEngine(engine)
+        midi.updateSourceNames([1: "Stage keys", 2: "Other keyboard"])
+        engine.start()
+        defer { engine.stop() }
+
+        // Route into the Apple sampler, not the TestOutput byte recorder.
+        func send(_ status: UInt8, _ note: UInt8, _ velocity: UInt8, from source: MIDIEndpointRef = 1) {
+            midi.receive([.init(status: status, data1: note, data2: velocity)], from: source)
+        }
+        send(0x90, 60, 110, from: 2)
+        XCTAssertLessThan(try render(cycles: 12).peak, 0.0001)
+        send(0x80, 60, 0, from: 2)
+
+        send(0x90, 60, 110)
+        let attack = try render(cycles: 12).peak
+        XCTAssertGreaterThan(attack, 0.001)
+        send(0xB0, 64, 127)
+        send(0x80, 60, 0)
+        _ = try render(cycles: 48)
+        let sustained = try render(cycles: 4).peak
+        XCTAssertGreaterThan(sustained, 0.001)
+
+        midi.panicAllNotesOff()
+        _ = try render(cycles: 80)
+        let quiet = try render(cycles: 4).peak
+        XCTAssertLessThan(quiet, 0.0001)
+        XCTAssertFalse(midi.hasActiveNoteState)
+        send(0x90, 64, 110)
+        let next = try render(cycles: 12).peak
+        XCTAssertGreaterThan(next, 0.001)
+        send(0x80, 64, 0)
+        _ = try render(cycles: 80)
+        XCTAssertLessThan(try render(cycles: 4).peak, 0.0001, "Panic must release sustain for later notes")
+        print("Sampler output. Attack \(attack), sustained \(sustained), after Panic \(quiet), next \(next)")
+    }
+
+    func testSamplerFiltersThePlayedKeyBeforeTransposingToTheSoundingKey() async throws {
+        let engine = makeEngine()
+        await restore([ChannelConfiguration(instrument: .sampler, midiSourceName: nil)], on: engine)
+        let midi = MIDIEngine(defaults: defaults, sessionStore: SessionStore(directory: directory))
+        midi.setAudioEngine(engine)
+        midi.isScaleFilterEnabled = true
+        midi.applySongSettings(Song(name: "Verse", rootNote: 7, scaleType: .minor, filterMode: .block,
+                                    transposeEnabled: true, transposeBaseNote: 2, preset: .empty))
+        engine.start()
+        defer { engine.stop() }
+
+        // E-flat belongs to the sounding G minor scale but is outside the
+        // keyboard's D minor scale, so it must be blocked before transposition.
+        midi.receive([.init(status: 0x90, data1: 63, data2: 110)], from: nil)
+        XCTAssertLessThan(try render(cycles: 12).peak, 0.0001)
+        midi.receive([.init(status: 0x80, data1: 63, data2: 0),
+                      .init(status: 0x90, data1: 62, data2: 110)], from: nil)
+
+        // The system sampler's initial patch is a sine. Count full cycles
+        // in half a second of rendered output after the attack.
+        _ = try render(cycles: 8)
+        let portion = try render(cycles: 48)
+        let hz = Double(portion.risingCrossings) * format.sampleRate / (48 * 512)
+        XCTAssertGreaterThan(portion.peak, 0.001)
+        XCTAssertEqual(hz, 392, accuracy: 2.1, "Playing D4 in the displayed key should sound G4")
+        print("D4 played in D minor, G minor selected. Output \(hz) Hz")
+        midi.receive([.init(status: 0x80, data1: 62, data2: 0)], from: nil)
+    }
+
+    /// One key through two songs. The old note-off must still reach the original
+    /// pitch, and Panic must release the pedal before the next attack.
+    func testHeldKeyAcrossTransposeAndPanic() async throws {
+        let engine = makeEngine()
+        await restore([ChannelConfiguration(instrument: .sampler, midiSourceName: nil)], on: engine)
+        let midi = MIDIEngine(defaults: defaults, sessionStore: SessionStore(directory: directory))
+        midi.setAudioEngine(engine)
+        let intro = Song(name: "Intro", rootNote: 2, scaleType: .minor, filterMode: .off,
+                         transposeEnabled: false, transposeBaseNote: 2, preset: .empty)
+        let chorus = Song(name: "Chorus", rootNote: 7, scaleType: .minor, filterMode: .off,
+                          transposeEnabled: true, transposeBaseNote: 2, preset: .empty)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appending(path: "Keyframe-sound-check.wav")
+        let pcm = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: format.sampleRate,
+                                               channels: format.channelCount, interleaved: true))
+        let output = try AVAudioFile(forWriting: url, settings: pcm.settings)
+        func playD() throws {
+            midi.receive([.init(status: 0x90, data1: 62, data2: 88)], from: nil)
+            _ = try render(cycles: 8, to: output)
+        }
+        func releaseD() {
+            midi.receive([.init(status: 0x80, data1: 62, data2: 0)], from: nil)
+        }
+        func pitch() throws -> Double {
+            let result = try render(cycles: 48, to: output)
+            XCTAssertGreaterThan(result.peak, 0.001)
+            return Double(result.risingCrossings) * format.sampleRate / (48 * 512)
+        }
+        func checkRelease() throws {
+            _ = try render(cycles: 68, to: output)
+            XCTAssertLessThan(try render(cycles: 4, to: output).peak, 0.0001)
+            XCTAssertFalse(midi.hasActiveNoteState)
+        }
+
+        engine.start()
+        defer { engine.stop() }
+        _ = try render(cycles: 12, to: output)
+        midi.applySongSettings(intro)
+        try playD()
+        let before = try pitch()
+        midi.applySongSettings(chorus)
+        let held = try pitch()
+        releaseD()
+        try checkRelease()
+
+        try playD()
+        midi.receive([.init(status: 0xB0, data1: 64, data2: 127)], from: nil)
+        releaseD()
+        let sustained = try pitch()
+        midi.panicAllNotesOff()
+        try checkRelease()
+
+        midi.applySongSettings(intro)
+        try playD()
+        let after = try pitch()
+        releaseD()
+        try checkRelease()
+        output.close()
+
+        XCTAssertEqual(before, 293.66, accuracy: 2.1)
+        XCTAssertEqual(held, 293.66, accuracy: 2.1)
+        XCTAssertEqual(sustained, 392, accuracy: 2.1)
+        XCTAssertEqual(after, 293.66, accuracy: 2.1)
+        print("Held key. First \(before) Hz, held \(held) Hz, sustained \(sustained) Hz, replay \(after) Hz")
+        let sound = XCTAttachment(contentsOfFile: url)
+        sound.name = url.lastPathComponent
+        sound.lifetime = .keepAlways
+        add(sound)
+    }
+
+    func testChordPadCanPlayWithDirectKeyboardInputOff() async throws {
+        let engine = makeEngine()
+        let strip = ChannelConfiguration(instrument: .sampler, isChordPadTarget: true, isSingleNoteTarget: true)
+        XCTAssertEqual(strip.midiSourceName, "__none__")
+        await restore([strip], on: engine)
+        let midi = MIDIEngine(defaults: defaults, sessionStore: SessionStore(directory: directory))
+        midi.setAudioEngine(engine)
+        midi.updateSourceNames([1: "Pads", 2: "Keyboard"])
+        midi.chordPadSourceName = "Pads"
+        midi.chordZoneChannel = 10
+        midi.singleNoteZoneChannel = 1
+        midi.chordPadPerformanceMode = .hit
+        midi.chordMapping.secondaryZoneEnabled = true
+        midi.chordMapping.secondaryButtonMap = [70: 1]
+        engine.start()
+        defer { engine.stop() }
+
+        // Matching the note number alone should never be enough.
+        midi.receive([.init(status: 0x99, data1: 36, data2: 85)], from: 2)
+        midi.receive([.init(status: 0x90, data1: 36, data2: 85)], from: 1)
+        let direct = try render(cycles: 8).peak
+        XCTAssertLessThan(direct, 0.0001)
+        midi.receive([.init(status: 0x89, data1: 36, data2: 0)], from: 2)
+        midi.receive([.init(status: 0x80, data1: 36, data2: 0)], from: 1)
+        XCTAssertFalse(midi.hasActiveNoteState)
+
+        midi.receive([.init(status: 0x99, data1: 36, data2: 85)], from: 1)
+        let triad = try render(cycles: 12).peak
+        XCTAssertGreaterThan(triad, 0.01)
+        midi.receive([.init(status: 0x90, data1: 70, data2: 85), .init(status: 0x89, data1: 36, data2: 0)], from: 1)
+        _ = try render(cycles: 72)
+        let held = try render(cycles: 8).peak
+        XCTAssertGreaterThan(held, 0.01, "The secondary pad still holds the root of the chord")
+        midi.receive([.init(status: 0x80, data1: 70, data2: 0)], from: 1)
+        _ = try render(cycles: 72)
+        let released = try render(cycles: 8).peak
+        XCTAssertLessThan(released, 0.0001)
+        XCTAssertFalse(midi.hasActiveNoteState)
+        print("ChordPad. Direct keyboard \(direct), chord \(triad), single note \(held), released \(released)")
+    }
+
+    func testLearnedDelayPedalChangesTheAudioAfterRelaunch() async throws {
+        try feedInput(0.5)
+        let engine = makeEngine()
+        let delay = try oneSecondDelay()
+        let channel = ChannelConfiguration(kind: .audioInput, effects: [delay])
+        let first = SessionStore(directory: directory)
+        first.currentSession = Session(channels: [channel])
+        let learn = MIDIEngine(defaults: defaults, sessionStore: first)
+        learn.updateSourceNames([1: "Pedal"])
+        var learned: ControlMIDIInput?
+        learn.startControlBindingLearn { learned = $0 }
+        learn.receive([.init(status: 0xB2, data1: 11, data2: 95)], from: 1)
+        let input = try XCTUnwrap(learned)
+        XCTAssertEqual(input, ControlMIDIInput(messageType: .controlChange, number: 11, channel: 3, sourceName: "Pedal"))
+        let address = AUParameterAddress(kDelayParam_WetDryMix)
+        let action = ControlAction(kind: .pluginParameter, channelId: channel.id, pluginId: delay.id,
+                                   parameterAddress: address, displayName: "Mix")
+        first.upsertControlBinding(ControlBinding(name: "Delay · Mix", input: input, behavior: .continuous, actions: [action]))
+        first.flushPendingSave()
+
+        // A reconnect may assign the pedal a different endpoint. Both the
+        // source name and the MIDI channel still have to match.
+        let reopened = SessionStore(directory: directory)
+        await restore(reopened.currentSession.channels, on: engine)
+        let unit = try XCTUnwrap(engine.channelStrips.first?.effects.first)
+        let midi = MIDIEngine(defaults: defaults, sessionStore: reopened)
+        midi.setAudioEngine(engine)
+        midi.updateSourceNames([1: "Other pedal", 2: "Pedal"])
+        engine.start()
+        defer { engine.stop() }
+        func peak() throws -> Float {
+            _ = try render(cycles: 6)
+            return try render(cycles: 2).peak
+        }
+
+        midi.receive([.init(status: 0xB2, data1: 11, data2: 0)], from: 1)
+        midi.receive([.init(status: 0xB1, data1: 11, data2: 0)], from: 2)
+        XCTAssertEqual(try wetDryMix(of: unit), 100, accuracy: 0.01)
+        let ignored = try peak()
+        midi.receive([.init(status: 0xB2, data1: 11, data2: 0)], from: 2)
+        let dry = try peak()
+        midi.receive([.init(status: 0xB2, data1: 11, data2: 64)], from: 2)
+        let middle = try peak()
+        XCTAssertEqual(try wetDryMix(of: unit), 6400.0 / 127, accuracy: 0.1)
+        midi.receive([.init(status: 0xB2, data1: 11, data2: 127)], from: 2)
+        let wet = try peak()
+        XCTAssertLessThan(ignored, 0.001)
+        XCTAssertGreaterThan(dry, 0.1)
+        XCTAssertTrue(middle > 0.01 && middle < dry)
+        XCTAssertLessThan(wet, 0.001)
+        print("Learned delay after relaunch. Wrong pedal or channel \(ignored), dry \(dry), value 64 \(middle), wet \(wet)")
+    }
+
+    private func oneSecondDelay() throws -> PluginConfiguration {
+        let delay = AVAudioUnitDelay()
+        delay.wetDryMix = 100
+        delay.delayTime = 1
+        delay.feedback = 0
+        let data = try PropertyListSerialization.data(fromPropertyList: XCTUnwrap(delay.auAudioUnit.fullState),
+                                                      format: .binary, options: 0)
+        return .effect(kAudioUnitSubType_Delay, presetData: data)
+    }
+
+    func testPresetBypassChangesTheRenderedDelay() async throws {
+        try feedInput(0.5)
+        let engine = makeEngine()
+        let channel = try ChannelConfiguration(kind: .audioInput, effects: [oneSecondDelay()])
+        await restore([channel], on: engine)
+        engine.start()
+        defer { engine.stop() }
+
+        // The wet signal is one second away. Bypass and re-enable well before that.
+        func settledPeak() throws -> Float {
+            _ = try render(cycles: 8)
+            return try render(cycles: 4).peak
+        }
+        let wet = try settledPeak()
+        engine.applyChannelStates([ChannelPresetState(channelId: channel.id, effectBypasses: [true])])
+        let dry = try settledPeak()
+        engine.applyChannelStates([ChannelPresetState(channelId: channel.id, effectBypasses: [false])])
+        let wetAgain = try settledPeak()
+        XCTAssertLessThan(wet, 0.001)
+        XCTAssertGreaterThan(dry, 0.1)
+        XCTAssertLessThan(wetAgain, 0.001)
+        print("One-second delay. Wet \(wet), bypassed \(dry), restored \(wetAgain)")
+    }
+
     // MARK: - Host Clock
 
     func testHostedPluginSeesAdvancingPosition() async throws {
@@ -521,6 +856,92 @@ final class AudioRestoreTests: XCTestCase {
     }
 
     // MARK: - Song Activation
+
+    /// Recall the same set repeatedly through the pad, MIDI and remote
+    /// callbacks. Every change happens during a held note on four samplers.
+    func testHeldNotesAcrossAFullSetOfMixedRecalls() async throws {
+        let engine = makeEngine()
+        let store = SessionStore(directory: directory)
+        let layers = (1...4).map {
+            ChannelConfiguration(name: "Layer \($0)", instrument: .sampler, midiSourceName: nil)
+        }
+        let pads = (0..<12).map { index in
+            let mix = layers.enumerated().map { offset, layer in
+                ChannelPresetState(channelId: layer.id, volume: 0.75, muted: offset != index % layers.count)
+            }
+            return PerformanceSong(name: "Section \(index + 1)", rootNote: index, filterMode: .off,
+                                   transposeEnabled: true, transposeBaseNote: 0, channelStates: mix,
+                                   triggerChannel: 3, triggerNote: 36 + index)
+        }
+        store.currentSession = Session(channels: layers, songs: pads, activeSongId: pads[0].id)
+        let player = PerformanceCoordinator(audioEngine: engine, sessionStore: store)
+        let midi = MIDIEngine.shared
+        var recalls = 0
+        player.save = { recalls += 1 }
+        player.broadcast = { _ in }
+        player.launchIfNeeded()
+        await waitUntil { player.isReady }
+        defer { midi.panicAllNotesOff(); engine.stop() }
+
+        // Each pass renders one second on average. Keep the hour-long run
+        // opt-in so the normal unit suite stays suitable for every edit.
+        #if KEYFRAME_LONG_REHEARSAL
+        let changes = 3_600
+        #else
+        let changes = 96
+        #endif
+        let start = graph.manualRenderingSampleTime
+        var quietestAttack: Float = 1
+        var loudestRelease: Float = 0
+        var pedalReleases = 0
+        var panics = 0
+        for turn in 1...changes {
+            let index = turn % pads.count
+            let pad = pads[index]
+            midi.receive([.init(status: 0x90, data1: 60, data2: 85)], from: nil)
+            quietestAttack = min(quietestAttack, try render(cycles: 12).peak)
+            let sustain = turn.isMultiple(of: 4)
+            if sustain { midi.receive([.init(status: 0xB0, data1: 64, data2: 127)], from: nil) }
+            // Rotate the source so every preset is tested from all three controls.
+            switch (turn + (turn - 1) / pads.count) % 3 {
+            case 0:
+                player.activateSong(pad)
+            case 1:
+                midi.receive([.init(status: 0x92, data1: UInt8(36 + index), data2: 100),
+                              .init(status: 0x82, data1: UInt8(36 + index), data2: 0)], from: nil)
+            default:
+                KeyframeRemoteHost.shared.onPresetSelected?(index)
+            }
+            XCTAssertEqual(store.currentSession.activeSongId, pad.id)
+            XCTAssertEqual(player.lastRecalledSong?.id, pad.id)
+            XCTAssertEqual(store.currentSession.channels.map(\.isMuted), pad.channelStates.compactMap(\.muted))
+            _ = try render(cycles: 4)
+            midi.receive([.init(status: 0x80, data1: 60, data2: 0)], from: nil)
+            XCTAssertFalse(midi.hasActiveNoteState)
+            _ = try render(cycles: 2)
+            if turn.isMultiple(of: 8) {
+                midi.panicAllNotesOff()
+                panics += 1
+            } else if sustain {
+                midi.receive([.init(status: 0xB0, data1: 64, data2: 0)], from: nil)
+                pedalReleases += 1
+            }
+            // 375 blocks of 512 frames are exactly four seconds at 48 kHz.
+            let blocks = turn.isMultiple(of: 4) ? 93 : 94
+            _ = try render(cycles: blocks - (12 + 4 + 2 + 4))
+            loudestRelease = max(loudestRelease, try render(cycles: 4).peak)
+            if turn.isMultiple(of: pads.count) { await Task.yield() }
+        }
+        let frames = graph.manualRenderingSampleTime - start
+        XCTAssertEqual(frames, AVAudioFramePosition(changes * 48_000))
+        XCTAssertEqual(panics, changes / 8)
+        XCTAssertEqual(pedalReleases, changes / 8)
+        print("Rehearsal rendered \(frames) frames with \(pedalReleases) pedal releases and \(panics) Panic actions.")
+        XCTAssertEqual(recalls, changes)
+        XCTAssertGreaterThan(quietestAttack, 0.01)
+        XCTAssertLessThan(loudestRelease, 0.0001)
+        print("Four samplers. \(recalls) recalls, quietest attack \(quietestAttack), loudest gap \(loudestRelease)")
+    }
 
     func testActivatingASongIsIdempotentAndCommitsOnce() async {
         let fixture = await makeCoordinator()
@@ -747,21 +1168,26 @@ final class AudioRestoreTests: XCTestCase {
         var left: Float = 0
         var right: Float = 0
         var largestStep: Float = 0
+        var risingCrossings = 0
         var peak: Float { max(left, right) }
     }
 
     /// Peaks over the rendered audio, and the biggest jump between neighbouring samples.
-    private func render(cycles: Int) throws -> Rendered {
+    private func render(cycles: Int, to output: AVAudioFile? = nil) throws -> Rendered {
         var result = Rendered()
         var previous: Float?
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512)!
         for _ in 0..<cycles {
             XCTAssertEqual(try graph.renderOffline(512, to: buffer), .success)
+            try output?.write(from: buffer)
             for frame in 0..<Int(buffer.frameLength) {
                 let left = buffer.floatChannelData![0][frame]
                 result.left = max(result.left, abs(left))
                 result.right = max(result.right, abs(buffer.floatChannelData![1][frame]))
-                if let previous { result.largestStep = max(result.largestStep, abs(left - previous)) }
+                if let previous {
+                    result.largestStep = max(result.largestStep, abs(left - previous))
+                    if previous < 0 && left >= 0 { result.risingCrossings += 1 }
+                }
                 previous = left
             }
         }
@@ -879,24 +1305,6 @@ private extension ChannelConfiguration {
 // MARK: - Test Loader
 
 /// Loads real Audio Units, but can delay, hold back or fail chosen ones.
-/// An effect with no state to save.
-private final class StatelessUnit: AUAudioUnit {
-    private var inputs: AUAudioUnitBusArray!
-    private var outputs: AUAudioUnitBusArray!
-
-    override init(componentDescription: AudioComponentDescription, options: AudioComponentInstantiationOptions = []) throws {
-        try super.init(componentDescription: componentDescription, options: options)
-        let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2)!
-        inputs = AUAudioUnitBusArray(audioUnit: self, busType: .input, busses: [try AUAudioUnitBus(format: format)])
-        outputs = AUAudioUnitBusArray(audioUnit: self, busType: .output, busses: [try AUAudioUnitBus(format: format)])
-    }
-
-    override var inputBusses: AUAudioUnitBusArray { inputs }
-    override var outputBusses: AUAudioUnitBusArray { outputs }
-    override var internalRenderBlock: AUInternalRenderBlock { { _, _, _, _, _, _, _ in noErr } }
-    override var fullState: [String: Any]? { get { nil } set {} }
-}
-
 private final class TestLoader {
     static let missingSubType: UInt32 = 0x6E6F_7065  // 'nope'
 

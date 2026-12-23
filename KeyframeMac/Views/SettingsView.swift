@@ -26,1088 +26,538 @@ enum SettingsCategory: String, CaseIterable, Identifiable {
         }
     }
 
-    var description: String {
-        switch self {
-        case .midi: return "MIDI input/output and devices"
-        case .audio: return "Audio output and engine"
-        case .network: return "iOS remote connection"
-        case .mappings: return "MIDI CC mappings"
-        case .triggers: return "Preset trigger mappings"
-        case .appearance: return "Visual style and theme"
-        }
-    }
 }
 
-// MARK: - Main Settings View
-
-/// Settings/Preferences window for the macOS app
-/// Uses NavigationSplitView for proper macOS sidebar navigation
 struct SettingsView: View {
-    @EnvironmentObject var midiEngine: MacMIDIEngine
-    @EnvironmentObject var audioEngine: MacAudioEngine
-
+    @ObservedObject var themeProvider: ThemeProvider = .shared
     @State private var selectedCategory: SettingsCategory = .midi
+    private var colors: ThemeColors { themeProvider.colors }
 
     var body: some View {
-        NavigationSplitView {
-            // Sidebar with categories
-            List(SettingsCategory.allCases, selection: $selectedCategory) { category in
-                Label {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(category.rawValue)
-                            .font(.body)
-                        Text(category.description)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
+        HSplitView {
+            VStack(spacing: 4) {
+                ForEach(SettingsCategory.allCases) { item in
+                    let selected = selectedCategory == item
+                    Button { selectedCategory = item } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: item.icon)
+                                .frame(width: 18)
+                                .foregroundStyle(selected ? colors.windowBackground : colors.accentInk)
+                            Text(item.rawValue)
+                                .fontWeight(selected ? .semibold : .medium)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 36)
+                        .foregroundStyle(selected ? colors.windowBackground : colors.primaryText)
+                        .background(selected ? colors.primaryText : Color.clear, in: RoundedRectangle(cornerRadius: ThemeStyle.radius(8)))
+                        .contentShape(Rectangle())
                     }
-                } icon: {
-                    Image(systemName: category.icon)
-                        .foregroundColor(.accentColor)
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .accessibilityIdentifier("mac.settings.\(item.rawValue)")
                 }
-                .tag(category)
-                .padding(.vertical, 4)
+                Spacer()
             }
-            .listStyle(.sidebar)
-            .frame(minWidth: 180, idealWidth: 200)
-            .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 250)
-        } detail: {
-            // Detail view for selected category
+            .padding(12)
+            .frame(minWidth: 164, idealWidth: 182, maxWidth: 225)
+            .background(colors.sectionBackground)
             ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    // Header
-                    HStack {
-                        Image(systemName: selectedCategory.icon)
-                            .font(.title2)
-                            .foregroundColor(.accentColor)
-                        Text(selectedCategory.rawValue)
-                            .font(.title2)
-                            .fontWeight(.semibold)
-                        Spacer()
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(selectedCategory.rawValue)
+                        .panelFont(.system(size: 21, weight: .bold))
+                        .accessibilityAddTraits(.isHeader)
+                    switch selectedCategory {
+                    case .midi: MIDISettingsContent()
+                    case .audio: AudioSettingsContent()
+                    case .network: NetworkSettingsContent()
+                    case .mappings: MIDIMappingsContent()
+                    case .triggers: PresetTriggerMappingsContent()
+                    case .appearance: AppearanceSettingsContent(themeProvider: themeProvider)
                     }
-                    .padding()
-
-                    Divider()
-
-                    // Content
-                    settingsContent(for: selectedCategory)
-                        .padding()
                 }
+                .frame(maxWidth: 640, alignment: .leading)
+                .padding(20)
+                .frame(maxWidth: .infinity)
             }
-            .frame(minWidth: 450, idealWidth: 500)
+            .id(selectedCategory)
+            .frame(minWidth: 460, idealWidth: 540)
+            .background(colors.windowBackground)
         }
-        .frame(minWidth: 650, idealWidth: 700, minHeight: 500, idealHeight: 600)
-    }
-
-    @ViewBuilder
-    private func settingsContent(for category: SettingsCategory) -> some View {
-        switch category {
-        case .midi:
-            MIDISettingsContent()
-                .environmentObject(midiEngine)
-        case .audio:
-            AudioSettingsContent()
-                .environmentObject(audioEngine)
-        case .network:
-            NetworkSettingsContent()
-        case .mappings:
-            MIDIMappingsContent()
-                .environmentObject(midiEngine)
-        case .triggers:
-            PresetTriggerMappingsContent()
-                .environmentObject(midiEngine)
-        case .appearance:
-            AppearanceSettingsContent()
-        }
+        .foregroundStyle(colors.primaryText)
+        .macAppearance(colors)
+        .frame(minWidth: 650, idealWidth: 735, minHeight: 500, idealHeight: 610)
     }
 }
 
-// MARK: - MIDI Settings Content
+private struct SettingsSection<Content: View>: View {
+    @Environment(\.colorScheme) private var scheme
+    let title: String
+    @ViewBuilder var content: () -> Content
+
+    init(_ title: String, @ViewBuilder content: @escaping () -> Content) {
+        self.title = title
+        self.content = content
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title).panelFont(.headline).accessibilityAddTraits(.isHeader)
+            content()
+        }
+        .macPanel(ThemeColors(isDarkMode: scheme == .dark))
+    }
+}
+
+private struct SettingsHint: View {
+    @Environment(\.colorScheme) private var scheme
+    let text: String
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(text)
+            .foregroundStyle(ThemeColors(isDarkMode: scheme == .dark).secondaryText)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
 
 struct MIDISettingsContent: View {
     @EnvironmentObject var midiEngine: MacMIDIEngine
+    @State private var setupFailure = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            // Quick Actions
-            GroupBox {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text("Quick Actions")
-                            .font(.headline)
-                        Spacer()
-                    }
-
-                    HStack(spacing: 12) {
-                        Button(action: openMIDISetup) {
-                            Label("Open Audio MIDI Setup", systemImage: "gear")
-                        }
-                        .help("Opens macOS Audio MIDI Setup to configure MIDI devices")
-
-                        Button(action: { midiEngine.connectToAllSources() }) {
-                            Label("Refresh Devices", systemImage: "arrow.clockwise")
-                        }
-                    }
+        SettingsSection("Input devices") {
+            if let status = midiEngine.startupFailure {
+                Label("MIDI unavailable", systemImage: "exclamationmark.triangle")
+                    .fontWeight(.medium)
+                SettingsHint("Save your work, check Audio MIDI Setup and reopen Keyframe. MIDI couldn’t start (error \(status)).")
+            } else if midiEngine.connectedSources.isEmpty {
+                SettingsHint("No inputs detected. Connect a MIDI device or enable Network MIDI in Audio MIDI Setup.")
+            } else {
+                ForEach(midiEngine.connectedSources) { source in
+                    Label(source.name, systemImage: source.isConnected ? "checkmark.circle.fill" : "circle")
+                        .accessibilityValue(source.isConnected ? "Connected" : "Offline")
+                        .lineLimit(2)
                 }
-                .padding(4)
+                SettingsHint("\(midiEngine.connectedSources.count) connected")
             }
+            HStack {
+                Button(action: openMIDISetup) { Label("Audio MIDI Setup", systemImage: "arrow.up.right.square") }
+                Button { midiEngine.connectToAllSources() } label: { Label("Refresh inputs", systemImage: "arrow.clockwise") }
+                    .disabled(!midiEngine.isAvailable)
+            }
+        }
+        .alert("Couldn’t open Audio MIDI Setup", isPresented: $setupFailure) {
+            Button("OK", role: .cancel) {}
+        } message: { Text("Open Audio MIDI Setup from Applications → Utilities.") }
 
-            // MIDI Sources
-            GroupBox {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text("MIDI Sources")
-                            .font(.headline)
-                        Spacer()
-                        Text("\(midiEngine.connectedSources.count) connected")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-
-                    if midiEngine.connectedSources.isEmpty {
-                        HStack {
-                            Image(systemName: "exclamationmark.triangle")
-                                .foregroundColor(.orange)
-                            Text("No MIDI sources detected. Connect a MIDI device or enable Network MIDI.")
-                                .font(.callout)
-                                .foregroundColor(.secondary)
-                        }
-                        .padding(.vertical, 8)
+        SettingsSection("Output") {
+            if let helix = midiEngine.detectedHelix {
+                HStack {
+                    Label(helix.name, systemImage: "guitars")
+                    Spacer()
+                    if midiEngine.isConnectedToHelix {
+                        Label("Connected", systemImage: "checkmark.circle")
                     } else {
-                        LazyVStack(alignment: .leading, spacing: 8) {
-                            ForEach(midiEngine.connectedSources) { source in
-                                HStack(spacing: 8) {
-                                    Image(systemName: source.isConnected ? "checkmark.circle.fill" : "circle")
-                                        .foregroundColor(source.isConnected ? .green : .secondary)
-                                    Text(source.name)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    Spacer()
-                                }
-                            }
-                        }
+                        Button("Connect") { midiEngine.connectToHelix() }
                     }
                 }
-                .padding(4)
             }
-
-            // MIDI Output
-            GroupBox {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("MIDI Output")
-                        .font(.headline)
-
-                    // Helix detection
-                    if let helix = midiEngine.detectedHelix {
-                        HStack(spacing: 8) {
-                            Image(systemName: "guitars.fill")
-                                .foregroundColor(.green)
-                            Text("Helix Detected: \(helix.name)")
-                                .foregroundColor(.green)
-                            Spacer()
-                            if !midiEngine.isConnectedToHelix {
-                                Button("Connect") {
-                                    midiEngine.connectToHelix()
-                                }
-                                .buttonStyle(.bordered)
-                            } else {
-                                Label("Connected", systemImage: "checkmark.circle.fill")
-                                    .font(.caption)
-                                    .foregroundColor(.green)
-                            }
-                        }
-                        .padding(8)
-                        .background(Color.green.opacity(0.1))
-                        .cornerRadius(6)
-                    }
-
-                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
-                        GridRow {
-                            Text("Destination")
-                                .gridColumnAlignment(.trailing)
-                            Picker("", selection: $midiEngine.selectedDestinationEndpoint) {
-                                Text("None").tag(nil as MIDIEndpointRef?)
-                                ForEach(midiEngine.availableDestinations) { dest in
-                                    HStack {
-                                        if dest.name.lowercased().contains("helix") || dest.name.lowercased().contains("hx ") {
-                                            Image(systemName: "guitars")
-                                        }
-                                        Text(dest.name)
-                                    }
-                                    .tag(dest.endpoint as MIDIEndpointRef?)
-                                }
-                            }
-                            .labelsHidden()
-                            .frame(maxWidth: 250)
-                        }
-
-                        GridRow {
-                            Text("Channel")
-                            Picker("", selection: $midiEngine.externalMIDIChannel) {
-                                ForEach(1...16, id: \.self) { ch in
-                                    Text("Channel \(ch)").tag(ch)
-                                }
-                            }
-                            .labelsHidden()
-                            .frame(maxWidth: 150)
-                        }
-
-                        GridRow {
-                            Text("Auto-connect")
-                            Toggle("Automatically connect to Helix when detected", isOn: $midiEngine.autoConnectHelix)
-                                .toggleStyle(.checkbox)
-                        }
-                    }
-
-                    Button(action: { midiEngine.refreshDestinations() }) {
-                        Label("Refresh Destinations", systemImage: "arrow.clockwise")
-                    }
-                    .buttonStyle(.bordered)
+            Picker("Destination", selection: $midiEngine.destination) {
+                Text("None").tag(MacMIDIEngine.Destination.none)
+                if case .offline(let name) = midiEngine.destination {
+                    Text("\(name) · Offline").tag(MacMIDIEngine.Destination.offline(name)).disabled(true)
                 }
-                .padding(4)
-            }
-
-            // External Tempo Sync
-            GroupBox {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("External Tempo Sync")
-                        .font(.headline)
-
-                    Toggle("Enable Tap Tempo CC", isOn: $midiEngine.isExternalTempoSyncEnabled)
-                        .toggleStyle(.checkbox)
-
-                    if midiEngine.isExternalTempoSyncEnabled {
-                        HStack {
-                            Text("CC Number:")
-                            Stepper(value: $midiEngine.tapTempoCC, in: 0...127) {
-                                Text("\(midiEngine.tapTempoCC)")
-                                    .monospacedDigit()
-                                    .frame(width: 40)
-                            }
-                        }
-
-                        Text("Sends tap tempo CC to sync external devices (like Helix) with preset BPM.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
+                ForEach(midiEngine.availableDestinations) { destination in
+                    Text(destination.name).tag(MacMIDIEngine.Destination.port(destination.endpoint))
                 }
-                .padding(4)
             }
-
-            // External Preset Trigger
-            GroupBox {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("External Preset Trigger")
-                        .font(.headline)
-
-                    Toggle("Enable Program Change preset selection", isOn: $midiEngine.isExternalPresetTriggerEnabled)
-                        .toggleStyle(.checkbox)
-
-                    if midiEngine.isExternalPresetTriggerEnabled {
-                        Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
-                            GridRow {
-                                Text("Channel")
-                                    .gridColumnAlignment(.trailing)
-                                Picker("", selection: $midiEngine.externalPresetTriggerChannel) {
-                                    ForEach(1...15, id: \.self) { ch in
-                                        Text("Channel \(ch)").tag(ch)
-                                    }
-                                }
-                                .labelsHidden()
-                                .frame(maxWidth: 150)
-                            }
-
-                            GridRow {
-                                Text("Source")
-                                Picker("", selection: $midiEngine.externalPresetTriggerSource) {
-                                    Text("Any Source").tag(nil as String?)
-                                    ForEach(midiEngine.connectedSources) { source in
-                                        Text(source.name).tag(source.name as String?)
-                                    }
-                                }
-                                .labelsHidden()
-                                .frame(maxWidth: 200)
-                            }
-                        }
-
-                        Text("Program Change on this channel selects Keyframe presets and triggers external MIDI. Channel 16 is reserved for iOS remote.")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                }
-                .padding(4)
+            channelPicker($midiEngine.externalMIDIChannel)
+            Toggle("Connect to Helix automatically", isOn: $midiEngine.autoConnectHelix)
+                .help("Connect on refresh if there’s no saved destination.")
+            Button { midiEngine.refreshDestinations() } label: { Label("Refresh outputs", systemImage: "arrow.clockwise") }
+                .disabled(!midiEngine.isAvailable)
+            if !midiEngine.isAvailable {
+                SettingsHint("Output settings are saved. No messages can be sent until MIDI starts.")
+            } else if case .offline = midiEngine.destination {
+                SettingsHint("Reconnect the saved device or choose None to forget it.")
+            } else if midiEngine.autoConnectHelix && midiEngine.destination == .none {
+                SettingsHint("Refreshing outputs selects a connected Helix.")
             }
+        }
 
-            // ChordPad
-            GroupBox {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("ChordPad")
-                        .font(.headline)
-
-                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
-                        GridRow {
-                            Text("Source")
-                                .gridColumnAlignment(.trailing)
-                            Picker("", selection: $midiEngine.chordPadSourceName) {
-                                Text("Disabled").tag(nil as String?)
-                                ForEach(midiEngine.connectedSources) { source in
-                                    Text(source.name).tag(source.name as String?)
-                                }
-                            }
-                            .labelsHidden()
-                            .frame(maxWidth: 200)
-                        }
-
-                        GridRow {
-                            Text("Channel")
-                            Picker("", selection: $midiEngine.chordPadChannel) {
-                                ForEach(1...16, id: \.self) { ch in
-                                    Text("Channel \(ch)").tag(ch)
-                                }
-                            }
-                            .labelsHidden()
-                            .frame(maxWidth: 150)
-                        }
-                    }
-                }
-                .padding(4)
+        SettingsSection("Tempo sync") {
+            Toggle("Send tap tempo to the MIDI output", isOn: $midiEngine.isExternalTempoSyncEnabled)
+            if midiEngine.isExternalTempoSyncEnabled {
+                Stepper("Tap tempo CC \(midiEngine.tapTempoCC)", value: $midiEngine.tapTempoCC, in: 0...127)
+                    .monospacedDigit()
+                SettingsHint("The receiving device uses this message to follow the preset tempo.")
             }
+        }
 
-            Spacer()
+        SettingsSection("Program Change") {
+            Toggle("Select presets with Program Change", isOn: $midiEngine.isExternalPresetTriggerEnabled)
+            if midiEngine.isExternalPresetTriggerEnabled {
+                sourcePicker($midiEngine.externalPresetTriggerSource, empty: "Any source")
+                channelPicker($midiEngine.externalPresetTriggerChannel, limit: 15)
+                SettingsHint("Selecting a preset also sends its external MIDI messages. Channel 16 is reserved for Remote control.")
+            }
+        }
+
+        SettingsSection("ChordPad") {
+            sourcePicker($midiEngine.chordPadSourceName, empty: "Disabled")
+            channelPicker($midiEngine.chordPadChannel)
+        }
+    }
+
+    private func sourcePicker(_ selection: Binding<String?>, empty: String) -> some View {
+        let names = Set(midiEngine.connectedSources.map(\.name)).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        return Picker("Source", selection: selection) {
+            Text(empty).tag(String?.none)
+            if let name = selection.wrappedValue, !names.contains(name) {
+                Text("\(name) · Offline").tag(Optional(name))
+            }
+            ForEach(names, id: \.self) { name in Text(name).tag(Optional(name)) }
+        }
+    }
+
+    private func channelPicker(_ selection: Binding<Int>, limit: Int = 16) -> some View {
+        Picker("Channel", selection: selection) {
+            ForEach(1...limit, id: \.self) { channel in Text("Channel \(channel)").tag(channel) }
         }
     }
 
     private func openMIDISetup() {
-        // Open Audio MIDI Setup.app
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.audio.AudioMIDISetup") {
-            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
-                if let error = error {
-                    print("Failed to open Audio MIDI Setup: \(error)")
-                }
-            }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.audio.AudioMIDISetup") else {
+            setupFailure = true
+            return
+        }
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+            if error != nil { DispatchQueue.main.async { setupFailure = true } }
         }
     }
 }
-
-// MARK: - Audio Settings Content
 
 struct AudioSettingsContent: View {
     @EnvironmentObject var audioEngine: MacAudioEngine
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            // Engine Status
-            GroupBox {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text("Engine Status")
-                            .font(.headline)
-                        Spacer()
-                        Circle()
-                            .fill(audioEngine.isRunning ? Color.green : Color.red)
-                            .frame(width: 10, height: 10)
-                        Text(audioEngine.isRunning ? "Running" : "Stopped")
-                            .foregroundColor(audioEngine.isRunning ? .green : .red)
-                    }
-
-                    HStack(spacing: 16) {
-                        Button(audioEngine.isRunning ? "Stop Engine" : "Start Engine") {
-                            if audioEngine.isRunning {
-                                audioEngine.stop()
-                            } else {
-                                audioEngine.start()
-                            }
-                        }
-                        .buttonStyle(.bordered)
-
-                        Button("Panic (All Notes Off)") {
-                            audioEngine.panicAllNotesOff()
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(.red)
-                    }
-
-                    Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 8) {
-                        GridRow {
-                            Text("CPU Load")
-                                .foregroundColor(.secondary)
-                            Text("\(Int(audioEngine.cpuUsage))%")
-                                .monospacedDigit()
-                                .foregroundColor(audioEngine.cpuUsage > 80 ? .red : .primary)
-                        }
-
-                        GridRow {
-                            Text("Peak Level")
-                                .foregroundColor(.secondary)
-                            Text(String(format: "%.1f dB", audioEngine.peakLevel))
-                                .monospacedDigit()
-                        }
-
-                        GridRow {
-                            Text("Active Channels")
-                                .foregroundColor(.secondary)
-                            Text("\(audioEngine.channelStrips.count)")
-                                .monospacedDigit()
-                        }
-                    }
+        SettingsSection("Audio engine") {
+            HStack {
+                Label(audioEngine.isRunning ? "Running" : "Stopped", systemImage: audioEngine.isRunning ? "waveform" : "stop.circle")
+                Spacer()
+                Button(audioEngine.isRunning ? "Stop engine" : "Start engine") {
+                    if audioEngine.isRunning { audioEngine.stop() } else { audioEngine.start() }
                 }
-                .padding(4)
+                Button("Panic", role: .destructive) { audioEngine.panicAllNotesOff() }
+                    .help("All notes off")
             }
-
-            // Output Device
-            GroupBox {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text("Output Device")
-                            .font(.headline)
-                        Spacer()
-                        Button(action: { audioEngine.refreshOutputDevices() }) {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                        .buttonStyle(.borderless)
-                    }
-
-                    Picker("Audio Output", selection: $audioEngine.selectedOutputDeviceID) {
-                        Text("System Default").tag(nil as AudioDeviceID?)
-                        ForEach(audioEngine.availableOutputDevices) { device in
-                            Text(device.name).tag(device.id as AudioDeviceID?)
-                        }
-                    }
-                    .labelsHidden()
-
-                    if let deviceID = audioEngine.selectedOutputDeviceID,
-                       let device = audioEngine.availableOutputDevices.first(where: { $0.id == deviceID }) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundColor(.green)
-                            Text("Using: \(device.name)")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                }
-                .padding(4)
+            if let problem = audioEngine.startFailure {
+                Label("Audio couldn’t start", systemImage: "exclamationmark.triangle")
+                    .fontWeight(.medium)
+                SettingsHint(problem)
+                SettingsHint("Check the output device, then choose Start engine to retry.")
             }
-
-            // Tempo
-            GroupBox {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Tempo")
-                        .font(.headline)
-
-                    Grid(alignment: .leading, horizontalSpacing: 24, verticalSpacing: 8) {
-                        GridRow {
-                            Text("Host Tempo")
-                                .foregroundColor(.secondary)
-                            HStack {
-                                Text("\(Int(audioEngine.currentTempo))")
-                                    .monospacedDigit()
-                                    .frame(width: 40, alignment: .trailing)
-                                Text("BPM")
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-
-                        GridRow {
-                            Text("Transport")
-                                .foregroundColor(.secondary)
-                            HStack(spacing: 4) {
-                                Image(systemName: audioEngine.isTransportPlaying ? "play.fill" : "stop.fill")
-                                    .foregroundColor(audioEngine.isTransportPlaying ? .green : .secondary)
-                                Text(audioEngine.isTransportPlaying ? "Playing" : "Stopped")
-                            }
-                        }
-                    }
-                }
-                .padding(4)
-            }
-
-            Spacer()
+            Divider()
+            Group {
+                LabeledContent("CPU load", value: audioEngine.isRunning ? "\(Int(audioEngine.cpuUsage))%" : "—")
+                    .help("Keyframe’s share of the Mac’s total CPU capacity")
+                LabeledContent("Peak level", value: audioEngine.isRunning ? String(format: "%.1f dB", audioEngine.peakLevel) : "—")
+                LabeledContent("Channels", value: "\(audioEngine.channelStrips.count)")
+            }.monospacedDigit()
+        }
+        AudioOutputSettings(outputs: audioEngine.outputs, select: audioEngine.selectOutput) {
+            audioEngine.refreshOutputDevices()
+        }
+        SettingsSection("Transport") {
+            LabeledContent("Host tempo", value: "\(Int(audioEngine.currentTempo)) BPM")
+            LabeledContent("Playback", value: audioEngine.isRunning && audioEngine.isTransportPlaying ? "Playing" : "Stopped")
         }
     }
 }
 
-// MARK: - Network Settings Content
-
-struct NetworkSettingsContent: View {
-    @ObservedObject private var discovery = KeyframeDiscovery.shared
+struct AudioOutputSettings: View {
+    let outputs: MacAudioOutputs
+    let select: (MacAudioOutputs.Choice) -> Void
+    let refresh: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            // iOS Remote Status
-            GroupBox {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack {
-                        Text("iOS Remote")
-                            .font(.headline)
-                        Spacer()
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(discovery.isAdvertising ? Color.green : Color.orange)
-                                .frame(width: 8, height: 8)
-                            Text(discovery.isAdvertising ? "Ready" : "Starting...")
-                                .font(.caption)
-                                .foregroundColor(discovery.isAdvertising ? .green : .orange)
-                        }
+        SettingsSection("Audio output") {
+            HStack {
+                Picker("Device", selection: Binding(get: { outputs.selection }, set: select)) {
+                    Text("System default").tag(MacAudioOutputs.Choice.system)
+                    if outputs.selection == .unavailable {
+                        Text("Output unavailable").tag(MacAudioOutputs.Choice.unavailable).disabled(true)
                     }
-
-                    if discovery.isAdvertising {
-                        Text("Keyframe is discoverable by iOS devices on your local network.")
-                            .font(.callout)
-                            .foregroundColor(.secondary)
-
-                        if discovery.hasConnectediOS {
-                            Divider()
-
-                            HStack(spacing: 8) {
-                                Image(systemName: "iphone")
-                                    .foregroundColor(.green)
-                                Text("iOS Connected")
-                                    .fontWeight(.medium)
-                                    .foregroundColor(.green)
-                            }
-
-                            ForEach(discovery.connectedDevices, id: \.self) { device in
-                                HStack {
-                                    Text("•")
-                                        .foregroundColor(.secondary)
-                                    Text(device)
-                                        .font(.system(.caption, design: .monospaced))
-                                }
-                            }
-                        } else {
-                            HStack(spacing: 8) {
-                                Image(systemName: "iphone.slash")
-                                    .foregroundColor(.secondary)
-                                Text("No iOS devices connected")
-                                    .foregroundColor(.secondary)
-                            }
-                        }
+                    ForEach(outputs.devices) { device in
+                        Text(device.name).tag(MacAudioOutputs.Choice.device(device.id))
                     }
                 }
-                .padding(4)
+                Button(action: refresh) { Image(systemName: "arrow.clockwise") }
+                    .accessibilityLabel("Refresh output devices")
+                    .help("Refresh output devices")
             }
-
-            // Instructions
-            GroupBox {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("How to Connect")
-                        .font(.headline)
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        instructionRow(number: "1", text: "Open Keyframe on your iPhone or iPad")
-                        instructionRow(number: "2", text: "Tap \"Remote Control\"")
-                        instructionRow(number: "3", text: "Your Mac will appear automatically")
-                    }
-
-                    Text("Both devices must be on the same Wi-Fi network.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .padding(.top, 4)
-                }
-                .padding(4)
+            if let problem = outputs.problem {
+                Label(problem, systemImage: "exclamationmark.triangle")
+                    .panelFont(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityElement(children: .combine)
+            } else if outputs.selection == .unavailable {
+                SettingsHint("Reconnect the interface, refresh, then select it again. Choose System default to clear the saved output.")
+            } else if let device = outputs.selectedDevice {
+                SettingsHint("Selected output · \(device.name)")
             }
-
-            Spacer()
-        }
-    }
-
-    @ViewBuilder
-    private func instructionRow(number: String, text: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Text(number)
-                .font(.system(.caption, design: .rounded).bold())
-                .foregroundColor(.white)
-                .frame(width: 20, height: 20)
-                .background(Circle().fill(Color.accentColor))
-            Text(text)
-                .font(.callout)
         }
     }
 }
 
-// MARK: - MIDI Mappings Content
+struct NetworkSettingsContent: View {
+    @EnvironmentObject var discovery: KeyframeDiscovery
+
+    var body: some View {
+        SettingsSection("Remote control") {
+            switch discovery.availability {
+            case .off:
+                Label("Remote control is off", systemImage: "antenna.radiowaves.left.and.right.slash")
+            case .starting:
+                Label("Starting…", systemImage: "antenna.radiowaves.left.and.right")
+            case .ready:
+                Label("Available on the local network", systemImage: "antenna.radiowaves.left.and.right")
+            case .waiting:
+                Label("Waiting for the network", systemImage: "wifi.exclamationmark")
+                SettingsHint("Check the network connection and Keyframe’s Local Network access in System Settings.")
+            case .failed:
+                Label("Remote control unavailable", systemImage: "exclamationmark.triangle")
+                SettingsHint("Check Local Network access in System Settings, save your work and reopen Keyframe.")
+            }
+            if discovery.hasConnectediOS {
+                Label("Connected", systemImage: "ipad.and.iphone")
+                ForEach(Array(discovery.connectedDevices.enumerated()), id: \.offset) { _, name in
+                    Text(name).textSelection(.enabled)
+                }
+            } else {
+                SettingsHint("No devices connected.")
+            }
+        }
+        SettingsSection("Control this Mac from an iPad or iPhone") {
+            Label("Connect both devices to the same Wi-Fi network.", systemImage: "1.circle")
+            Label("Open Keyframe and choose Remote control.", systemImage: "2.circle")
+            Label("Select this Mac in the list of hosts.", systemImage: "3.circle")
+            Divider()
+            SettingsHint("Remote control adjusts this mixer while the Mac plays. To receive prepared sets on the iPad, use Mac setlists on its start screen.")
+        }
+    }
+}
+
+private struct MappingLine: View {
+    let icon: String
+    let title: String
+    let detail: String
+    let onDelete: () -> Void
+    @State private var deleting = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon).frame(width: 23)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).fontWeight(.semibold)
+                SettingsHint(detail)
+            }
+            Spacer(minLength: 0)
+            Button(role: .destructive) { deleting = true } label: { Image(systemName: "trash") }
+                .buttonStyle(.borderless)
+                .help("Remove \(title)…")
+                .accessibilityLabel("Remove \(title)")
+        }
+        .alert("Remove mapping?", isPresented: $deleting) {
+            Button("Remove", role: .destructive, action: onDelete)
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("This removes “\(title)” from this session.") }
+    }
+}
 
 struct MIDIMappingsContent: View {
     @EnvironmentObject var midiEngine: MacMIDIEngine
-    @State private var selectedMapping: MIDICCMapping?
-
-    private var hasMappings: Bool {
-        !midiEngine.controlBindings.isEmpty || !midiEngine.midiMappings.isEmpty
-    }
+    @EnvironmentObject var sessionStore: MacSessionStore
+    @State private var clearing = false
+    private var count: Int { midiEngine.controlBindings.count + midiEngine.midiMappings.count }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            // Header
-            HStack {
-                if midiEngine.learningTarget != nil {
-                    HStack(spacing: 4) {
-                        ProgressView()
-                            .scaleEffect(0.7)
-                        Text("Learning...")
-                            .foregroundColor(.orange)
-                        Button("Cancel") {
-                            midiEngine.cancelMIDILearn()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-
-                Spacer()
-
-                Button("Clear All") {
-                    clearAllMappings()
-                }
-                .disabled(!hasMappings)
+        if let target = midiEngine.learningTarget {
+            SettingsSection("Listening for a controller") {
+                Text(target.displayName)
+                Button("Cancel", action: midiEngine.cancelMIDILearn)
             }
-
-            // Mappings list
-            if !hasMappings {
-                VStack(spacing: 16) {
-                    Image(systemName: "slider.horizontal.below.rectangle")
-                        .font(.system(size: 48))
-                        .foregroundColor(.secondary)
-                    Text("No MIDI Mappings")
-                        .font(.headline)
-                    Text("Use CTRL beside an effect to map a fader, note, bypass, or plugin window. Mixer controls still support right-click MIDI Learn.")
-                        .font(.callout)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 40)
+        }
+        SettingsSection("Mixer and effects") {
+            if count == 0 && !midiEngine.isAvailable {
+                SettingsHint("MIDI is unavailable. Open MIDI settings to check the connection.")
+            } else if count == 0 {
+                SettingsHint("No mappings yet. Right-click a mixer fader or mute button and choose MIDI Learn. To control an effect, click MIDI below its name in the channel settings.")
             } else {
-                LazyVStack(spacing: 8) {
-                    ForEach(midiEngine.controlBindings) { binding in
-                        ControlBindingRow(binding: binding) {
-                            midiEngine.removeControlBinding(id: binding.id)
-                        }
+                ForEach(midiEngine.controlBindings) { binding in
+                    let actions = binding.actions.count == 1 ? "1 action" : "\(binding.actions.count) actions"
+                    MappingLine(icon: "slider.horizontal.3", title: binding.name,
+                                detail: "\(binding.input.displayName) · \(binding.behavior.displayName) · \(actions)") {
+                        midiEngine.removeControlBinding(id: binding.id)
                     }
-                    ForEach(midiEngine.midiMappings) { mapping in
-                        MappingRow(mapping: mapping) {
-                            midiEngine.removeMapping(mapping)
-                        }
+                    Divider()
+                }
+                ForEach(midiEngine.midiMappings) { mapping in
+                    let ch = mapping.channel.map { "Channel \($0)" } ?? "Any channel"
+                    MappingLine(icon: icon(mapping.target), title: mapping.displayName,
+                                detail: "CC \(mapping.cc) · \(ch) · \(mapping.sourceName ?? "Any source")") {
+                        midiEngine.removeMapping(mapping)
                     }
+                    Divider()
+                }
+                HStack {
+                    SettingsHint(count == 1 ? "1 mapping in this session" : "\(count) mappings in this session")
+                    Button("Clear all…", role: .destructive) { clearing = true }
                 }
             }
-
-            Spacer()
-
-            // Footer
-            HStack {
-                Image(systemName: "info.circle")
-                    .foregroundColor(.secondary)
-                Text("Mappings are saved with your session.")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                Spacer()
-                Text("\(midiEngine.midiMappings.count + midiEngine.controlBindings.count) mapping(s)")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
         }
+        .alert("Clear all MIDI mappings?", isPresented: $clearing) {
+            Button("Clear all", role: .destructive) {
+                midiEngine.midiMappings.removeAll()
+                midiEngine.controlBindings.removeAll()
+                sessionStore.clearMIDIMappings()
+                sessionStore.clearControlBindings()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("This removes all mixer and effect mappings from this session.") }
     }
 
-    private func clearAllMappings() {
-        let alert = NSAlert()
-        alert.messageText = "Clear All MIDI Mappings?"
-        alert.informativeText = "This will remove all \(midiEngine.midiMappings.count + midiEngine.controlBindings.count) MIDI mappings."
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Clear All")
-        alert.addButton(withTitle: "Cancel")
-
-        if alert.runModal() == .alertFirstButtonReturn {
-            midiEngine.midiMappings.removeAll()
-            midiEngine.controlBindings.removeAll()
-            MacSessionStore.shared.clearMIDIMappings()
-            MacSessionStore.shared.clearControlBindings()
+    private func icon(_ target: MIDIMappingTarget) -> String {
+        switch target {
+        case .channelVolume: "speaker.wave.2"
+        case .channelPan: "arrow.left.arrow.right"
+        case .channelMute: "speaker.slash"
+        case .masterVolume: "speaker.wave.3"
+        case .pluginParameter: "dial.min"
         }
     }
 }
-
-private struct ControlBindingRow: View {
-    let binding: ControlBinding
-    let onDelete: () -> Void
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: binding.actions.count > 1 ? "square.stack.3d.up" : "slider.horizontal.3")
-                .frame(width: 32)
-                .foregroundStyle(.orange)
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(binding.name)
-                Text("\(binding.input.displayName) · \(binding.behavior.displayName) · \(binding.actions.count) action\(binding.actions.count == 1 ? "" : "s")")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            Button("Delete", systemImage: "trash", action: onDelete)
-                .labelStyle(.iconOnly)
-                .buttonStyle(.borderless)
-        }
-        .padding(10)
-        .background(.quaternary.opacity(0.4), in: .rect(cornerRadius: 6))
-    }
-}
-
-// MARK: - Mapping Row
-
-struct MappingRow: View {
-    let mapping: MIDICCMapping
-    let onDelete: () -> Void
-
-    var body: some View {
-        HStack(spacing: 12) {
-            // Target icon
-            targetIcon
-                .frame(width: 32)
-
-            // Info
-            VStack(alignment: .leading, spacing: 2) {
-                Text(mapping.displayName)
-                    .font(.body)
-
-                HStack(spacing: 8) {
-                    Text("CC \(mapping.cc)")
-                        .font(.caption)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(Color.blue.opacity(0.2))
-                        .cornerRadius(4)
-
-                    if let ch = mapping.channel {
-                        Text("Ch \(ch)")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    } else {
-                        Text("Any Ch")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-
-                    if let source = mapping.sourceName {
-                        Text(source)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                }
-            }
-
-            Spacer()
-
-            Button(action: onDelete) {
-                Image(systemName: "trash")
-                    .foregroundColor(.secondary)
-            }
-            .buttonStyle(.borderless)
-        }
-        .padding(10)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .cornerRadius(8)
-    }
-
-    @ViewBuilder
-    private var targetIcon: some View {
-        switch mapping.target {
-        case .channelVolume:
-            Image(systemName: "speaker.wave.2")
-                .foregroundColor(.green)
-        case .channelPan:
-            Image(systemName: "arrow.left.arrow.right")
-                .foregroundColor(.blue)
-        case .channelMute:
-            Image(systemName: "speaker.slash")
-                .foregroundColor(.red)
-        case .masterVolume:
-            Image(systemName: "speaker.wave.3")
-                .foregroundColor(.purple)
-        case .pluginParameter:
-            Image(systemName: "dial.min")
-                .foregroundColor(.orange)
-        }
-    }
-}
-
-// MARK: - Preset Trigger Mappings Content
 
 struct PresetTriggerMappingsContent: View {
     @EnvironmentObject var midiEngine: MacMIDIEngine
-    @ObservedObject private var sessionStore = MacSessionStore.shared
-    @State private var selectedMapping: PresetTriggerMapping?
+    @EnvironmentObject var sessionStore: MacSessionStore
+    @State private var clearing = false
+    @State private var learning: PresetTriggerLearnTarget?
+    private var presets: [MacPreset] { sessionStore.currentSession.presets }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            // Header
-            HStack {
-                if let target = midiEngine.presetTriggerLearnTarget {
-                    HStack(spacing: 4) {
-                        ProgressView()
-                            .scaleEffect(0.7)
-                        Text("Learning '\(target.presetName)'...")
-                            .foregroundColor(.orange)
-                        Button("Cancel") {
-                            midiEngine.cancelPresetTriggerLearn()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-
-                Spacer()
-
-                Button("Clear All") {
-                    clearAllMappings()
-                }
-                .disabled(midiEngine.presetTriggerMappings.isEmpty)
-            }
-
-            // Mappings list
-            if midiEngine.presetTriggerMappings.isEmpty {
-                VStack(spacing: 16) {
-                    Image(systemName: "bolt.circle")
-                        .font(.system(size: 48))
-                        .foregroundColor(.secondary)
-                    Text("No Preset Triggers")
-                        .font(.headline)
-                    Text("MIDI Learn a preset to trigger it with a Program Change, Control Change, or Note.")
-                        .font(.callout)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
-
-                    Divider()
-                        .padding(.vertical, 8)
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("How to add a trigger:")
-                            .font(.callout)
-                            .fontWeight(.medium)
-                        Text("1. Right-click a preset in the Preset Grid")
-                        Text("2. Select \"Learn MIDI Trigger\"")
-                        Text("3. Send a MIDI message (PC, CC, or Note)")
-                    }
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 40)
+        SettingsSection("Learn a preset trigger") {
+            if !midiEngine.isAvailable {
+                SettingsHint("MIDI is unavailable. Open MIDI settings to check the connection.")
+            } else if let target = midiEngine.presetTriggerLearnTarget {
+                Text("Listening for “\(target.presetName)”").fontWeight(.medium)
+                Button("Stop listening") { midiEngine.cancelPresetTriggerLearn() }
+            } else if presets.isEmpty {
+                SettingsHint("No presets in this session. For a song section, open Songs, expand the song and choose MIDI Learn on the section.")
             } else {
-                LazyVStack(spacing: 8) {
-                    ForEach(midiEngine.presetTriggerMappings) { mapping in
-                        PresetTriggerRow(mapping: mapping) {
-                            midiEngine.removePresetTriggerMapping(mapping)
+                SettingsHint("Select a preset, then play a note or send Program Change or Control Change (64 or higher).")
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 128))], spacing: 8) {
+                    ForEach(Array(presets.enumerated()), id: \.element.id) { index, preset in
+                        Button {
+                            midiEngine.startPresetTriggerLearn(forPresetIndex: index, presetName: preset.name)
+                            learning = midiEngine.presetTriggerLearnTarget
+                        } label: {
+                            Text(preset.name).lineLimit(1).frame(maxWidth: .infinity)
                         }
+                        .help("Learn a trigger for \(preset.name)")
                     }
                 }
             }
-
-            Spacer()
-
-            // Quick Learn section
-            if !sessionStore.currentSession.presets.isEmpty {
-                GroupBox {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Quick Learn")
-                            .font(.headline)
-
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(Array(sessionStore.currentSession.presets.enumerated()), id: \.element.id) { index, preset in
-                                    Button(action: {
-                                        midiEngine.startPresetTriggerLearn(forPresetIndex: index, presetName: preset.name)
-                                    }) {
-                                        Text(preset.name)
-                                            .font(.caption)
-                                            .lineLimit(1)
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .disabled(midiEngine.presetTriggerLearnTarget != nil)
-                                }
-                            }
-                        }
+        }
+        .onChange(of: midiEngine.presetTriggerLearnTarget) { _, value in
+            if value != learning { learning = nil }
+        }
+        .onDisappear {
+            if let learning, midiEngine.presetTriggerLearnTarget == learning { midiEngine.cancelPresetTriggerLearn() }
+        }
+        SettingsSection("Saved triggers") {
+            if midiEngine.presetTriggerMappings.isEmpty {
+                SettingsHint("No preset triggers in this session.")
+            } else {
+                ForEach(midiEngine.presetTriggerMappings) { mapping in
+                    MappingLine(icon: mapping.triggerType == .programChange ? "number.circle" : mapping.triggerType.icon,
+                                title: mapping.displayName, detail: "\(mapping.triggerDescription) · \(mapping.sourceName ?? "Any source") · Preset \(mapping.presetIndex + 1)") {
+                        midiEngine.removePresetTriggerMapping(mapping)
                     }
-                    .padding(4)
+                    Divider()
+                }
+                HStack {
+                    let count = midiEngine.presetTriggerMappings.count
+                    SettingsHint(count == 1 ? "1 preset trigger" : "\(count) preset triggers")
+                    Button("Clear all…", role: .destructive) { clearing = true }
                 }
             }
-
-            // Footer
-            HStack {
-                Image(systemName: "info.circle")
-                    .foregroundColor(.secondary)
-                Text("Triggers work with PC, CC (value ≥64), or Note On. Saved with session.")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                Spacer()
-                Text("\(midiEngine.presetTriggerMappings.count) trigger(s)")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+        }
+        .alert("Clear all preset triggers?", isPresented: $clearing) {
+            Button("Clear all", role: .destructive) {
+                midiEngine.presetTriggerMappings.removeAll()
+                sessionStore.clearPresetTriggerMappings()
             }
-        }
-    }
-
-    private func clearAllMappings() {
-        let alert = NSAlert()
-        alert.messageText = "Clear All Preset Triggers?"
-        alert.informativeText = "This will remove all \(midiEngine.presetTriggerMappings.count) preset trigger mappings."
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: "Clear All")
-        alert.addButton(withTitle: "Cancel")
-
-        if alert.runModal() == .alertFirstButtonReturn {
-            midiEngine.presetTriggerMappings.removeAll()
-            MacSessionStore.shared.clearPresetTriggerMappings()
-        }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("This removes every preset trigger in this session.") }
     }
 }
-
-// MARK: - Preset Trigger Row
-
-struct PresetTriggerRow: View {
-    let mapping: PresetTriggerMapping
-    let onDelete: () -> Void
-
-    var body: some View {
-        HStack(spacing: 12) {
-            // Trigger type icon
-            Image(systemName: triggerTypeIcon)
-                .foregroundColor(triggerTypeColor)
-                .frame(width: 32)
-
-            // Info
-            VStack(alignment: .leading, spacing: 2) {
-                Text(mapping.displayName)
-                    .font(.body)
-
-                HStack(spacing: 8) {
-                    Text(mapping.triggerDescription)
-                        .font(.caption)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(triggerTypeColor.opacity(0.2))
-                        .cornerRadius(4)
-
-                    if let source = mapping.sourceName {
-                        Text(source)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    } else {
-                        Text("Any Source")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                }
-            }
-
-            Spacer()
-
-            Text("→ Preset \(mapping.presetIndex + 1)")
-                .font(.caption)
-                .foregroundColor(.secondary)
-
-            Button(action: onDelete) {
-                Image(systemName: "trash")
-                    .foregroundColor(.secondary)
-            }
-            .buttonStyle(.borderless)
-        }
-        .padding(10)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .cornerRadius(8)
-    }
-
-    private var triggerTypeIcon: String {
-        switch mapping.triggerType {
-        case .programChange:
-            return "number.circle"
-        case .controlChange:
-            return "dial.min"
-        case .noteOn:
-            return "pianokeys"
-        }
-    }
-
-    private var triggerTypeColor: Color {
-        switch mapping.triggerType {
-        case .programChange:
-            return .purple
-        case .controlChange:
-            return .blue
-        case .noteOn:
-            return .green
-        }
-    }
-}
-
-// MARK: - Appearance Settings Content
 
 struct AppearanceSettingsContent: View {
-    @ObservedObject private var themeProvider = ThemeProvider.shared
+    @ObservedObject var themeProvider: ThemeProvider
+    private var colors: ThemeColors { themeProvider.colors }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 24) {
-            GroupBox {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Visual Style")
-                        .font(.headline)
-
-                    HStack(spacing: 12) {
-                        Image(systemName: "keyboard")
-                            .font(.title)
-                            .foregroundColor(TEColors.orange)
-                        VStack(alignment: .leading) {
-                            Text("Keyframe Theme")
-                                .font(.body.bold())
-                            Text("Teenage Engineering-inspired brutalist design with orange accents and sharp corners.")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    .padding(.vertical, 8)
-                }
-                .padding(4)
+        SettingsSection("Mac appearance") {
+            HStack(spacing: 12) {
+                option(dark: false)
+                option(dark: true)
             }
-
-            // Dark Mode Toggle
-            GroupBox {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("Appearance")
-                        .font(.headline)
-
-                    Toggle(isOn: $themeProvider.isDarkMode) {
-                        HStack(spacing: 8) {
-                            Image(systemName: themeProvider.isDarkMode ? "moon.fill" : "sun.max.fill")
-                                .foregroundColor(themeProvider.isDarkMode ? .purple : .orange)
-                            Text(themeProvider.isDarkMode ? "Dark Mode" : "Light Mode")
-                        }
-                    }
-                    .toggleStyle(.switch)
-
-                    Text(themeProvider.isDarkMode
-                         ? "Dark theme with muted backgrounds for low-light environments."
-                         : "Light cream theme for bright environments.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
-                .padding(4)
-            }
-
-            Spacer()
+            SettingsHint("Keyframe applies this choice to all windows and remembers it when you reopen the app.")
         }
+        ThemePicker(colors: colors, previewDark: themeProvider.isDarkMode)
+    }
+
+    private func option(dark: Bool) -> some View {
+        let palette = ThemeColors(isDarkMode: dark)
+        let selected = themeProvider.isDarkMode == dark
+        return Button {
+            themeProvider.isDarkMode = dark
+        } label: {
+            VStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    ForEach([0.68, 0.4, 0.8], id: \.self) { level in
+                        ZStack(alignment: .top) {
+                            Capsule().fill(palette.rail).frame(width: 5, height: 54)
+                            FaderCap(colors: palette)
+                                .frame(width: 22, height: 10)
+                                .offset(y: 44 * (1 - level))
+                        }
+                        .padding(8)
+                        .background(palette.sectionBackground, in: RoundedRectangle(cornerRadius: ThemeStyle.radius(6)))
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 12)
+                .background(palette.windowBackground, in: RoundedRectangle(cornerRadius: ThemeStyle.radius(8)))
+                HStack {
+                    Text(dark ? "Dark" : "Light").fontWeight(.medium)
+                    Spacer()
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(selected ? colors.accentInk : colors.secondaryText)
+                }
+            }
+            .padding(10)
+            .contentShape(Rectangle())
+            .overlay {
+                RoundedRectangle(cornerRadius: ThemeStyle.radius(12)).strokeBorder(selected ? colors.accentInk : colors.border, lineWidth: selected ? 2 : colors.borderWidth)
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(dark ? "Dark" : "Light")
+        .accessibilityIdentifier(dark ? "appearance.Dark" : "appearance.Light")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
-
-// MARK: - Legacy View Aliases (for compatibility)
-
-typealias MIDISettingsView = MIDISettingsContent
-typealias AudioSettingsView = AudioSettingsContent
-typealias NetworkSettingsView = NetworkSettingsContent
-typealias MIDIMappingsView = MIDIMappingsContent
-typealias PresetTriggerMappingsView = PresetTriggerMappingsContent
-typealias MappingRowView = MappingRow
-typealias PresetTriggerMappingRowView = PresetTriggerRow

@@ -1,7 +1,6 @@
 import AVFoundation
 import AudioToolbox
 import QuartzCore
-import Synchronization
 
 struct AudioRoutePort: Identifiable, Equatable {
     let id: String
@@ -55,9 +54,19 @@ final class AudioEngine {
 
     // MARK: - Singleton
 
+    #if DEBUG && targetEnvironment(simulator)
+    static let shared = Walkthrough.enabled ? Walkthrough.audioEngine() : AudioEngine()
+    #else
     static let shared = AudioEngine()
+    #endif
 
     // MARK: - Observable Properties
+
+    /// An activated output is prepared before restoring the first session.
+    private(set) var isPreparedForPlay = false
+    @ObservationIgnored private var preparingForPlay = false
+    @ObservationIgnored private var wantsToEnterPlay = false
+    @ObservationIgnored private var initialActivation = false
 
     /// What the engine is actually doing. `shouldBePlaying` is what the performer asked for.
     private(set) var status: EngineStatus = .stopped
@@ -66,7 +75,7 @@ final class AudioEngine {
     /// True from `start()` until `stop()`. Recovery only ever restarts audio while this is true.
     private(set) var shouldBePlaying = false
 
-    private(set) var cpuUsage: Float = 0.0      // DSP load (0-100%)
+    private(set) var cpuUsage: Float = 0.0      // App CPU, capped at the capacity of one core
     private(set) var peakLevel: Float = -60.0
     private(set) var isRestoringPlugins = false
     private(set) var restorationProgress: String = ""
@@ -78,6 +87,12 @@ final class AudioEngine {
     private(set) var availableOutputPairs: [AudioOutputPair] = [
         AudioOutputPair(id: 0, name: "MAIN 1/2", isAvailable: true)
     ]
+
+    // A denied microphone should never prevent the rest of a set from playing.
+    // A manual graph starts with permission to use its own test signal.
+    private(set) var inputPermission: AVAudioApplication.recordPermission = .granted
+    @ObservationIgnored private var requestingInput = false
+    @ObservationIgnored private var deferredInputUID: String?
 
     private var isFeedbackRoute = false
     /// True while audio channels are kept silent because they would feed back.
@@ -140,7 +155,7 @@ final class AudioEngine {
 
     private var meteringTimer: Timer?
     private var cpuTimer: Timer?
-    @ObservationIgnored private let pendingPeakLevel = Atomic<UInt32>((-60 as Float).bitPattern)  // Written by audio thread
+    @ObservationIgnored private let meter = SignalMeter()
     
     // MARK: - Initialization
     
@@ -158,11 +173,37 @@ final class AudioEngine {
         self.pluginLoadTimeout = pluginLoadTimeout
         self.pluginLoader = pluginLoader
 
-        setupAudioSession(allowsInput: false)
-        setupAudioGraph()
         if usesAudioSession {
-            setupNotifications()
+            inputPermission = AVAudioApplication.shared.recordPermission
+        } else {
+            setupAudioGraph()
+            isPreparedForPlay = true
         }
+        #if DEBUG && targetEnvironment(simulator)
+        if !usesAudioSession && Walkthrough.scenario == "slow-start" {
+            isPreparedForPlay = false
+            Walkthrough.onSignal("output-ready") { [weak self] in
+                self?.finishPreparingForPlay(activated: false)
+            }
+        }
+        // Exercise the recovery UI on a stopped manual graph. Real hardware
+        // notifications and automatic reconnection still require the device.
+        if !usesAudioSession && Walkthrough.scenario == "routes" {
+            Walkthrough.onSignal("no-mic") { [weak self] in self?.inputPermissionChanged(.denied) }
+            Walkthrough.onSignal("allow-mic") { [weak self] in self?.inputPermissionChanged(.granted) }
+            Walkthrough.onSignal("interrupt") { [weak self] in
+                self?.handleInterruption(Notification(name: AVAudioSession.interruptionNotification, userInfo: [
+                    AVAudioSessionInterruptionTypeKey: AVAudioSession.InterruptionType.began.rawValue
+                ]))
+            }
+            Walkthrough.onSignal("unplug") { [weak self] in
+                self?.pauseEngine(.outputLost("Stage interface"))
+            }
+            Walkthrough.onSignal("failed") { [weak self] in
+                self?.pauseEngine(.failed("No audio output available"))
+            }
+        }
+        #endif
     }
     
     deinit {
@@ -172,33 +213,89 @@ final class AudioEngine {
     
     // MARK: - Audio Session Setup
     
+    /// The first activation may wait on an interface. Keep the home screen
+    /// responsive, and share the same request if the player goes back and
+    /// opens Play again. Completing this step never starts playback on its own.
+    func prepareForPlay() {
+        guard !isPreparedForPlay else { return }
+        wantsToEnterPlay = true
+        guard !preparingForPlay else { return }
+        preparingForPlay = true
+        guard usesAudioSession else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let activated: Bool
+            do {
+                activated = try await Task.detached(priority: .userInitiated) {
+                    try Self.configureSession(allowsInput: false)
+                    let session = AVAudioSession.sharedInstance()
+                    #if compiler(>=6.4)
+                    if #available(iOS 27, *) {
+                        return try await session.activate(options: [])
+                    }
+                    #endif
+                    try session.setActive(true, options: .notifyOthersOnDeactivation)
+                    return true
+                }.value
+            } catch {
+                // The normal graph start can retry. Keep session editing available.
+                print("AudioEngine: Initial audio activation failed: \(error)")
+                activated = false
+            }
+            finishPreparingForPlay(activated: activated)
+        }
+    }
+
+    func cancelPreparingForPlay() {
+        wantsToEnterPlay = false
+    }
+
+    private func finishPreparingForPlay(activated: Bool) {
+        guard preparingForPlay else { return }
+        guard wantsToEnterPlay else {
+            // Back was tapped while the driver was starting. Give the audio
+            // session back to other apps before accepting another request.
+            guard activated else { preparingForPlay = false; return }
+            Task {
+                await Task.detached(priority: .userInitiated) {
+                    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                }.value
+                preparingForPlay = false
+                if wantsToEnterPlay { prepareForPlay() }
+            }
+            return
+        }
+
+        if usesAudioSession {
+            initialActivation = activated
+            refreshAudioRouteInfo()
+            setupAudioGraph()
+            setupNotifications()
+        }
+        preparingForPlay = false
+        isPreparedForPlay = true
+    }
+
+    nonisolated private static func configureSession(allowsInput: Bool) throws {
+        let session = AVAudioSession.sharedInstance()
+        if allowsInput {
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+        } else {
+            try session.setCategory(.playback, mode: .default, options: [])
+        }
+        // The interface negotiates its own sample rate.
+        try session.setPreferredIOBufferDuration(0.010)
+    }
+
     private func setupAudioSession(allowsInput: Bool) {
         guard usesAudioSession else {
             audioInputEnabled = allowsInput
             return
         }
+        initialActivation = false
         let session = AVAudioSession.sharedInstance()
-
         do {
-
-            if allowsInput {
-                // iOS requires the playAndRecord category for live hardware input.
-                // This is monitoring/processing, not a recording workflow.
-                try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
-            } else {
-                // Configure for background audio playback
-                // Using .playback category without .mixWithOthers ensures iOS keeps
-                // the app running in background as the primary audio source
-                try session.setCategory(.playback, mode: .default, options: [])
-            }
-
-            // Use 10ms buffer - iPhone 16 Pro Max can handle this easily
-            // Provides good latency while leaving headroom for AUv3 plugins
-            try session.setPreferredIOBufferDuration(0.010)
-
-            // Don't force sample rate - let iOS negotiate with connected hardware
-            // (e.g., Zoom AMS-22 supports 44.1/48/88.2/96 kHz via USB Audio Class 2.0)
-
+            try Self.configureSession(allowsInput: allowsInput)
             try session.setActive(true, options: .notifyOthersOnDeactivation)
             audioInputEnabled = allowsInput
 
@@ -213,11 +310,44 @@ final class AudioEngine {
         }
     }
 
-    func setAudioInputEnabled(_ enabled: Bool) {
+    /// Only an actual live channel can ask for input. Until iOS grants access,
+    /// stay in playback mode and leave the channel's mix and effects editable.
+    private func canUseInput() -> Bool {
+        if usesAudioSession, inputPermission == .undetermined, !requestingInput {
+            requestingInput = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { requestingInput = false }
+                guard channelStrips.contains(where: { $0.kind == .audioInput }) else { return }
+                _ = await AVAudioApplication.requestRecordPermission()
+                refreshInputPermission()
+            }
+        }
+        return inputPermission == .granted
+    }
+
+    private func refreshInputPermission() {
+        guard usesAudioSession else { return }
+        inputPermissionChanged(AVAudioApplication.shared.recordPermission)
+    }
+
+    func inputPermissionChanged(_ permission: AVAudioApplication.recordPermission) {
+        guard inputPermission != permission else { return }
+        inputPermission = permission
+        // A permission sheet can outlive a session or its last input.
+        guard channelStrips.contains(where: { $0.kind == .audioInput }) else { return }
+        setAudioInputEnabled(true)
+    }
+
+    func setAudioInputEnabled(_ requested: Bool) {
+        if !requested { deferredInputUID = nil }
+        let enabled = requested && canUseInput()
         guard enabled != audioInputEnabled else { return }
 
         withEngineStopped {
             setupAudioSession(allowsInput: enabled)
+            // On approval, select the saved port before the first input frame.
+            if enabled, let deferredInputUID { selectAudioInput(portUID: deferredInputUID) }
         }
 
         // The new route can take a moment to report its real format
@@ -265,30 +395,27 @@ final class AudioEngine {
 
     func setPreferredAudioInput(portUID: String?) {
         guard usesAudioSession else { return }
-        let session = AVAudioSession.sharedInstance()
-
-        let selectInput = {
-            do {
-                if let portUID,
-                   let input = session.availableInputs?.first(where: { $0.uid == portUID }) {
-                    try session.setPreferredInput(input)
-                } else {
-                    try session.setPreferredInput(nil)
-                }
-                self.refreshAudioRouteInfo()
-            } catch {
-                print("AudioEngine: Failed to set preferred input: \(error)")
-            }
-        }
-
+        deferredInputUID = portUID
+        guard inputPermission == .granted else { return }
         if audioInputEnabled {
-            withEngineStopped(selectInput)
+            withEngineStopped { selectAudioInput(portUID: portUID) }
             scheduleReconcile(after: 0.2)
         } else {
-            selectInput()
+            selectAudioInput(portUID: portUID)
         }
     }
-    
+
+    private func selectAudioInput(portUID: String?) {
+        let session = AVAudioSession.sharedInstance()
+        let input = session.availableInputs?.first { $0.uid == portUID }
+        do {
+            try session.setPreferredInput(input)
+            refreshAudioRouteInfo()
+        } catch {
+            print("AudioEngine: Failed to set preferred input: \(error)")
+        }
+    }
+
     // MARK: - Audio Graph Setup
     
     /// Inaudible noise source that keeps the audio pipeline active during silence.
@@ -323,8 +450,8 @@ final class AudioEngine {
         masterMixer.removeTap(onBus: 0)
         engine.connect(masterMixer, to: engine.outputNode, format: outputFormat)
         // Enable metering on master mixer (smaller buffer for lower latency)
-        masterMixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
-            self?.processMeterData(buffer: buffer)
+        masterMixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { [meter] buffer, _ in
+            meter.observe(buffer)
         }
         connectKeepAliveSource(sampleRate: outputFormat.sampleRate)
         clock.setSampleRate(outputFormat.sampleRate)
@@ -415,7 +542,7 @@ final class AudioEngine {
     /// rewiring the input node during rendering can crash AVAudioEngine.
     private func rebuildInputFanOut() {
         let mixers = channelStrips.compactMap(\.inputMixer)
-        guard !mixers.isEmpty else {
+        guard inputPermission == .granted, !mixers.isEmpty else {
             if connectedInputFormat != nil {
                 engine.disconnectNodeOutput(engine.inputNode)
                 connectedInputFormat = nil
@@ -507,6 +634,7 @@ final class AudioEngine {
         switch type {
         case .began:
             print("AudioEngine: Interruption began")
+            initialActivation = false
             isInterrupted = true
             if isRunning || status == .restarting {
                 pauseEngine(.interrupted)
@@ -594,7 +722,7 @@ final class AudioEngine {
             lostOutput = nil
         }
 
-        let inputFormatChanged = channelStrips.contains { $0.kind == .audioInput }
+        let inputFormatChanged = inputPermission == .granted && channelStrips.contains { $0.kind == .audioInput }
             && engine.inputNode.inputFormat(forBus: 0) != connectedInputFormat
         guard !engine.isRunning || !isRunning || inputFormatChanged
                 || engine.hardwareOutputFormat != connectedOutputFormat else { return }
@@ -607,6 +735,7 @@ final class AudioEngine {
 
     /// The app is in front again. An interruption is not guaranteed to report its end.
     func recoverIfNeeded() {
+        refreshInputPermission()
         guard shouldBePlaying, !isRunning else { return }
         isInterrupted = false
         scheduleReconcile(after: 0)
@@ -633,19 +762,21 @@ final class AudioEngine {
 
     /// Waits while plugins are restoring, because the restore starts the engine when it ends.
     @discardableResult
-    private func startEngine() -> Bool {
+    private func startEngine(resumingEdit: Bool = false) -> Bool {
         guard !isRestoringPlugins else { return false }
         guard !isRunning || !engine.isRunning else { return true }
 
+        let needsActivation = !initialActivation && !resumingEdit
+        initialActivation = false
         do {
-            try startGraph()
+            try startGraph(activateSession: needsActivation)
         } catch {
             print("AudioEngine: Failed to start: \(error)")
             print("AudioEngine: Retrying start after graph reset")
             engine.reset()
             connectedOutputFormat = nil
             do {
-                try startGraph()
+                try startGraph(activateSession: true)
             } catch {
                 print("AudioEngine: Retry failed: \(error)")
                 status = .failed(error.localizedDescription)
@@ -660,10 +791,11 @@ final class AudioEngine {
         return true
     }
 
-    private func startGraph() throws {
-        // Ensure audio session is active for background audio
+    private func startGraph(activateSession: Bool) throws {
         if usesAudioSession {
-            try AVAudioSession.sharedInstance().setActive(true, options: .notifyOthersOnDeactivation)
+            if activateSession {
+                try AVAudioSession.sharedInstance().setActive(true, options: .notifyOthersOnDeactivation)
+            }
             // Activating can change the route, and the input must be silent before it is heard
             refreshAudioRouteInfo()
         }
@@ -690,7 +822,9 @@ final class AudioEngine {
         if wasRunning { pauseEngine() }
         change()
         if wasRunning && !stopIfOutputWasLost(deviceRemoved: false) {
-            startEngine()
+            // A synchronous edit only stops the graph. The session is still
+            // active. A failed start will retry with an explicit activation.
+            startEngine(resumingEdit: true)
         }
     }
     
@@ -705,7 +839,7 @@ final class AudioEngine {
         // hardware input node while rendering can crash AVAudioEngine.
         var channel: ChannelStrip?
         withEngineStopped {
-            setupAudioSession(allowsInput: true)
+            if canUseInput() { setupAudioSession(allowsInput: true) }
             channel = makeChannel(id: UUID(), kind: kind)
             rebuildInputFanOut()
         }
@@ -756,6 +890,7 @@ final class AudioEngine {
 
     /// Remove all channels (for session reset)
     func removeAllChannels() {
+        deferredInputUID = nil
         withEngineStopped {
             for channel in channelStrips {
                 channel.cleanup()
@@ -890,7 +1025,7 @@ final class AudioEngine {
                 guard let self = self else { return }
 
                 // Update master level (with slower decay for 50ms interval)
-                let pending = Float(bitPattern: self.pendingPeakLevel.load(ordering: .relaxed))
+                let pending = self.meter.takeDecibels()
                 self.peakLevel = max(pending, self.peakLevel - 1.0)
 
                 // Update all channel strip meters
@@ -903,7 +1038,7 @@ final class AudioEngine {
         // Separate slower timer for CPU load (expensive to compute)
         cpuTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.updateDSPLoad()
+                self?.updateCPUUsage()
             }
         }
     }
@@ -913,36 +1048,12 @@ final class AudioEngine {
         meteringTimer = nil
         cpuTimer?.invalidate()
         cpuTimer = nil
-    }
-    
-    nonisolated private func processMeterData(buffer: AVAudioPCMBuffer) {
-        guard let channelData = buffer.floatChannelData else { return }
-
-        let channelCount = Int(buffer.format.channelCount)
-        let frameCount = Int(buffer.frameLength)
-
-        var maxSample: Float = 0
-
-        // Use stride for better performance with large buffers
-        let stride = max(1, frameCount / 64)  // Sample ~64 points per buffer
-
-        for channel in 0..<channelCount {
-            var frame = 0
-            while frame < frameCount {
-                let sample = abs(channelData[channel][frame])
-                if sample > maxSample {
-                    maxSample = sample
-                }
-                frame += stride
-            }
-        }
-
-        // Convert to dB and store for timer to read (no main thread dispatch!)
-        let db = maxSample > 0 ? 20 * log10(maxSample) : -60
-        pendingPeakLevel.store(db.bitPattern, ordering: .relaxed)
+        _ = meter.takeDecibels()
+        peakLevel = SignalMeter.floor
+        channelStrips.forEach { $0.resetMeter() }
     }
 
-    private func updateDSPLoad() {
+    private func updateCPUUsage() {
         // Get actual CPU usage for this process (reflects audio rendering work)
         let load = getProcessCPUUsage()
 

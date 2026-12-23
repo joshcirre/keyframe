@@ -37,13 +37,20 @@ final class MacSync {
 
     private init(store: SessionStore) {
         self.store = store
-        let directory = URL.applicationSupportDirectory.appending(path: "MacSync", directoryHint: .isDirectory)
+        var base = URL.applicationSupportDirectory
+        #if DEBUG && targetEnvironment(simulator)
+        if Walkthrough.enabled {
+            base = Walkthrough.directory
+            isCloudOn = false
+        }
+        #endif
+        let directory = base.appending(path: "MacSync", directoryHint: .isDirectory)
         receiver = SetlistReceiver(directory: directory, store: store)
         pairings = PairingStore(file: directory.appending(path: "Pairings.json"))
 
         let key = "macSyncDeviceID"
-        deviceID = UserDefaults.standard.string(forKey: key).flatMap(UUID.init) ?? UUID()
-        UserDefaults.standard.set(deviceID.uuidString, forKey: key)
+        deviceID = KeyframeApp.preferences.string(forKey: key).flatMap(UUID.init) ?? UUID()
+        KeyframeApp.preferences.set(deviceID.uuidString, forKey: key)
 
         host = NearbyHost(deviceID: deviceID, deviceName: UIDevice.current.name, pairings: pairings) { [weak self] package in
             guard let self else { throw CancellationError() }
@@ -58,8 +65,33 @@ final class MacSync {
             self.offer = PairingOffer(code: code.text, expires: offer.expires, isReplacement: true)
         }
         host.onProblem = { [weak self] in self?.problem = "Nearby: \($0)" }
+        #if DEBUG && targetEnvironment(simulator)
+        if Walkthrough.scenario == "paired" {
+            do { try Walkthrough.pairedComputers(in: directory) }
+            catch { problem = error.localizedDescription }
+        }
+        #endif
         loadPairings()
 
+        #if DEBUG && targetEnvironment(simulator)
+        let receive = { [weak self] in
+            guard let self else { return }
+            Task {
+                do { try await Walkthrough.receiveSetlist(in: self.receiver) }
+                catch { self.problem = error.localizedDescription }
+            }
+        }
+        if Walkthrough.scenario == "delivery" { Walkthrough.onSignal("deliver", action: receive) }
+        if Walkthrough.scenario == "sync" { receive() }
+        if Walkthrough.scenario == "mac-show" {
+            Task {
+                do {
+                    try Walkthrough.stageMacPackage()
+                    await syncWithCloud()
+                } catch { self.problem = error.localizedDescription }
+            }
+        }
+        #endif
         NotificationCenter.default.addObserver(
             forName: AVAudioUnitComponentManager.registrationsChangedNotification, object: nil, queue: .main
         ) { [weak self] _ in
@@ -86,6 +118,9 @@ final class MacSync {
 
     /// Syncs with iCloud, unless that was just done.
     func refresh() {
+        #if DEBUG && targetEnvironment(simulator)
+        if Walkthrough.enabled { return }
+        #endif
         guard !isRefreshing, abs(lastRefresh.timeIntervalSinceNow) > 20 else { return }
         isRefreshing = true
         Task {
@@ -164,7 +199,12 @@ final class MacSync {
     }
 
     private func cloudFolder() async -> CloudFolder? {
-        try? await cloudQueue.run {
+        #if DEBUG && targetEnvironment(simulator)
+        if Walkthrough.enabled {
+            return Walkthrough.scenario == "mac-show" ? CloudFolder(directory: Walkthrough.exchange) : nil
+        }
+        #endif
+        return try? await cloudQueue.run {
             FileManager.default.url(forUbiquityContainerIdentifier: "iCloud.com.keyframe.mki")
                 .map { CloudFolder(directory: $0.appending(path: "Documents", directoryHint: .isDirectory)) }
         }
@@ -182,8 +222,8 @@ final class MacSync {
         let receipts = await receiver.checkedReceipts(plugins: plugins)
         // Always later than the one before, also after the clock was set back
         let key = "macSyncLastPublished"
-        let publishedAt = Date().after(UserDefaults.standard.object(forKey: key) as? Date)
-        UserDefaults.standard.set(publishedAt, forKey: key)
+        let publishedAt = Date().after(KeyframeApp.preferences.object(forKey: key) as? Date)
+        KeyframeApp.preferences.set(publishedAt, forKey: key)
         return DeviceInventory(
             id: deviceID,
             name: UIDevice.current.name,

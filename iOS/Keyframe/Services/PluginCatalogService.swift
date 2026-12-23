@@ -294,7 +294,7 @@ final class PluginCatalogService {
         
         do {
             let data = try JSONEncoder().encode(catalog)
-            UserDefaults.standard.set(data, forKey: catalogKey)
+            KeyframeApp.preferences.set(data, forKey: catalogKey)
             print("PluginCatalogService: Saved catalog to disk")
         } catch {
             print("PluginCatalogService: Failed to save catalog: \(error)")
@@ -302,7 +302,7 @@ final class PluginCatalogService {
     }
     
     private func loadPersistedCatalog() {
-        guard let data = UserDefaults.standard.data(forKey: catalogKey) else {
+        guard let data = KeyframeApp.preferences.data(forKey: catalogKey) else {
             print("PluginCatalogService: No persisted catalog found")
             return
         }

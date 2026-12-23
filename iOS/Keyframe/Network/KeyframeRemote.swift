@@ -24,7 +24,13 @@ struct RemotePreset: Identifiable, Equatable {
         self.name = name
         self.order = order
         self.songName = dict["songName"] as? String
-        self.rootNote = dict["rootNote"] as? Int
+        // A Mac sends the source song's note name ("Db"). iOS sends an
+        // integer pitch class. Neither host needs to change its wire format.
+        if let name = dict["rootNote"] as? String {
+            self.rootNote = NoteName.allCases.first { $0.displayName == name }?.rawValue
+        } else {
+            self.rootNote = (dict["rootNote"] as? Int).flatMap(NoteName.init(rawValue:))?.rawValue
+        }
         self.scale = dict["scale"] as? String
         // BPM can be Int or Double from the host
         if let bpmInt = dict["bpm"] as? Int {
@@ -70,6 +76,12 @@ struct RemoteHost: Identifiable, Equatable {
     let id: String
     let name: String
     fileprivate let endpoint: NWEndpoint
+
+    #if DEBUG && targetEnvironment(simulator)
+    static func fixture(port: UInt16) -> RemoteHost {
+        RemoteHost(id: "fixture", name: "Studio iPad", endpoint: .hostPort(host: "127.0.0.1", port: .init(rawValue: port)!))
+    }
+    #endif
 
     static func == (lhs: RemoteHost, rhs: RemoteHost) -> Bool {
         lhs.id == rhs.id
@@ -126,6 +138,18 @@ final class KeyframeRemote: ObservableObject {
         }
 
         connectionState = .searching
+        #if DEBUG && targetEnvironment(simulator)
+        if Walkthrough.enabled {
+            // The automatic retry uses the same test peer and never starts Bonjour.
+            if Walkthrough.scenario == "remote-loopback" {
+                Task { @MainActor [weak self] in
+                    guard let self, self.connectionState == .searching else { return }
+                    Walkthrough.populateRemote(self)
+                }
+            }
+            return
+        }
+        #endif
         startBrowsing()
     }
 
@@ -443,9 +467,11 @@ final class KeyframeRemote: ObservableObject {
             channels = channelData.compactMap(RemoteChannel.init(from:)).sorted { $0.order < $1.order }
         }
 
-        // Handle active preset update
-        if json.keys.contains("activePresetIndex") {
-            activePresetIndex = json["activePresetIndex"] as? Int
+        // A full bank with no selection must not highlight whatever happened
+        // to occupy the same position in the previous show. Mixer-only updates
+        // keep the current selection.
+        if json["presets"] is [[String: Any]] || json.keys.contains("activePresetIndex") {
+            activePresetIndex = (json["activePresetIndex"] as? Int).flatMap { presets.indices.contains($0) ? $0 : nil }
         }
 
         // Handle master volume update

@@ -123,8 +123,10 @@ final class MIDIRoutingTests: XCTestCase {
     func testChangingAnotherSettingKeepsOfflineDestination() {
         defaults.set("Helix", forKey: "midiOutputDestination")
         let engine = MIDIEngine(defaults: defaults, sessionStore: sessionStore)
+        XCTAssertEqual(engine.offlineDestinationName, "Helix")
         engine.tapTempoCC = 80
         engine.flushPendingSettings()
+        XCTAssertEqual(engine.offlineDestinationName, "Helix")
         XCTAssertEqual(defaults.string(forKey: "midiOutputDestination"), "Helix")
         XCTAssertEqual(defaults.integer(forKey: "tapTempoCC"), 80)
     }
@@ -133,6 +135,7 @@ final class MIDIRoutingTests: XCTestCase {
         defaults.set("Helix", forKey: "midiOutputDestination")
         let engine = MIDIEngine(defaults: defaults, sessionStore: sessionStore)
         engine.selectedDestinationEndpoint = nil
+        XCTAssertNil(engine.offlineDestinationName)
         engine.flushPendingSettings()
         XCTAssertNil(defaults.string(forKey: "midiOutputDestination"))
     }

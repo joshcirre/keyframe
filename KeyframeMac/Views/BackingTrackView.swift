@@ -1,242 +1,156 @@
 import SwiftUI
-import AVFoundation
 import UniformTypeIdentifiers
 
-/// View for managing backing tracks on a preset
 struct BackingTrackView: View {
     @Binding var backingTrack: BackingTrack?
-    @EnvironmentObject var audioEngine: MacAudioEngine
-
+    @EnvironmentObject private var audioEngine: MacAudioEngine
+    @ObservedObject private var theme = ThemeProvider.shared
     @State private var showingFilePicker = false
     @State private var isExpanded = true
+    @State private var removing = false
+    @State private var error: String?
+    private var colors: ThemeColors { theme.colors }
+    private var isLoaded: Bool {
+        backingTrack != nil && audioEngine.currentBackingTrack?.id == backingTrack?.id
+    }
 
     var body: some View {
-        DisclosureGroup("Backing Track", isExpanded: $isExpanded) {
+        DisclosureGroup(isExpanded: $isExpanded) {
             if let track = backingTrack {
-                trackEditorView(track: Binding(
-                    get: { track },
-                    set: { backingTrack = $0 }
-                ))
+                editor(Binding(get: { backingTrack ?? track }, set: { value in
+                    if backingTrack?.id == value.id { backingTrack = value }
+                }))
             } else {
-                emptyStateView
+                HStack {
+                    Text("No audio file selected").foregroundStyle(colors.secondaryText)
+                    Spacer()
+                    Button("Add track…", systemImage: "plus") { showingFilePicker = true }
+                        .buttonStyle(MacButtonStyle(colors))
+                }.padding(.top, 10)
             }
+        } label: {
+            Label("Backing track", systemImage: "waveform").panelFont(.headline)
         }
+        .foregroundStyle(colors.primaryText)
+        .macPanel(colors)
+        .macAppearance(colors)
+        .fileImporter(isPresented: $showingFilePicker, allowedContentTypes: [.audio], allowsMultipleSelection: false,
+                      onCompletion: handleFileSelection)
+        .alert("Remove track?", isPresented: $removing) {
+            Button("Cancel", role: .cancel) {}
+            Button("Remove", role: .destructive) {
+                if isLoaded { audioEngine.unloadBackingTrack() }
+                backingTrack = nil
+            }
+        } message: { Text("The original audio file will stay on your Mac.") }
+        .alert("Couldn’t open the track", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: { Text(error ?? "") }
     }
 
-    // MARK: - Empty State
-
-    private var emptyStateView: some View {
-        VStack(spacing: 8) {
-            Text("No backing track assigned")
-                .foregroundColor(.secondary)
-
-            Button("Add Backing Track...") {
-                showingFilePicker = true
-            }
-            .fileImporter(
-                isPresented: $showingFilePicker,
-                allowedContentTypes: [.audio, .mp3, .wav, .aiff],
-                allowsMultipleSelection: false
-            ) { result in
-                handleFileSelection(result)
-            }
-        }
-        .padding(.vertical, 8)
-    }
-
-    // MARK: - Track Editor
-
-    private func trackEditorView(track: Binding<BackingTrack>) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // File info
-            HStack {
-                Image(systemName: "music.note")
-                Text(track.wrappedValue.name)
-                    .font(.headline)
-
+    private func editor(_ track: Binding<BackingTrack>) -> some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack(spacing: 8) {
+                Text(track.wrappedValue.name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                    .help(track.wrappedValue.name)
                 Spacer()
-
-                // Remove button
-                Button(action: { backingTrack = nil }) {
-                    Image(systemName: "trash")
-                        .foregroundColor(.red)
-                }
-                .buttonStyle(.borderless)
+                Button("Replace…") { showingFilePicker = true }.buttonStyle(MacButtonStyle(colors))
+                Button { removing = true } label: { Image(systemName: "trash") }
+                    .buttonStyle(MacButtonStyle(colors, .danger)).accessibilityLabel("Remove track")
             }
-
-            // Transport controls
-            HStack(spacing: 16) {
-                Button(action: { audioEngine.toggleBackingTrackPlayback() }) {
-                    Image(systemName: audioEngine.isBackingTrackPlaying ? "pause.fill" : "play.fill")
-                        .font(.title2)
+            if isLoaded {
+                playback
+                if !audioEngine.isRunning {
+                    Text("Start the audio engine to play this track.").foregroundStyle(colors.warning)
                 }
-                .buttonStyle(.borderless)
-
-                Button(action: { audioEngine.stopBackingTrack() }) {
-                    Image(systemName: "stop.fill")
-                        .font(.title2)
-                }
-                .buttonStyle(.borderless)
-
-                // Position slider
-                Slider(
-                    value: Binding(
-                        get: { audioEngine.backingTrackPosition },
-                        set: { audioEngine.seekBackingTrack(to: $0) }
-                    ),
-                    in: 0...max(audioEngine.backingTrackDuration, 1)
-                )
-
-                // Time display
-                Text(formatTime(audioEngine.backingTrackPosition))
-                    .monospacedDigit()
-                    .font(.caption)
-
-                Text("/")
-                    .foregroundColor(.secondary)
-
-                Text(formatTime(audioEngine.backingTrackDuration))
-                    .monospacedDigit()
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+            } else {
+                Label("Track unavailable. Choose Replace to locate the file.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(colors.warning)
             }
-
+            level("Volume", track.volume)
             Divider()
-
-            // Volume
-            HStack {
-                Text("Volume")
-                Slider(value: track.volume, in: 0...1)
-                Text("\(Int(track.wrappedValue.volume * 100))%")
-                    .frame(width: 40)
-                    .monospacedDigit()
-            }
-
-            // Auto-start toggle
-            Toggle("Auto-start when preset is selected", isOn: track.autoStart)
-
-            // Loop toggle
+            Toggle("Play when the preset starts", isOn: track.autoStart)
             Toggle("Loop playback", isOn: track.loopEnabled)
-
-            // Stereo split option
-            Toggle("Stereo split (left=click, right=music)", isOn: track.isStereoSplit)
-
+            Toggle("Stereo split", isOn: track.isStereoSplit)
             if track.wrappedValue.isStereoSplit {
-                // Click volume
-                HStack {
-                    Text("Click Volume")
-                    Slider(value: track.clickVolume, in: 0...1)
-                    Text("\(Int(track.wrappedValue.clickVolume * 100))%")
-                        .frame(width: 40)
-                        .monospacedDigit()
-                }
-
-                // Music volume
-                HStack {
-                    Text("Music Volume")
-                    Slider(value: track.musicVolume, in: 0...1)
-                    Text("\(Int(track.wrappedValue.musicVolume * 100))%")
-                        .frame(width: 40)
-                        .monospacedDigit()
-                }
-            }
-
-            // Replace track button
-            Button("Replace Track...") {
-                showingFilePicker = true
-            }
-            .fileImporter(
-                isPresented: $showingFilePicker,
-                allowedContentTypes: [.audio, .mp3, .wav, .aiff],
-                allowsMultipleSelection: false
-            ) { result in
-                handleFileSelection(result)
+                level("Click · left", track.clickVolume)
+                level("Music · right", track.musicVolume)
             }
         }
-        .padding(.vertical, 8)
+        .toggleStyle(.checkbox)
+        .padding(.top, 12)
     }
 
-    // MARK: - Helpers
+    private var playback: some View {
+        HStack(spacing: 10) {
+            Button { audioEngine.toggleBackingTrackPlayback() } label: {
+                Image(systemName: audioEngine.isBackingTrackPlaying ? "pause.fill" : "play.fill")
+            }
+            .accessibilityLabel(audioEngine.isBackingTrackPlaying ? "Pause" : "Play")
+            .disabled(!audioEngine.isRunning)
+            Button { audioEngine.stopBackingTrack() } label: { Image(systemName: "stop.fill") }
+                .accessibilityLabel("Stop")
+            Slider(value: Binding(
+                get: { audioEngine.backingTrackPosition },
+                set: { audioEngine.seekBackingTrack(to: $0) }
+            ), in: 0...max(audioEngine.backingTrackDuration, 1)) { Text("Playback position") }.labelsHidden()
+            Text("\(formatTime(audioEngine.backingTrackPosition)) / \(formatTime(audioEngine.backingTrackDuration))")
+                .monospacedDigit()
+        }.buttonStyle(MacButtonStyle(colors))
+    }
+
+    private func level(_ title: String, _ value: Binding<Float>) -> some View {
+        HStack {
+            Text(title).frame(width: 88, alignment: .leading)
+            Slider(value: value, in: 0...1) { Text(title) }.labelsHidden()
+            Text("\(Int((value.wrappedValue * 100).rounded()))%")
+                .monospacedDigit().frame(width: 40, alignment: .trailing)
+        }
+    }
 
     private func handleFileSelection(_ result: Result<[URL], Error>) {
-        switch result {
-        case .success(let urls):
-            guard let url = urls.first else { return }
-
-            // Create security-scoped bookmark
-            do {
-                _ = url.startAccessingSecurityScopedResource()
-                defer { url.stopAccessingSecurityScopedResource() }
-
-                let bookmark = try url.bookmarkData(
-                    options: .withSecurityScope,
-                    includingResourceValuesForKeys: nil,
-                    relativeTo: nil
-                )
-
-                var track = BackingTrack(
-                    name: url.lastPathComponent,
-                    fileBookmark: bookmark,
-                    filePath: url.path
-                )
-                track.autoStart = true
-
-                backingTrack = track
-
-                // Load into audio engine for preview
-                audioEngine.loadBackingTrack(track)
-
-            } catch {
-                print("BackingTrackView: Failed to create bookmark: \(error)")
+        do {
+            guard let url = try result.get().first else { return }
+            let scoped = url.startAccessingSecurityScopedResource()
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let bookmark = try url.bookmarkData(options: .withSecurityScope,
+                includingResourceValuesForKeys: nil, relativeTo: nil)
+            let track = BackingTrack(name: url.lastPathComponent, fileBookmark: bookmark, filePath: url.path)
+            guard audioEngine.loadBackingTrack(track) else {
+                error = "Check that this is a readable audio file and try again."
+                return
             }
-
-        case .failure(let error):
-            print("BackingTrackView: File selection failed: \(error)")
+            backingTrack = track
+        } catch CocoaError.userCancelled {
+            return
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 
     private func formatTime(_ seconds: Double) -> String {
-        let mins = Int(seconds) / 60
-        let secs = Int(seconds) % 60
-        return String(format: "%d:%02d", mins, secs)
+        let time = Int(seconds)
+        return String(format: "%d:%02d", time / 60, time % 60)
     }
 }
 
-// MARK: - Waveform View (Future Enhancement)
-
 struct WaveformView: View {
+    @Environment(\.colorScheme) private var scheme
     let samples: [Float]
 
     var body: some View {
-        GeometryReader { geometry in
-            Path { path in
-                guard !samples.isEmpty else { return }
-
-                let width = geometry.size.width
-                let height = geometry.size.height
-                let middle = height / 2
-
-                let step = max(1, samples.count / Int(width))
-
-                path.move(to: CGPoint(x: 0, y: middle))
-
-                for (index, i) in stride(from: 0, to: samples.count, by: step).enumerated() {
-                    let x = CGFloat(index) * width / CGFloat(samples.count / step)
-                    let sample = samples[i]
-                    let y = middle - CGFloat(sample) * middle
-
-                    path.addLine(to: CGPoint(x: x, y: y))
-                }
+        let trace = ThemeColors(isDarkMode: scheme == .dark).accentInk
+        Canvas { context, size in
+            guard size.width >= 1, !samples.isEmpty else { return }
+            let step = max(1, samples.count / Int(size.width))
+            let middle = size.height / 2
+            var path = Path()
+            path.move(to: CGPoint(x: 0, y: middle))
+            for i in stride(from: 0, to: samples.count, by: step) {
+                let x = CGFloat(i) * size.width / CGFloat(max(samples.count - 1, 1))
+                path.addLine(to: CGPoint(x: x, y: middle - CGFloat(samples[i]) * middle))
             }
-            .stroke(Color.accentColor, lineWidth: 1)
-        }
+            context.stroke(path, with: .color(trace), lineWidth: 1)
+        }.accessibilityLabel("Audio waveform")
     }
-}
-
-// MARK: - UTType Extensions
-
-extension UTType {
-    static var mp3: UTType { UTType(filenameExtension: "mp3")! }
-    static var wav: UTType { UTType(filenameExtension: "wav")! }
-    static var aiff: UTType { UTType(filenameExtension: "aiff")! }
 }

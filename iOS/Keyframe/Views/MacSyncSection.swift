@@ -1,226 +1,241 @@
 import KeyframeKit
 import SwiftUI
 
-/// Settings for getting setlists from a Mac.
+/// Shown at launch and in Settings. Receiving a setlist must never switch the live session.
 struct MacSyncSection: View {
     let onOpen: (Session) -> Void
 
     @State private var sync = MacSync.shared
     @State private var sessionStore = SessionStore.shared
     @State private var sessionToOpen: Session?
+    @State private var macToForget: Pairing?
     @State private var copiedCode: String?
 
     var body: some View {
-        TESettingsSection(title: "MAC SYNC") {
-            VStack(spacing: 16) {
-                status
-                divider
-                pairing
-                if !sync.receiver.received.isEmpty {
-                    divider
-                    setlists
-                }
-            }
+        VStack(alignment: .leading, spacing: 22) {
+            if !sync.receiver.received.isEmpty { setlists }
+            pairing
+            status
         }
         .onAppear {
             sync.refresh()
             sync.receiver.arrivals = []
         }
         .onChange(of: sync.receiver.arrivals) { sync.receiver.arrivals = [] }
-        // A code that is no longer on screen should not work either
+        .onChange(of: sync.offer) { copiedCode = nil }
         .onDisappear { sync.cancelPairing() }
-        .confirmationDialog("OPEN SETLIST", isPresented: .init(
+        .alert("Open setlist?", isPresented: .init(
             get: { sessionToOpen != nil },
             set: { if !$0 { sessionToOpen = nil } }
-        ), titleVisibility: .visible, presenting: sessionToOpen) { session in
-            Button("Open", role: .destructive) { onOpen(session) }
+        ), presenting: sessionToOpen) { session in
+            Button("Cancel", role: .cancel) {}
+            Button("Open setlist", role: .destructive) { onOpen(session) }
         } message: { session in
-            Text("'\(session.name)' replaces what is playing now. Changes you have not saved to '\(sessionStore.currentSession.name)' are lost.")
+            Text("Open “\(session.name)” and discard unsaved changes to “\(sessionStore.currentSession.name)”?")
+        }
+        .alert("Forget this Mac?", isPresented: .init(
+            get: { macToForget != nil }, set: { if !$0 { macToForget = nil } }
+        ), presenting: macToForget) { mac in
+            Button("Cancel", role: .cancel) {}
+            Button("Forget", role: .destructive) { sync.forget(mac) }
+        } message: { mac in
+            Text("You’ll need to pair “\(mac.name)” again for nearby sync.")
         }
     }
-
-    private var divider: some View {
-        Rectangle()
-            .fill(TEColors.lightGray)
-            .frame(height: 1)
-    }
-
-    // MARK: - Status
 
     private var status: some View {
-        VStack(spacing: 16) {
-            TESettingsRow(label: "LAST SYNC") {
-                Text(lastSyncText)
-                    .font(TEFonts.mono(12, weight: .bold))
-                    .foregroundStyle(TEColors.black)
+        VStack(alignment: .leading, spacing: 12) {
+            PanelTitle("Sync status")
+            LabeledContent("Last sync", value: lastSyncText)
+                .multilineTextAlignment(.trailing)
+            Divider()
+            LabeledContent("iCloud Drive") {
+                Label(sync.isCloudOn.map { $0 ? "On" : "Off" } ?? "Checking…",
+                      systemImage: sync.isCloudOn == true ? "checkmark.icloud" : "icloud")
             }
-
-            TESettingsRow(label: "ICLOUD") {
-                HStack(spacing: 6) {
-                    Rectangle()
-                        .fill(sync.isCloudOn == true ? TEColors.green : TEColors.lightGray)
-                        .frame(width: 8, height: 8)
-                    Text(sync.isCloudOn.map { $0 ? "ON" : "OFF" } ?? "CHECKING")
-                        .font(TEFonts.mono(12, weight: .bold))
-                        .foregroundStyle(TEColors.black)
-                }
+            if sync.isCloudOn == false {
+                Text("Nearby sync still works when your Mac and this device are on the same network.")
+                    .panelFont(.footnote)
+                    .foregroundStyle(ThemeColors.setup.secondaryText)
             }
-
-            if let problem = sync.problem {
-                note(problem, color: TEColors.red)
-            }
+            if let problem = sync.problem { issue(problem) }
         }
+        .panelFont(.subheadline)
+        .foregroundStyle(ThemeColors.setup.primaryText, ThemeColors.setup.detailText)
+        .editorPanel()
     }
 
     private var lastSyncText: String {
-        guard let date = sync.receiver.lastSync else { return "NEVER" }
-        let time = date.formatted(.dateTime.month(.abbreviated).day().hour().minute()).uppercased()
-        return [time, sync.receiver.lastRoute?.rawValue].compactMap { $0 }.joined(separator: " · ")
+        guard let date = sync.receiver.lastSync else { return "No setlists received" }
+        let time = date.formatted(.dateTime.month(.abbreviated).day().hour().minute())
+        guard let route = sync.receiver.lastRoute else { return time }
+        return time + " · " + (route == .cloud ? "iCloud" : "Nearby")
     }
 
-    private func note(_ text: String, color: Color = TEColors.midGray) -> some View {
-        Text(text)
-            .font(TEFonts.mono(9, weight: .medium))
-            .foregroundStyle(color)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    // MARK: - Pairing
-
-    @ViewBuilder
     private var pairing: some View {
-        if let offer = sync.offer {
-            VStack(spacing: 12) {
-                if offer.isReplacement {
-                    note("That did not work. Use this new code.", color: TEColors.red)
-                } else {
-                    note("Give this code to Keyframe on your Mac, or to your agent there. Keep it on screen until the Mac is paired.")
+        VStack(alignment: .leading, spacing: 14) {
+            if let offer = sync.offer {
+                codePanel(offer)
+            } else {
+                PanelTitle(sync.pairedMacs.isEmpty ? "Connect a Mac" : "Paired Macs")
+                if sync.pairedMacs.isEmpty {
+                    Text("Pair once to send setlists from your Mac and see which plugins are installed here.")
+                        .panelFont(.body)
+                        .foregroundStyle(ThemeColors.setup.detailText)
                 }
-
-                Text(offer.code)
-                    .font(TEFonts.mono(56, weight: .black))
-                    .foregroundStyle(TEColors.orange)
-                    .tracking(8)
-                    .accessibilityLabel(offer.code.map(String.init).joined(separator: " "))
-
-                HStack(spacing: 0) {
-                    Text("EXPIRES IN ")
-                    Text(timerInterval: Date()...max(Date(), offer.expires))
-                }
-                .font(TEFonts.mono(10, weight: .medium))
-                .foregroundStyle(TEColors.midGray)
-
-                HStack(spacing: 8) {
-                    button(copiedCode == offer.code ? "COPIED" : "COPY CODE") {
-                        UIPasteboard.general.string = offer.code
-                        copiedCode = offer.code
+                ForEach(sync.pairedMacs, id: \.deviceID) { mac in
+                    HStack(spacing: 10) {
+                        Image(systemName: "laptopcomputer")
+                            .foregroundStyle(ThemeColors.setup.success)
+                        Text(mac.name).panelFont(.body).foregroundStyle(ThemeColors.setup.primaryText)
+                        Spacer(minLength: 0)
+                        Button("Forget") { macToForget = mac }
+                            .buttonStyle(PanelButtonStyle(.destructive))
+                            .accessibilityLabel("Forget \(mac.name)")
                     }
-                    button("CANCEL") { sync.cancelPairing() }
                 }
+                Button { sync.beginPairing() } label: {
+                    Label(sync.pairedMacs.isEmpty ? "Pair a Mac" : "Pair another Mac", systemImage: "plus")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(PanelButtonStyle(sync.pairedMacs.isEmpty ? .primary : .secondary))
+                .accessibilityIdentifier("sync.pair")
             }
-            .padding(12)
-            .background(Rectangle().fill(TEColors.cream))
-        } else {
-            button("PAIR A MAC") { sync.beginPairing() }
         }
+        .editorPanel()
+    }
 
-        ForEach(sync.pairedMacs, id: \.deviceID) { mac in
-            HStack(spacing: 8) {
-                Rectangle()
-                    .fill(TEColors.green)
-                    .frame(width: 6, height: 6)
-                Text(mac.name.uppercased())
-                    .font(TEFonts.mono(10, weight: .medium))
-                    .foregroundStyle(TEColors.darkGray)
+    private func codePanel(_ offer: MacSync.PairingOffer) -> some View {
+        VStack(spacing: 16) {
+            PanelTitle("Pair a Mac")
+            if offer.isReplacement { issue("That attempt didn’t work. Try the new code below.") }
+            Text("Enter this code on your Mac. Keep this screen open until pairing finishes.")
+                .panelFont(.subheadline)
+                .foregroundStyle(ThemeColors.setup.detailText)
+                .multilineTextAlignment(.center)
+            VStack(spacing: 8) {
+                Text(offer.code)
+                    .font(TEFonts.mono(52, weight: .bold))
+                    .tracking(5)
+                    .foregroundStyle(ThemeColors.stage.accentInk)
                     .lineLimit(1)
-                Spacer()
-                Button {
-                    sync.forget(mac)
-                } label: {
-                    Text("FORGET")
-                        .font(TEFonts.mono(9, weight: .bold))
-                        .foregroundStyle(TEColors.red)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .overlay(Rectangle().strokeBorder(TEColors.red, lineWidth: 1))
+                    .minimumScaleFactor(0.6)
+                    .accessibilityLabel(offer.code.map(String.init).joined(separator: " "))
+                    .accessibilityIdentifier("sync.code")
+                HStack(spacing: 4) {
+                    Text("Expires in")
+                    Text(timerInterval: Date()...max(Date(), offer.expires))
+                        .monospacedDigit()
+                        .fixedSize()
                 }
-                .accessibilityLabel("Forget \(mac.name)")
+                .panelFont(.footnote)
+                .foregroundStyle(ThemeColors.stage.secondaryText)
+            }
+            .padding(.vertical, 18)
+            .frame(maxWidth: .infinity)
+            .stagePanel()
+
+            HStack(spacing: 8) {
+                Button("Cancel") { sync.cancelPairing() }
+                    .buttonStyle(PanelButtonStyle(.secondary))
+                    .accessibilityIdentifier("sync.cancel")
+                Button {
+                    copyCode(offer.code)
+                    copiedCode = offer.code
+                } label: {
+                    let copied = copiedCode == offer.code
+                    Label(copied ? "Copied" : "Copy code", systemImage: copied ? "checkmark" : "doc.on.doc")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(PanelButtonStyle(.primary))
+                .accessibilityIdentifier("sync.copy")
+                .task(id: copiedCode) {
+                    guard copiedCode != nil else { return }
+                    try? await Task.sleep(for: .seconds(1.5))
+                    if !Task.isCancelled { copiedCode = nil }
+                }
             }
         }
     }
 
-    private func button(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(TEFonts.mono(11, weight: .bold))
-                .foregroundStyle(TEColors.black)
-                .frame(maxWidth: .infinity)
-                .frame(height: 40)
-                .background(Rectangle().strokeBorder(TEColors.black, lineWidth: 2))
+    private func copyCode(_ code: String) {
+        #if DEBUG && targetEnvironment(simulator)
+        if Walkthrough.enabled {
+            Walkthrough.clipboard.string = code
+            return
         }
+        #endif
+        UIPasteboard.general.string = code
     }
-
-    // MARK: - Setlists
 
     private var setlists: some View {
-        VStack(spacing: 16) {
-            // Older ones are still in the list of saved sessions
+        VStack(alignment: .leading, spacing: 12) {
+            PanelTitle("Recent setlists")
             ForEach(sync.receiver.received.prefix(8)) { received in
                 if let session = sessionStore.savedSessions.first(where: { $0.id == received.sessionID }) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
+                    let problems = received.problems + (sync.receiver.sessionProblems[received.sessionID] ?? [])
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 12) {
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(session.name.uppercased())
-                                    .font(TEFonts.mono(12, weight: .bold))
-                                    .foregroundStyle(TEColors.black)
-                                Text("\(session.channels.count) CH · \(session.songs.count) PRESETS")
-                                    .font(TEFonts.mono(10, weight: .medium))
-                                    .foregroundStyle(TEColors.midGray)
+                                Text(session.name).panelFont(.headline)
+                                Text(session.contentsSummary)
+                                    .panelFont(.subheadline).foregroundStyle(ThemeColors.setup.secondaryText)
                             }
-
-                            Spacer()
-
+                            Spacer(minLength: 0)
                             if session.id == sessionStore.currentSession.id {
-                                Text("IS OPEN")
-                                    .font(TEFonts.mono(10, weight: .bold))
-                                    .foregroundStyle(TEColors.midGray)
+                                Label("Open", systemImage: "checkmark")
+                                    .panelFont(.footnote.weight(.semibold))
+                                    .foregroundStyle(ThemeColors.setup.success)
+                                    .accessibilityLabel("Already open")
                             } else {
-                                Button {
-                                    sessionToOpen = session
-                                } label: {
-                                    Text("OPEN")
-                                        .font(TEFonts.mono(10, weight: .bold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 16)
-                                        .padding(.vertical, 8)
-                                        .background(TEColors.orange)
-                                }
-                                .accessibilityLabel("Open \(session.name)")
+                                Button("Open") { sessionToOpen = session }
+                                    .buttonStyle(PanelButtonStyle(.primary))
+                                    .accessibilityLabel("Open \(session.name)")
+                                    .accessibilityIdentifier("sync.open.\(session.id)")
                             }
                         }
-
-                        ForEach(received.problems + (sync.receiver.sessionProblems[received.sessionID] ?? []), id: \.self) { note($0, color: TEColors.red) }
+                        ForEach(Array(problems.enumerated()), id: \.offset) { _, problem in issue(problem) }
                     }
+                    .foregroundStyle(ThemeColors.setup.primaryText)
+                    .editorPanel()
                 }
             }
+            if sync.receiver.received.count > 8 {
+                Text("Find older setlists in saved sessions.").panelFont(.footnote).foregroundStyle(ThemeColors.setup.secondaryText)
+            }
         }
+    }
+
+    private func issue(_ text: String) -> some View {
+        Label(text, systemImage: "exclamationmark.triangle.fill")
+            .panelFont(.subheadline)
+            .foregroundStyle(ThemeColors.setup.error)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
-// MARK: - Notice
-
-/// Says in a status bar that a setlist arrived, where it cannot cover anything.
+/// A passive notice must never cover the performance controls.
 struct SetlistNotice: View {
     @State private var receiver = MacSync.shared.receiver
 
     var body: some View {
-        if let name = receiver.arrivals.last {
-            Text(receiver.arrivals.count > 1 ? "\(receiver.arrivals.count) NEW SETLISTS" : "NEW: \(name.uppercased())")
-                .font(TEFonts.mono(9, weight: .bold))
-                .foregroundStyle(TEColors.blue)
-                .lineLimit(1)
-                .layoutPriority(-1)
-        }
+        // Measure the same footer before, during and after sync. A new name must not
+        // change the row count, even with large type or very little room on a phone.
+        Spacer(minLength: 78)
+            .frame(height: 14)
+            .overlay(alignment: .trailing) {
+                if let name = receiver.arrivals.last {
+                    let count = receiver.arrivals.count
+                    let detail = count > 1 ? "\(count) new setlists" : "Received \(name)"
+                    ViewThatFits(in: .horizontal) {
+                        Text(detail).accessibilityIdentifier("sync.arrival")
+                        Text(count > 1 ? "\(count) setlists" : "New setlist")
+                            .accessibilityLabel(detail)
+                            .accessibilityIdentifier("sync.arrival")
+                    }
+                    .foregroundStyle(ThemeColors.stage.input)
+                    .lineLimit(1)
+                }
+            }
     }
 }

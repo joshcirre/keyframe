@@ -6,45 +6,14 @@ struct BluetoothMIDIView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        ZStack {
-            TEColors.cream.ignoresSafeArea()
-
-            VStack(spacing: 0) {
-                // Header
-                HStack {
-                    Text("BLUETOOTH MIDI")
-                        .font(TEFonts.display(16, weight: .black))
-                        .foregroundStyle(TEColors.black)
-                        .tracking(2)
-
-                    Spacer()
-
-                    Button {
-                        // Refresh MIDI destinations after pairing
-                        MIDIEngine.shared.refreshDestinations()
-                        dismiss()
-                    } label: {
-                        Text("DONE")
-                            .font(TEFonts.mono(11, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 10)
-                            .background(TEColors.black)
-                    }
-                }
-                .padding(.horizontal, 20)
-                .padding(.vertical, 16)
-                .background(TEColors.warmWhite)
-
-                Rectangle()
-                    .fill(TEColors.black)
-                    .frame(height: 2)
-
-                // Bluetooth MIDI Central View Controller
-                BluetoothMIDIViewControllerWrapper()
-            }
+        VStack(spacing: 0) {
+            EditorHeader(title: "Bluetooth MIDI") { dismiss() }
+            BluetoothMIDIViewControllerWrapper()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .preferredColorScheme(.light)
+        .background(ThemeColors.setup.windowBackground)
+        .preferredColorScheme(ThemeColors.setup.scheme)
+        .onDisappear { MIDIEngine.shared.refreshDestinations() }
     }
 }
 
