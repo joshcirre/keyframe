@@ -312,6 +312,77 @@ extension AcousticTests {
         strip.discard()
     }
 
+    func testLearningAFootswitchConsumesItsWholePressAndWaitsForRelease() throws {
+        let suite = "GuitarLearn-" + UUID().uuidString
+        let root = URL.temporaryDirectory.appending(path: suite)
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer {
+            try? FileManager.default.removeItem(at: root)
+            prefs.removePersistentDomain(forName: suite)
+        }
+        let store = SessionStore(directory: root)
+        store.currentSession = try show()
+        let midi = MIDIEngine(defaults: prefs, sessionStore: store)
+        midi.updateSourceNames([1: "Board"])
+        var presses: [MIDIEngine.GuitarAction] = []
+        midi.onGuitarAction = { presses.append($0) }
+        func cc(_ value: UInt8, from endpoint: MIDIEndpointRef = 1) {
+            midi.receive([.init(status: 0xb2, data1: 70, data2: value)], from: endpoint)
+        }
+
+        var learned = 0
+        midi.startGuitarActionLearn(.previous) { issue in
+            XCTAssertNil(issue)
+            learned += 1
+        }
+        cc(0)
+        cc(63)
+        XCTAssertTrue(midi.isControlBindingLearning)
+        XCTAssertEqual(learned, 0)
+        cc(127)
+        cc(127)
+        cc(64)
+        XCTAssertEqual(learned, 1)
+        XCTAssertFalse(midi.isControlBindingLearning)
+        XCTAssertEqual(presses, [])
+        cc(0)
+        cc(127)
+        cc(127)
+        XCTAssertEqual(presses, [.previous])
+        // Losing the port while held must not swallow the first press on reconnect.
+        midi.updateSourceNames([:])
+        midi.updateSourceNames([2: "Board"])
+        cc(127, from: 2)
+        cc(0, from: 2)
+        XCTAssertEqual(presses, [.previous, .previous])
+
+        var conflict: String?
+        midi.startGuitarActionLearn(.bloom) { conflict = $0 }
+        cc(127, from: 2)
+        cc(127, from: 2)
+        cc(0, from: 2)
+        XCTAssertNotNil(conflict)
+        XCTAssertEqual(presses.count, 2)
+
+        midi.startGuitarActionLearn(.bloom) { XCTAssertNil($0) }
+        midi.receive([.init(status: 0x92, data1: 36, data2: 42),
+                      .init(status: 0x92, data1: 36, data2: 96),
+                      .init(status: 0x82, data1: 36, data2: 0)], from: 2)
+        XCTAssertEqual(presses.count, 2)
+        midi.receive([.init(status: 0x92, data1: 36, data2: 42),
+                      .init(status: 0x92, data1: 36, data2: 0)], from: 2)
+        XCTAssertEqual(presses, [.previous, .previous, .bloom])
+
+        // Ordinary control learning must still accept the first low fader value.
+        midi.startGuitarActionLearn(.next) { _ in XCTFail("Canceled Learn finished") }
+        midi.cancelControlBindingLearn()
+        var fader: ControlMIDIInput?
+        midi.startControlBindingLearn { fader = $0 }
+        midi.receive([.init(status: 0xb2, data1: 11, data2: 1)], from: 2)
+        XCTAssertEqual(fader?.number, 11)
+        XCTAssertNil(midi.guitarInputs["next"])
+    }
+
     func testGuitarSwitchUsesOnePressOnOnePortAndSurvivesRestart() throws {
         let suite = "Acoustic-" + UUID().uuidString
         let root = URL.temporaryDirectory.appending(path: suite)
