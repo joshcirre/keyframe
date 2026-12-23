@@ -1,17 +1,18 @@
-const fallbackSiteUrl = "http://localhost:3000";
-const latestMacDownloadUrl =
-  "https://github.com/joshcirre/keyframe/releases/latest/download/Keyframe-Mac.zip";
+const repositoryUrl = "https://github.com/joshcirre/keyframe";
+const releaseUrl = `${repositoryUrl}/releases`;
 
 export const site = {
   name: "Keyframe",
+  title: "Keyframe — Live mixer and setlists for Mac, iPad and iPhone",
   description:
-    "A complete live performance rig for Mac, iPhone, and iPad—sessions, plug-ins, MIDI, mixing, and remote control in one focused system.",
-  url: process.env.NEXT_PUBLIC_SITE_URL ?? fallbackSiteUrl,
+    "Play Audio Units, mix live inputs and recall song sections on Mac. Prepare a set with KeyframeKit and play it on iPad or iPhone.",
+  url: process.env.NEXT_PUBLIC_SITE_URL || "https://keyframeapp.com",
   macDownloadUrl:
-    process.env.NEXT_PUBLIC_MAC_DOWNLOAD_URL ?? latestMacDownloadUrl,
-  macReleasesUrl: "https://github.com/joshcirre/keyframe/releases",
+    process.env.NEXT_PUBLIC_MAC_DOWNLOAD_URL || `${releaseUrl}/latest/download/Keyframe-Mac.zip`,
+  macReleaseUrl: `${releaseUrl}/tag/v1.1.0`,
   iosTestFlightUrl: process.env.NEXT_PUBLIC_IOS_TESTFLIGHT_URL,
   iosAppStoreUrl: process.env.NEXT_PUBLIC_IOS_APP_STORE_URL,
-  repositoryUrl: "https://github.com/joshcirre/keyframe",
-  issuesUrl: "https://github.com/joshcirre/keyframe/issues",
+  repositoryUrl,
+  setupUrl: `${repositoryUrl}#prepare-an-ipad-setlist-on-a-mac`,
+  issuesUrl: `${repositoryUrl}/issues`,
 } as const;
