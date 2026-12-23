@@ -25,7 +25,7 @@ struct BloomStageBar: View {
                         .minimumScaleFactor(0.75)
                 }
                 .buttonStyle(PanelButtonStyle(bloom.isEnabled ? .lit : .live))
-                .disabled(!audio.isRunning || audio.isInputSilenced || bloom.issue != nil)
+                .disabled(!audio.canArmBloom)
                 .accessibilityLabel("Bloom accompaniment")
                 .accessibilityValue(bloom.isEnabled ? "On" : "Off, guitar only")
                 .accessibilityHint(bloom.isEnabled ? "Silence the layers" : "Play layers from the next chord")
