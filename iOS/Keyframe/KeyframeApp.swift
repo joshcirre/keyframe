@@ -327,7 +327,7 @@ final class PerformanceCoordinator {
               let index = session.songs.firstIndex(where: { $0.id == session.activeSongId }) else { return }
         switch action {
         case .bloom:
-            guard audioEngine.isRunning, !audioEngine.isInputSilenced else { return }
+            guard audioEngine.canArmBloom else { return }
             audioEngine.bloom.setEnabled(!audioEngine.bloom.isEnabled)
         case .next, .previous:
             let next = index + (action == .next ? 1 : -1)

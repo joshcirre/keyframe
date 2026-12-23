@@ -127,8 +127,12 @@ final class BloomRouter {
 
     /// The extension also disarms on a graph reset or when the player taps
     /// Panic in its own editor. Let the instrument tell the stage what changed.
-    func reconcile() {
+    func reconcile(canArm: Bool) {
         guard let scene, issue == nil, let source, let armed = parameters["enable"] else { return }
+        guard canArm else {
+            if isEnabled || armed.value >= 0.5 { setEnabled(false) }
+            return
+        }
         let current = !source.shouldBypassEffect && armed.value >= 0.5
         guard current != isEnabled else { return }
         output?.select(current ? scene.lanes : [])

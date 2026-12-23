@@ -164,6 +164,32 @@ extension AcousticTests {
         XCTAssertFalse(engine.bloom.isEnabled)
         _ = try render(160)
         XCTAssertLessThan(try render(15), 0.0001)
+
+        // The guitar fader may stay down for a wet-only rig. A disconnected
+        // or blocked input must disarm the AU and stay off on reconnection.
+        XCTAssertTrue(engine.canArmBloom)
+        engine.bloom.setEnabled(true)
+        engine.silenceInputIfNeeded(inputs: [.builtInMic], outputs: [.builtInSpeaker])
+        XCTAssertFalse(engine.canArmBloom)
+        XCTAssertFalse(engine.bloom.isEnabled)
+        let toggle = try XCTUnwrap(tree.allParameters.first { $0.identifier == "enable" })
+        toggle.value = 1
+        engine.bloom.reconcile(canArm: engine.canArmBloom)
+        XCTAssertFalse(engine.bloom.isEnabled)
+        XCTAssertEqual(toggle.value, 0)
+        engine.silenceInputIfNeeded(inputs: [.usbAudio], outputs: [.usbAudio])
+        XCTAssertTrue(engine.canArmBloom)
+        XCTAssertFalse(engine.bloom.isEnabled)
+        engine.bloom.setEnabled(true)
+        engine.inputPermissionChanged(.denied)
+        XCTAssertFalse(engine.canArmBloom)
+        XCTAssertFalse(engine.bloom.isEnabled)
+        XCTAssertEqual(toggle.value, 0)
+        engine.inputPermissionChanged(.granted)
+        XCTAssertTrue(engine.canArmBloom)
+        XCTAssertFalse(engine.bloom.isEnabled)
+        engine.stop()
+        XCTAssertFalse(engine.canArmBloom)
     }
 }
 

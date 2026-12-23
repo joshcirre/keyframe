@@ -100,6 +100,13 @@ final class AudioEngine {
     /// True while audio channels are kept silent because they would feed back.
     var isInputSilenced: Bool { isFeedbackRoute && channelStrips.contains { $0.kind == .audioInput } }
 
+    /// A running output alone cannot drive Bloom. The button, pedal and
+    /// plug-in editor must agree, even when iOS keeps the keys playing.
+    var canArmBloom: Bool {
+        isRunning && inputPermission == .granted && !isInputSilenced &&
+            connectedInputFormat != nil && bloom.scene != nil && bloom.issue == nil
+    }
+
     /// Goes up with every restore, so results from an older one can be ignored.
     @ObservationIgnored private var restoreGeneration = 0
     @ObservationIgnored private var restoreCompletion: (() -> Void)?
@@ -336,6 +343,7 @@ final class AudioEngine {
     func inputPermissionChanged(_ permission: AVAudioApplication.recordPermission) {
         guard inputPermission != permission else { return }
         inputPermission = permission
+        if permission != .granted { bloom.setEnabled(false) }
         // A permission sheet can outlive a session or its last input.
         guard channelStrips.contains(where: { $0.kind == .audioInput }) else { return }
         setAudioInputEnabled(true)
@@ -392,6 +400,7 @@ final class AudioEngine {
     /// Instruments keep playing. Only live input goes silent, until the route is safe.
     func silenceInputIfNeeded(inputs: [AVAudioSession.Port], outputs: [AVAudioSession.Port]) {
         isFeedbackRoute = AudioOutputRoute.wouldFeedBack(inputs: inputs, outputs: outputs)
+        if isFeedbackRoute { bloom.setEnabled(false) }
         channelStrips.forEach { $0.isInputSilenced = isFeedbackRoute }
     }
 
@@ -1045,8 +1054,9 @@ final class AudioEngine {
         // Separate slower timer for CPU load (expensive to compute)
         cpuTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
-                self?.bloom.reconcile()
-                self?.updateCPUUsage()
+                guard let self else { return }
+                self.bloom.reconcile(canArm: self.canArmBloom)
+                self.updateCPUUsage()
             }
         }
     }
