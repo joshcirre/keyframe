@@ -10,13 +10,28 @@ struct MacSyncSection: View {
     @State private var sessionToOpen: Session?
     @State private var macToForget: Pairing?
     @State private var copiedCode: String?
+    @State private var showingSounds = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
             if !sync.receiver.received.isEmpty { setlists }
+            Button { showingSounds = true } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "waveform.badge.magnifyingglass")
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Sounds").panelFont(.headline)
+                        EditorHelp("Share AUv3 presets, controls and previews with your Mac.")
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right").panelFont(.footnote.bold())
+                }
+            }
+            .buttonStyle(PanelButtonStyle(.secondary))
+            .accessibilityIdentifier("sync.sounds")
             pairing
             status
         }
+        .sheet(isPresented: $showingSounds) { SoundsView() }
         .onAppear {
             sync.refresh()
             sync.receiver.arrivals = []

@@ -35,6 +35,12 @@ From the repository root, run `swift run --package-path KeyframeKit keyframe hel
 3. Run `sync-ipad` when ready to send **all** setlists. It uses available iCloud Drive and nearby connections. For nearby sync, keep Keyframe open on the iPad.
 4. On the iPad, check the delivery under **Mac setlists**. Save any live changes before choosing **Open**. Receiving a setlist leaves the current performance alone. A receipt confirms delivery, but the sound still needs a rehearsal with the intended devices.
 
+## Acoustic guitar and iPad sounds
+
+Keyframe can host Bloom as an AUv3 on your guitar input and use its MIDI output to play up to six parts per song. You can also recall a patch from a keyboard without using Bloom. On the iPad, open **Mac setlists → Sounds** to inspect plug-ins or make short previews while audio is stopped. On the Mac, open **Setlist → iPad Sounds…** to hear those previews and copy the settings for a song.
+
+See [Guitar, patches and soundcheck](docs/Guitar-and-sounds.md) for setup, a working KeyframeKit example and the stage controls.
+
 ## Mac sessions
 
 The Mac hosts Audio Units. Choose channels in **Mixer**, adjust volume and pan, mute or solo, and use the inspector for plugins and MIDI controls. **Songs** groups sections with their saved mix and MIDI settings. **Setlist** lets you order existing Mac presets, add notes and move between entries. The picker needs a session that contains presets. **Settings → Appearance** applies one light or dark preference to the Mac windows.

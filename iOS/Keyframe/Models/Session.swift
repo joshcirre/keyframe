@@ -1,5 +1,6 @@
 import Foundation
 import AudioToolbox
+import KeyframeKit
 import UIKit
 
 // MARK: - Unified MIDI Control Bindings
@@ -144,6 +145,7 @@ struct ChannelConfiguration: Identifiable, Equatable {
     var isMuted: Bool
     var midiChannel: Int  // 1-16, 0 = omni (any channel)
     var midiSourceName: String?  // nil = any source, or specific controller name
+    var bloomSlot: Int?
     var scaleFilterEnabled: Bool
     var isChordPadTarget: Bool
     var isSingleNoteTarget: Bool
@@ -221,7 +223,7 @@ struct ChannelConfiguration: Identifiable, Equatable {
 extension ChannelConfiguration: Codable {
     enum CodingKeys: String, CodingKey {
         case id, kind, name, instrument, effects, volume, pan, isMuted
-        case midiChannel, midiSourceName, scaleFilterEnabled
+        case midiChannel, midiSourceName, scaleFilterEnabled, bloomSlot
         case isChordPadTarget, isSingleNoteTarget, octaveTranspose
         case audioInputPortUID, audioInputDisplayName, audioOutputPairIndex
         case controlSourceName, controlChannel, controlCC, controlNote
@@ -241,6 +243,7 @@ extension ChannelConfiguration: Codable {
         isMuted = try container.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
         midiChannel = try container.decodeIfPresent(Int.self, forKey: .midiChannel) ?? 0
         midiSourceName = try container.decodeIfPresent(String.self, forKey: .midiSourceName)  // Missing means ALL: NONE is stored as "__none__"
+        bloomSlot = try container.decodeIfPresent(Int.self, forKey: .bloomSlot)
         scaleFilterEnabled = try container.decodeIfPresent(Bool.self, forKey: .scaleFilterEnabled) ?? true
         isChordPadTarget = try container.decodeIfPresent(Bool.self, forKey: .isChordPadTarget) ?? false
         // New fields - default to false/0 if missing
@@ -268,6 +271,8 @@ struct PluginConfiguration: Codable, Identifiable, Equatable {
     var componentSubType: UInt32
     var componentManufacturer: UInt32
     var presetData: Data?
+    /// Used for first load. Subsequent native AU edits live in presetData.
+    var patch: SoundPatch?
     var isBypassed: Bool
     
     init(
@@ -301,6 +306,23 @@ struct PluginConfiguration: Codable, Identifiable, Equatable {
     }
 }
 
+/// A patch is loaded once per channel. Switching sections only changes
+/// which parts follow the input, their dynamics and their mixer levels.
+struct BloomScene: Codable, Equatable {
+    struct Lane: Codable, Equatable {
+        var slot: Int
+        var channelID: UUID
+        var part: BloomPart
+        var style: BloomStyle
+        var velocity: Int
+    }
+    var inputID: UUID
+    var effectID: UUID
+    var setup: GuitarSetup
+    var lanes: [Lane]
+    var fadeSeconds: Double = 0
+}
+
 // MARK: - Performance Song
 
 /// A song with scale settings and channel state presets
@@ -320,6 +342,7 @@ struct PerformanceSong: Codable, Identifiable, Equatable {
     var transposeBaseNote: Int
     var bpm: Int?
     var channelStates: [ChannelPresetState]
+    var bloom: BloomScene?
     var order: Int  // For setlist ordering
 
     // MIDI trigger mapping (for selecting this song via MIDI)
@@ -438,7 +461,7 @@ extension PerformanceSong {
         case id, name, songName, rootNote, scaleType, filterMode
         case chordPadPerformanceMode, chordPadNoteCount, chordPadStrumIntervalMs, chordPadArpPattern, chordPadArpRate
         case transposeEnabled, transposeBaseNote
-        case bpm, channelStates, order
+        case bpm, channelStates, order, bloom
         case triggerSourceName, triggerChannel, triggerNote
         case externalMIDIMessages
     }
@@ -460,6 +483,7 @@ extension PerformanceSong {
         transposeEnabled = try container.decodeIfPresent(Bool.self, forKey: .transposeEnabled) ?? false
         transposeBaseNote = try container.decodeIfPresent(Int.self, forKey: .transposeBaseNote) ?? rootNote
         bpm = try container.decodeIfPresent(Int.self, forKey: .bpm)
+        bloom = try container.decodeIfPresent(BloomScene.self, forKey: .bloom)
         channelStates = try container.decodeIfPresent([ChannelPresetState].self, forKey: .channelStates) ?? []
         order = try container.decodeIfPresent(Int.self, forKey: .order) ?? 0
         triggerSourceName = try container.decodeIfPresent(String.self, forKey: .triggerSourceName)
@@ -485,6 +509,7 @@ extension PerformanceSong {
         try container.encode(transposeEnabled, forKey: .transposeEnabled)
         try container.encode(transposeBaseNote, forKey: .transposeBaseNote)
         try container.encodeIfPresent(bpm, forKey: .bpm)
+        try container.encodeIfPresent(bloom, forKey: .bloom)
         try container.encode(channelStates, forKey: .channelStates)
         try container.encode(order, forKey: .order)
         try container.encodeIfPresent(triggerSourceName, forKey: .triggerSourceName)

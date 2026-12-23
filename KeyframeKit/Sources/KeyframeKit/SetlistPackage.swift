@@ -10,6 +10,36 @@ public struct SetlistPackage: Codable, Equatable, Sendable {
     public var songs: [LibrarySong]
     public var setlists: [LibrarySetlist]
 
+    // Older iPads must still receive their existing shows. They ignore this
+    // extra key instead of opening a guitar show as silent keyboard channels.
+    private enum CodingKeys: CodingKey { case formatVersion, macID, macName, sentAt, songs, setlists, preparedSetlists }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        formatVersion = try c.decode(Int.self, forKey: .formatVersion)
+        macID = try c.decode(UUID.self, forKey: .macID)
+        macName = try c.decode(String.self, forKey: .macName)
+        sentAt = try c.decode(Date.self, forKey: .sentAt)
+        songs = try c.decode([LibrarySong].self, forKey: .songs)
+        let legacy = try c.decode([LibrarySetlist].self, forKey: .setlists)
+        setlists = try c.decodeIfPresent([LibrarySetlist].self, forKey: .preparedSetlists) ?? legacy
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(formatVersion, forKey: .formatVersion)
+        try c.encode(macID, forKey: .macID)
+        try c.encode(macName, forKey: .macName)
+        try c.encode(sentAt, forKey: .sentAt)
+        try c.encode(songs, forKey: .songs)
+        let enhanced = Set(songs.filter(\.usesSoundDesign).map(\.id))
+        let legacy = setlists.filter { set in
+            set.guitar == nil && !set.items.contains { enhanced.contains($0.songID) }
+        }
+        try c.encode(legacy, forKey: .setlists)
+        if legacy.count != setlists.count { try c.encode(setlists, forKey: .preparedSetlists) }
+    }
+
     public init(macID: UUID, macName: String, sentAt: Date = Date(), songs: [LibrarySong], setlists: [LibrarySetlist]) {
         self.macID = macID
         self.macName = macName
@@ -180,9 +210,11 @@ public struct CloudFolder: Sendable {
         try read("Devices")
     }
 
-    private func write(_ item: some Encodable, to path: String) throws {
-        let file = directory.appending(path: path)
-        let data = try Library.encode(item)
+    func write(_ item: some Encodable, to path: String) throws {
+        try writeData(Library.encode(item), to: directory.appending(path: path))
+    }
+
+    func writeData(_ data: Data, to file: URL) throws {
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
         try coordinate { coordinator, error in
             coordinator.coordinate(writingItemAt: file, options: .forReplacing, error: error) { url in
@@ -214,7 +246,7 @@ public struct CloudFolder: Sendable {
 
     #if os(macOS)
     /// Never waits for a download, because every tool reads this first and may be offline.
-    private func data(of file: URL) throws -> Data {
+    func data(of file: URL) throws -> Data {
         let values = try file.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey])
         // Nil for a file that is not in iCloud
         if let status = values.ubiquitousItemDownloadingStatus, status != .current {
@@ -224,7 +256,7 @@ public struct CloudFolder: Sendable {
         return try Self.contents(of: file)
     }
     #else
-    private func data(of file: URL) throws -> Data {
+    func data(of file: URL) throws -> Data {
         // Coordinating downloads the file first if it is only in iCloud
         try coordinate { coordinator, error in
             coordinator.coordinate(readingItemAt: file, options: [], error: error) { url in

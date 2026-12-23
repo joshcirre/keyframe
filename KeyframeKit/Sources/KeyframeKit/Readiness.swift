@@ -48,6 +48,21 @@ public struct Readiness: Codable, Equatable {
 
         let receipt = device?.receipts?.first { $0.setlistID == setlist.id }
         let hasArrived = receipt != nil && receipt?.isDeleted != true && receipt?.revision == (try? setlist.revision(songs: songs))
+        let wanted = Set(setlist.items.map(\.songID))
+        let hasBloom = songs.contains { wanted.contains($0.id) && $0.usesBloom }
+        if setlist.guitar != nil && !hasBloom {
+            problems.append("This guitar setup needs at least one Bloom part.")
+        }
+        if hasBloom, let device, !hasArrived {
+            let inputs = device.channels.filter { $0.kind == .audioInput }
+            if let name = setlist.guitar?.channel {
+                if inputs.filter({ $0.name.caseInsensitiveCompare(name) == .orderedSame }).count != 1 {
+                    problems.append("Choose one existing audio input for Bloom. Check the guitar channel \"\(name)\".")
+                }
+            } else if inputs.count > 1 {
+                problems.append("Choose which audio input feeds Bloom in guitar.channel.")
+            }
+        }
         let reports = setlist.items.map { item in
             guard let song = songs.first(where: { $0.id == item.songID }) else {
                 return SongReport(title: "Missing song", problems: ["This song was deleted or cannot be read."], warnings: [])
@@ -93,15 +108,30 @@ public struct Readiness: Codable, Equatable {
         if item.key == nil && song.key == nil { problems.append("No key.") }
         if item.bpm == nil && song.bpm == nil { problems.append("No BPM.") }
 
+        if let device, song.usesSoundDesign && (device.soundDesignVersion ?? 0) < 1 {
+            problems.append("Update Keyframe on the iPad for Bloom and patch recall, then open Mac setlists.")
+        }
+        if song.usesBloom, let device, !device.plugins.contains(where: { $0.id == GuitarSetup.bloomID && $0.kind == .effect }) {
+            problems.append("Install the Bloom audio effect on \(device.name).")
+        }
         let elements = song.elements ?? []
         for element in elements {
             if element.plugin == nil && element.channel == nil {
                 problems.append("\"\(element.name)\" has no plugin or channel.")
             }
-            if element.bloomPart != nil {
-                problems.append("Keyframe cannot be played by Bloom yet, so nothing plays \"\(element.name)\". Leave out bloomPart if the performer plays it.")
-            }
             guard let device else { continue }
+            if let plugin = element.plugin, let kind = device.plugins.first(where: { $0.id == plugin })?.kind,
+               element.channel == nil && kind != .instrument {
+                problems.append("\"\(element.name)\" needs an instrument, not an effect or MIDI processor.")
+            }
+            if let patch = element.patch, patch.voice == nil, let plugin = element.plugin {
+                if let scan = device.sounds?.first(where: { $0.plugin == plugin }), scan.separate != true, (scan.issue == nil || !scan.presets.isEmpty || !scan.parameters.isEmpty) {
+                    do { try scan.validate(patch) }
+                    catch { problems.append("\(element.name): \(error.localizedDescription)") }
+                } else if !hasArrived {
+                    warnings.append("Check \(element.name) on the iPad. The AU patch could not be verified from this inventory.")
+                }
+            }
             if let plugin = element.plugin, !device.plugins.contains(where: { $0.id == plugin }) {
                 problems.append("\"\(element.name)\" needs \(plugin), which is not on \(device.name).")
             }
@@ -112,6 +142,8 @@ public struct Readiness: Codable, Equatable {
                     problems.append("\"\(element.name)\" uses the channel \"\(channel)\", which \(reason) on \(device.name).")
                 } else if let plugin = element.plugin, !matches[0].plugins.contains(plugin) {
                     problems.append("\"\(element.name)\" uses the channel \"\(channel)\", but \(plugin) is not on that channel. Give only the plugin or only the channel.")
+                } else if element.bloomPart != nil && matches[0].kind != .instrument {
+                    problems.append("\(element.name) needs an instrument for Bloom to play.")
                 } else if hasNoInstrument(matches[0], on: device) {
                     problems.append("\"\(element.name)\" uses the channel \"\(channel)\", which has no instrument on \(device.name).")
                 }
@@ -133,10 +165,6 @@ public struct Readiness: Codable, Equatable {
 
         let sections = song.sections ?? []
         if sections.isEmpty { warnings.append("No sections.") }
-        let hasBloom = elements.contains { $0.bloomPart != nil }
-        for section in sections where hasBloom && (section.chords ?? []).isEmpty {
-            warnings.append("Section \"\(section.name)\" has no chords for Bloom.")
-        }
         let used = Set(sections.flatMap { ($0.elements ?? []).filter { $0.level > 0 }.map(\.element) })
         for element in elements where !sections.isEmpty && !used.contains(element.name) {
             warnings.append("\"\(element.name)\" is not heard in any section.")

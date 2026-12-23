@@ -18,6 +18,7 @@ final class MacSync {
     }
 
     let receiver: SetlistReceiver
+    let sounds: SoundLibrary
     /// Nil until it is known.
     private(set) var isCloudOn: Bool?
     private(set) var pairedMacs: [Pairing] = []
@@ -51,6 +52,7 @@ final class MacSync {
         let key = "macSyncDeviceID"
         deviceID = KeyframeApp.preferences.string(forKey: key).flatMap(UUID.init) ?? UUID()
         KeyframeApp.preferences.set(deviceID.uuidString, forKey: key)
+        sounds = SoundLibrary(directory: directory.appending(path: "Sounds"), device: deviceID)
 
         host = NearbyHost(deviceID: deviceID, deviceName: UIDevice.current.name, pairings: pairings) { [weak self] package in
             guard let self else { throw CancellationError() }
@@ -198,7 +200,7 @@ final class MacSync {
         problem = problems.isEmpty ? nil : "iCloud: " + problems.joined(separator: "\n")
     }
 
-    private func cloudFolder() async -> CloudFolder? {
+    func cloudFolder() async -> CloudFolder? {
         #if DEBUG && targetEnvironment(simulator)
         if Walkthrough.enabled {
             return Walkthrough.scenario == "mac-show" ? CloudFolder(directory: Walkthrough.exchange) : nil
@@ -210,9 +212,10 @@ final class MacSync {
         }
     }
 
-    private func publish(to cloud: CloudFolder) async throws {
+    func publish(to cloud: CloudFolder) async throws {
         let inventory = await inventory()
         try await cloudQueue.run { try cloud.publish(inventory) }
+        try await sounds.publishDetails(inventory, to: cloud)
     }
 
     // MARK: - Inventory
@@ -224,7 +227,7 @@ final class MacSync {
         let key = "macSyncLastPublished"
         let publishedAt = Date().after(KeyframeApp.preferences.object(forKey: key) as? Date)
         KeyframeApp.preferences.set(publishedAt, forKey: key)
-        return DeviceInventory(
+        var inventory = DeviceInventory(
             id: deviceID,
             name: UIDevice.current.name,
             publishedAt: publishedAt,
@@ -238,9 +241,12 @@ final class MacSync {
             },
             receipts: receipts
         )
+        inventory.soundDesignVersion = 1
+        inventory.sounds = await sounds.inventory(plugins)
+        return inventory
     }
 
-    private func installedPlugins() async -> [DeviceInventory.Plugin] {
+    func installedPlugins() async -> [DeviceInventory.Plugin] {
         let scan = pluginScan ?? Task.detached(priority: .utility) { DeviceInventory.Plugin.installed() }
         pluginScan = scan
         return await scan.value
@@ -265,7 +271,9 @@ extension DeviceInventory.Plugin {
                 let codes = Codes(
                     type: description.componentType, subtype: description.componentSubType, manufacturer: description.componentManufacturer
                 )
-                return Self(id: codes.id, name: component.name, manufacturer: component.manufacturerName, kind: kind)
+                var plugin = Self(id: codes.id, name: component.name, manufacturer: component.manufacturerName, kind: kind)
+                plugin.version = SoundInspector.version(UInt32(truncatingIfNeeded: component.version))
+                return plugin
             }
         }
     }

@@ -58,6 +58,7 @@ struct PerformanceView: View {
                 VStack(spacing: 0) {
                     if viewMode == .perform {
                         performanceToolbar
+                        if audioEngine.bloom.scene != nil { BloomStageBar() }
                         performanceSurface
                     } else {
                         editHeader

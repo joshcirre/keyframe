@@ -535,6 +535,67 @@ final class MIDIEngine {
     @ObservationIgnored var onVolumeNoteControl: ((Int, Int, Int, String?) -> Void)? // (note, velocity, channel, sourceName) - for fader control
     @ObservationIgnored var onFaderControl: ((Int, Int, Int, String?) -> Void)? // (cc, value, channel, sourceName) - for fader control
 
+    // MARK: - Acoustic footswitches
+
+    enum GuitarAction: String, CaseIterable {
+        case next, previous, bloom
+        var name: String {
+            switch self {
+            case .next: "Next section"
+            case .previous: "Previous section"
+            case .bloom: "Toggle Bloom"
+            }
+        }
+    }
+
+    @ObservationIgnored var onGuitarAction: ((GuitarAction) -> Void)?
+    @ObservationIgnored private var heldGuitarActions: Set<GuitarAction> = []
+    private(set) var guitarInputs: [String: ControlMIDIInput] = [:]
+
+    func mapGuitarAction(_ action: GuitarAction, input: ControlMIDIInput?) -> String? {
+        if let input {
+            if input.messageType == .controlChange, panicCC == input.number,
+               (panicCCChannel == 0 || panicCCChannel == input.channel),
+               (panicCCSourceName == nil || panicCCSourceName == input.sourceName) {
+                return "This switch is mapped to Panic."
+            }
+            if let other = GuitarAction.allCases.first(where: { $0 != action && guitarInputs[$0.rawValue] == input }) {
+                return "This switch is mapped to \(other.name)."
+            }
+            if sessionStore.controlBindings.contains(where: { binding in
+                binding.isEnabled && binding.input.number == input.number && binding.input.messageType == input.messageType
+                    && (binding.input.sourceName == nil || binding.input.sourceName == input.sourceName)
+                    && (binding.input.channel == nil || binding.input.channel == input.channel)
+            }) {
+                return "This switch is already mapped in MIDI controls."
+            }
+            if input.messageType == .noteOn, let song = sessionStore.currentSession.songs.first(where: {
+                $0.triggerNote == input.number && ($0.triggerChannel == nil || $0.triggerChannel == input.channel)
+                    && ($0.triggerSourceName == nil || $0.triggerSourceName == input.sourceName)
+            }) {
+                return "This note selects \(song.name)."
+            }
+        }
+        heldGuitarActions.remove(action)
+        guitarInputs[action.rawValue] = input
+        defaults.set(try? JSONEncoder().encode(guitarInputs), forKey: "guitarInputs")
+        return nil
+    }
+
+    /// One step per press. A learned switch belongs to its port and channel,
+    /// and remains available for ordinary keyboard work outside guitar sets.
+    private func guitarSwitch(_ type: ControlMIDIMessageType, _ number: UInt8, _ value: UInt8,
+                              _ channel: Int, _ source: String?) -> Bool {
+        guard !guitarInputs.isEmpty, !isLearningMode, !isCCLearningMode,
+              let onGuitarAction, sessionStore.currentSession.activeSong?.bloom != nil else { return false }
+        let input = ControlMIDIInput(messageType: type, number: Int(number), channel: channel, sourceName: source)
+        guard let action = GuitarAction.allCases.first(where: { guitarInputs[$0.rawValue] == input }) else { return false }
+        let down = type == .noteOn ? value > 0 : value >= 64
+        if !down { heldGuitarActions.remove(action) }
+        else if heldGuitarActions.insert(action).inserted { onGuitarAction(action) }
+        return true
+    }
+
     // MARK: - Unified Control Binding Learn
 
     var isControlBindingLearning = false
@@ -856,6 +917,10 @@ final class MIDIEngine {
     init(defaults: UserDefaults, sessionStore: SessionStore) {
         self.defaults = defaults
         self.sessionStore = sessionStore
+        if let data = defaults.data(forKey: "guitarInputs"),
+           let inputs = try? JSONDecoder().decode([String: ControlMIDIInput].self, from: data) {
+            guitarInputs = inputs
+        }
         loadChordPadSettings()
         loadOutputSettings()
 
@@ -1605,6 +1670,8 @@ final class MIDIEngine {
             return
         }
 
+        if guitarSwitch(.noteOn, note, velocity, midiChannel, sourceName) { return }
+
         // MIDI Learn mode - intercept note and call callback
         if isLearningMode {
             DispatchQueue.main.async { [weak self] in
@@ -1711,6 +1778,7 @@ final class MIDIEngine {
             return
         }
 
+        if guitarSwitch(.noteOn, note, 0, midiChannel, sourceName) { return }
         let exactSourceKey = noteTrackingKey(sourceName: sourceName, channel: channel, note: note)
         let wasConsumed = consumedNotes.remove(exactSourceKey) != nil
 
@@ -1789,6 +1857,8 @@ final class MIDIEngine {
             panicAllNotesOff()
             return
         }
+
+        if guitarSwitch(.controlChange, cc, value, midiChannel, sourceName) { return }
 
         // Fader control callback (for mapped CC controls)
         DispatchQueue.main.async { [weak self] in
@@ -2412,6 +2482,8 @@ final class MIDIEngine {
     /// Silence every instrument. Never skipped: a synth can be stuck on a note, or on a
     /// sustain pedal that was unplugged, while nothing is tracked here.
     func panicAllNotesOff() {
+        audioEngine?.bloom.panic()
+        heldGuitarActions.removeAll()
         releaseAllNotes()
         consumedNotes.removeAll()
         channelStrips.forEach { $0.forgetPedals() }

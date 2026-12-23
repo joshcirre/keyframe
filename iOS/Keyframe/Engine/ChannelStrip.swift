@@ -1,5 +1,6 @@
 import AVFoundation
 import AudioToolbox
+import KeyframeKit
 import UIKit
 
 // MARK: - Plugin Slots
@@ -43,6 +44,7 @@ struct PluginSlot: Identifiable {
 
     /// Saved preset waiting to be applied once the plugin loads.
     fileprivate var pendingState: Data?
+    fileprivate(set) var patch: SoundPatch?
     /// The saved preset could not be read, so it must not be replaced by the live state.
     fileprivate(set) var keepsSavedState = false
     /// Identifies the newest load attempt so older results can be ignored.
@@ -59,6 +61,7 @@ struct PluginSlot: Identifiable {
         componentDescription = config.audioComponentDescription
         isBypassed = config.isBypassed
         pendingState = config.presetData
+        patch = config.patch
     }
 
     fileprivate init(id: UUID, name: String, componentDescription: AudioComponentDescription) {
@@ -152,11 +155,45 @@ final class ChannelStrip: Identifiable {
 
     @ObservationIgnored var onMixerStateChanged: (() -> Void)?
 
+    @ObservationIgnored private var levelRamp: Task<Void, Never>?
+    @ObservationIgnored private var recallingLevel = false
+    var audibleGain: Float { mixer.outputVolume }
+
+    /// A section writes its final state once, so saving during the fade never
+    /// captures a half-faded patch. A fader touch or new recall takes over at once.
+    func transition(volume next: Float?, mute: Bool?, seconds: Double) {
+        levelRamp?.cancel()
+        let from = audibleGain
+        recallingLevel = true
+        if let next { volume = next }
+        if let mute { isMuted = mute }
+        recallingLevel = false
+        let to: Float = isMuted ? 0 : pow(volume, 2.2)
+        guard seconds.isFinite, seconds > 0, from != to else {
+            mixer.outputVolume = to
+            return
+        }
+        let start = CACurrentMediaTime()
+        levelRamp = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(12)) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                let x = Float(min(1, (CACurrentMediaTime() - start) / min(seconds, 120)))
+                self.mixer.outputVolume = x == 1 ? to : from + (to - from) * x * x * (3 - 2 * x)
+                if x == 1 { return }
+            }
+        }
+    }
+
+    private func setMixerLevel() {
+        guard !recallingLevel else { return }
+        levelRamp?.cancel()
+        mixer.outputVolume = isMuted ? 0 : pow(volume, 2.2)
+    }
+
     var volume: Float = 1.0 {
         didSet {
-            if !isMuted {
-                mixer.outputVolume = pow(volume, 2.2)
-            }
+            setMixerLevel()
             if oldValue != volume {
                 onMixerStateChanged?()
             }
@@ -174,7 +211,7 @@ final class ChannelStrip: Identifiable {
 
     var isMuted: Bool = false {
         didSet {
-            mixer.outputVolume = isMuted ? 0 : pow(volume, 2.2)
+            setMixerLevel()
             if oldValue != isMuted {
                 onMixerStateChanged?()
             }
@@ -193,6 +230,7 @@ final class ChannelStrip: Identifiable {
 
     /// MIDI source name this strip responds to (nil = any source, "__none__" = disabled)
     var midiSourceName: String? = "__none__"
+    private(set) var bloomSlot: Int?
 
     /// Whether scale filtering is applied to incoming MIDI
     var scaleFilterEnabled: Bool = true
@@ -296,9 +334,11 @@ final class ChannelStrip: Identifiable {
     /// Apply MIDI routing and mappings. Mixer values are left alone because the live strip
     /// is the source of truth for them while playing.
     func applyRouting(_ config: ChannelConfiguration) {
+        name = config.name
         audioOutputPairIndex = config.audioOutputPairIndex
         midiChannel = config.midiChannel
         midiSourceName = config.midiSourceName
+        bloomSlot = config.bloomSlot
         scaleFilterEnabled = config.scaleFilterEnabled
         isChordPadTarget = config.isChordPadTarget
         isSingleNoteTarget = config.isSingleNoteTarget
@@ -353,7 +393,13 @@ final class ChannelStrip: Identifiable {
         }
         guard let slot = slot(id) else { return false }
 
-        let result = await instantiate(slot.componentDescription)
+        let result: Result<AVAudioUnit, Error>
+        if let patch = slot.patch, patch.voice != nil {
+            do { result = .success(try await PatchLoader.sampler(patch)) }
+            catch { result = .failure(error) }
+        } else {
+            result = await instantiate(slot.componentDescription)
+        }
 
         // The channel may have been removed, or this load superseded, while waiting.
         guard let engine, let current = self.slot(id),
@@ -364,9 +410,16 @@ final class ChannelStrip: Identifiable {
 
         switch result {
         case .success(let audioUnit):
+            let state = current.patch?.voice == nil ? deserializeAUState(current.pendingState) : nil
+            if let patch = current.patch, patch.voice == nil, state == nil {
+                do { try PatchLoader.apply(patch, to: audioUnit.auAudioUnit) }
+                catch {
+                    updateSlot(id) { $0.status = .failed(PluginLoadMessage(error, afterRetry: current.attempt > 1)) }
+                    return false
+                }
+            }
             engine.attach(audioUnit)
             applyMusicalContext(to: audioUnit.auAudioUnit)
-            let state = deserializeAUState(current.pendingState)
             if let state {
                 audioUnit.auAudioUnit.fullState = state
             }
@@ -431,6 +484,7 @@ final class ChannelStrip: Identifiable {
         guard let audioUnit = slot.audioUnit else { return }
         // Clear blocks before detaching to avoid dangling references
         audioUnit.auAudioUnit.musicalContextBlock = nil
+        if !audioUnit.auAudioUnit.midiOutputNames.isEmpty { audioUnit.auAudioUnit.midiOutputEventBlock = nil }
         audioUnit.auAudioUnit.transportStateBlock = nil
         engine?.detach(audioUnit)
     }
@@ -622,6 +676,7 @@ final class ChannelStrip: Identifiable {
         effectSlots[index].isBypassed = bypassed
         guard let auUnit = effectSlots[index].audioUnit?.auAudioUnit else { return }
         auUnit.shouldBypassEffect = bypassed
+        if !auUnit.midiOutputNames.isEmpty { onChainRebuilt?() }
 
         // If bypass didn't work, some AUv3s don't support it - log a warning
         if auUnit.shouldBypassEffect != bypassed {
@@ -1155,6 +1210,7 @@ final class ChannelStrip: Identifiable {
     /// much work it is.
     func captureState(ofSlot id: UUID, into config: inout ChannelConfiguration) {
         guard let slot = slot(id), let audioUnit = slot.audioUnit else { return }
+        guard slot.patch?.voice == nil else { return }
         let data = slot.keepsSavedState ? nil : serializeAUState(audioUnit.auAudioUnit.fullState)
 
         if config.instrument?.id == id {
@@ -1199,6 +1255,7 @@ final class ChannelStrip: Identifiable {
 
     /// Forget the graph without touching it, for when the system has already torn it down.
     func discard() {
+        levelRamp?.cancel()
         engine = nil
         onMixerStateChanged = nil
         onChainRebuilt = nil

@@ -3257,3 +3257,35 @@ private final class LoopbackHost: @unchecked Sendable {
         }
     }
 }
+
+extension WalkthroughTests {
+    func testScanAndMakePortablePreviewsAwayFromStage() throws {
+        // mac-show creates its own exchange folder. No iCloud or third-party
+        // AU is needed to test preview consent, scanning and navigation.
+        app.launchEnvironment["KEYFRAME_UI_LIBRARY"] = UUID().uuidString
+        try start("mac-show")
+        button("home.sync").tap()
+        button("sync.sounds").tap()
+        let search = app.textFields["sounds.search"]
+        XCTAssertTrue(search.waitForExistence(timeout: 10))
+        search.tap()
+        search.typeText("sampler")
+        button("sounds.unit.aumu/samp/appl").tap()
+        let listen = app.buttons["sounds.listen.Warm pad"]
+        XCTAssertFalse(listen.exists)
+        button("sounds.preview").tap()
+        app.alerts.buttons["Cancel"].tap()
+        XCTAssertFalse(listen.exists)
+        button("sounds.preview").tap()
+        app.alerts.buttons["Make previews"].tap()
+        XCTAssertTrue(listen.waitForExistence(timeout: 22))
+        XCTAssertTrue(app.buttons["sounds.preview"].waitForExistence(timeout: 30))
+        XCTAssertTrue(listen.isEnabled)
+        snap("sampler-previews")
+        button("sounds.back").tap()
+        XCTAssertTrue(app.buttons["sounds.unit.aumu/samp/appl"].exists)
+        button("editor.done").tap()
+        XCTAssertTrue(button("sync.sounds").isHittable)
+        XCTAssertFalse(app.buttons["performance.edit"].exists)
+    }
+}

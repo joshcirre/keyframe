@@ -168,7 +168,11 @@ class MacEngineTestCase: XCTestCase {
         PluginWindowManager.shared.documentIsClean()
         audioEngine = nil
         engine = nil
+        // This suite lives inside the disposable directory. Let cfprefsd
+        // finish its queued write before removing the directory under it.
         defaults.removePersistentDomain(forName: suiteName)
+        defaults.synchronize()
+        defaults = nil
         try FileManager.default.removeItem(at: directory)
     }
 

@@ -133,6 +133,7 @@ final class PerformanceCoordinator {
     /// Route engine, MIDI and remote events here.
     func connect() {
         midiEngine.setAudioEngine(audioEngine)
+        midiEngine.onGuitarAction = { [weak self] action in self?.guitarAction(action) }
 
         audioEngine.onChannelMixerChanged = { [weak self] strip in
             guard let self else { return }
@@ -320,6 +321,21 @@ final class PerformanceCoordinator {
 
     // MARK: - Songs
 
+    func guitarAction(_ action: MIDIEngine.GuitarAction) {
+        let session = sessionStore.currentSession
+        guard isReady, !audioEngine.isRestoringPlugins, session.activeSong?.bloom != nil,
+              let index = session.songs.firstIndex(where: { $0.id == session.activeSongId }) else { return }
+        switch action {
+        case .bloom:
+            guard audioEngine.isRunning, !audioEngine.isInputSilenced else { return }
+            audioEngine.bloom.setEnabled(!audioEngine.bloom.isEnabled)
+        case .next, .previous:
+            let next = index + (action == .next ? 1 : -1)
+            guard session.songs.indices.contains(next) else { return }
+            activateSong(session.songs[next])
+        }
+    }
+
     /// Switch to a song someone picked by touch, MIDI or remote.
     func activateSong(_ song: PerformanceSong) {
         leaveFreeMode()
@@ -342,9 +358,7 @@ final class PerformanceCoordinator {
 
     private func apply(_ song: PerformanceSong) {
         applyMusicalSettings(song)
-        audioEngine.performMixerBatch {
-            audioEngine.applyChannelStates(song.channelStates)
-        }
+        audioEngine.recall(song)
         lastRecalledSong = song
     }
 

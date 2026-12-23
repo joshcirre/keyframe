@@ -338,6 +338,8 @@ struct KeyframeMacApp: App {
 
             // Setlist menu
             CommandMenu("Setlist") {
+                Button("iPad Sounds…") { openWindow(id: "ipad-sounds") }
+                    .keyboardShortcut("i", modifiers: [.command, .shift])
                 Button("Show Setlist") {
                     openWindow(id: "setlist")
                 }
@@ -398,6 +400,12 @@ struct KeyframeMacApp: App {
         }
         .defaultSize(width: 800, height: 600)
         .keyboardShortcut("l", modifiers: .command)
+
+        Window("iPad Sounds", id: "ipad-sounds") {
+            IPadSoundsView()
+                .frame(minWidth: 780, minHeight: 510)
+        }
+        .defaultSize(width: 1000, height: 690)
 
         // Settings window
         Settings {

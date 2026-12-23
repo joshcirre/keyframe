@@ -795,11 +795,12 @@ extension ChannelConfiguration {
         case audioOffline = "Audio input offline"
         case micDenied = "Mic access off"
         case padsOnly = "ChordPad only"
+        case guitar = "Bloom guitar follow"
         case padReserved = "Reserved for ChordPad"
         case padSetup = "Set up ChordPad"
         case padOffline = "ChordPad offline"
 
-        var isWarning: Bool { self != .padsOnly }
+        var isWarning: Bool { self != .padsOnly && self != .guitar }
 
         var shortLabel: String {
             switch self {
@@ -808,6 +809,7 @@ extension ChannelConfiguration {
             case .micDenied: "Mic off"
             case .midiOffline, .audioOffline, .padOffline: "Offline"
             case .padsOnly: "ChordPad"
+            case .guitar: "Bloom"
             case .padReserved: "Reserved"
             case .padSetup: "Set up"
             }
@@ -867,6 +869,7 @@ extension ChannelConfiguration {
             return inputIsOffline(audio: audio, midi: midi) ? .audioOffline : nil
         }
         guard instrument != nil else { return .missingInstrument }
+        if bloomSlot != nil && midiSourceName == "__none__" { return .guitar }
         if let route = exclusivePadRoute(midi: midi) { return route.notice }
         if inputIsOffline(audio: audio, midi: midi) { return .midiOffline }
         return midiSourceName == "__none__" ? .midiOff : nil
