@@ -1,4 +1,5 @@
 import AVFoundation
+import CryptoKit
 import KeyframeKit
 import UIKit
 
@@ -58,6 +59,22 @@ final class MacSync {
             guard let self else { throw CancellationError() }
             return try await self.receiveNearby(package)
         }
+        host.onReportRequested = { [weak self] in
+            guard let self else { throw CancellationError() }
+            return await self.inventory()
+        }
+        host.onSoundRequested = { [weak self] request in
+            guard let self else { throw CancellationError() }
+            let cloud = request.clip != nil ? await self.cloudFolder() : nil
+            return try await self.sounds.nearbySound(request, installed: self.installedPlugins(), cloud: cloud)
+        }
+        host.onProbeRequested = { [weak self] request in
+            guard let self else { throw CancellationError() }
+            return try await self.sounds.soundCheck(request, installed: { await self.installedPlugins() },
+                                                    channels: self.store.currentSession.channels) {
+                self.isRunning && !AudioEngine.shared.isRunning && !AudioEngine.shared.isRestoringPlugins
+            }
+        }
         host.onPairingEnded = { [weak self] _ in
             self?.offer = nil
             self?.loadPairings()
@@ -114,6 +131,7 @@ final class MacSync {
 
     func stop() {
         isRunning = false
+        sounds.allowChecks(false)
         host.stop()
         offer = nil
     }
@@ -223,6 +241,9 @@ final class MacSync {
     private func inventory() async -> DeviceInventory {
         let plugins = await installedPlugins()
         let receipts = await receiver.checkedReceipts(plugins: plugins)
+        // A vendor's native state may include several MB of samples.
+        let session = store.currentSession
+        let channels = await Task.detached(priority: .utility) { session.channels.map(\.studioReport) }.value
         // Always later than the one before, also after the clock was set back
         let key = "macSyncLastPublished"
         let publishedAt = Date().after(KeyframeApp.preferences.object(forKey: key) as? Date)
@@ -232,13 +253,7 @@ final class MacSync {
             name: UIDevice.current.name,
             publishedAt: publishedAt,
             plugins: plugins,
-            channels: store.currentSession.channels.map { channel in
-                .init(
-                    id: channel.id, name: channel.name,
-                    plugins: ([channel.instrument].compactMap { $0 } + channel.effects).map(\.inventoryID),
-                    kind: channel.kind == .instrument ? .instrument : .audioInput
-                )
-            },
+            channels: channels,
             receipts: receipts
         )
         inventory.soundDesignVersion = 1
@@ -250,6 +265,27 @@ final class MacSync {
         let scan = pluginScan ?? Task.detached(priority: .utility) { DeviceInventory.Plugin.installed() }
         pluginScan = scan
         return await scan.value
+    }
+}
+
+extension ChannelConfiguration {
+    var studioReport: DeviceInventory.Channel {
+        let chain = [instrument].compactMap { $0 } + effects
+        var result = DeviceInventory.Channel(id: id, name: name, plugins: chain.map(\.inventoryID),
+                                             kind: kind == .instrument ? .instrument : .audioInput)
+        result.volume = Double(volume)
+        result.pan = Double(pan)
+        guard kind == .instrument, let instrument else { return result }
+        result.instrumentMatch = StudioProbe.match(plugin: instrument.inventoryID, patch: instrument.patch, slot: bloomSlot)
+        result.hasNativeSound = (instrument.patch?.voice == nil && instrument.presetData != nil)
+            || effects.contains(where: { !$0.isBypassed }) || instrument.isBypassed
+        result.octaveTranspose = octaveTranspose
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        if let state = try? encoder.encode(chain) {
+            result.soundRevision = Data(SHA256.hash(data: state)).base64EncodedString()
+        }
+        return result
     }
 }
 

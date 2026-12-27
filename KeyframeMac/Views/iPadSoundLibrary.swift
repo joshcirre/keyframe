@@ -12,15 +12,31 @@ final class IPadSoundLibrary {
     private(set) var reading = false
     private(set) var message: String?
     private(set) var playing: UUID?
+    private(set) var playingVoice: SoundPatch?
+    private(set) var checking = false
 
     @ObservationIgnored private var request = UUID()
-    @ObservationIgnored private var player: AVAudioPlayer?
+    @ObservationIgnored var onWillPlay: (() -> Void)?
+    @ObservationIgnored private let output = StudioPreviewOutput()
     @ObservationIgnored private var playback: Task<Void, Never>?
+    typealias SoundLookup = @Sendable (NearbySoundRequest) async throws -> NearbySoundReply
+    @ObservationIgnored private var nearby: SoundLookup?
+    @ObservationIgnored private var paired = Set<UUID>()
     @ObservationIgnored private let defaults: UserDefaults
     private static let key = "KeyframeSoundsFolder"
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+    }
+
+    /// Studio owns its folder grant and may also have newer nearby inventories.
+    /// Keep the standalone sound browser's read-only bookmark independent.
+    func attach(_ url: URL?, devices: [DeviceInventory], paired: Set<UUID> = [], nearby: SoundLookup? = nil) {
+        if folder != url { stop() }
+        folder = url
+        self.devices = devices
+        self.paired = paired
+        self.nearby = nearby
     }
 
     func reopen() async {
@@ -93,52 +109,93 @@ final class IPadSoundLibrary {
         stop()
         reading = false
         devices = []
+        paired = []
+        nearby = nil
         folder = nil
         message = nil
         defaults.removeObject(forKey: Self.key)
     }
 
     func details(_ report: PluginSounds, device: UUID) async throws -> PluginSounds {
-        guard report.separate == true, let folder else { return report }
-        return try await Task.detached(priority: .userInitiated) {
-            try Self.access(folder) { try $0.loadSounds(report, device: device) }
-        }.value
+        guard report.separate == true else { return report }
+        let request = NearbySoundRequest(report, device: device)
+        if let folder {
+            do {
+                return try await Task.detached(priority: .userInitiated) {
+                    try Self.access(folder) { try $0.loadSounds(report, device: device) }
+                }.value
+            } catch { if !paired.contains(device) { throw error } }
+        }
+        try Task.checkCancellation()
+        guard paired.contains(device), let nearby, case .catalog(let detail) = try await nearby(request) else {
+            throw LibraryError("Connect the Keyframe folder in iCloud Drive or pair with this iPad to open the full sound catalog.")
+        }
+        return detail
     }
 
     func stop() {
         playback?.cancel()
         playback = nil
-        player?.stop()
-        player = nil
         playing = nil
+        playingVoice = nil
+        checking = false
     }
 
+    func clearMessage() { message = nil }
+
     func audio(_ clip: UUID, unit: String, device: DeviceInventory) async throws -> Data {
-        guard let folder else { throw LibraryError("Connect the Keyframe folder first.") }
-        return try await Task.detached(priority: .userInitiated) {
-            try Self.access(folder) { cloud in
-                let file = try cloud.audition(clip, plugin: unit, device: device)
-                return try Data(contentsOf: file)
-            }
-        }.value
+        if let folder {
+            do {
+                return try await Task.detached(priority: .userInitiated) {
+                    try Self.access(folder) { cloud in
+                        let file = try cloud.audition(clip, plugin: unit, device: device)
+                        return try Data(contentsOf: file)
+                    }
+                }.value
+            } catch { if !paired.contains(device.id) { throw error } }
+        }
+        try Task.checkCancellation()
+        guard let report = device.sounds?.first(where: { $0.plugin == unit }),
+              paired.contains(device.id), let nearby,
+              case .audio(let bytes) = try await nearby(.init(report, device: device.id, clip: clip)) else {
+            throw LibraryError("Connect iCloud Drive or pair with the iPad that made this preview.")
+        }
+        return bytes
     }
 
     func listen(_ clip: UUID, unit: String, device: DeviceInventory) {
         let pause = playing == clip
         stop()
         guard !pause else { return }
-        message = nil
         playing = clip
+        play { try await self.audio(clip, unit: unit, device: device) }
+    }
+
+    func listen(_ patch: SoundPatch) {
+        let pause = playingVoice == patch
+        stop()
+        guard !pause else { return }
+        playingVoice = patch
+        play {
+            let work = Task.detached(priority: .userInitiated) { try VoiceAudition.render(patch) }
+            return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
+        }
+    }
+
+    func check(_ source: @escaping @MainActor () async throws -> Data) {
+        stop()
+        checking = true
+        play { try await VoiceAudition.wave(source()) }
+    }
+
+    private func play(_ source: @escaping @MainActor () async throws -> Data) {
+        onWillPlay?()
+        message = nil
         playback = Task {
             defer { if !Task.isCancelled { stop() } }
             do {
-                let data = try await audio(clip, unit: unit, device: device)
-                try Task.checkCancellation()
-                let player = try AVAudioPlayer(data: data)
-                player.volume = 0.5
-                self.player = player
-                guard player.play() else { throw LibraryError("This preview couldn't play. Check the Mac audio output.") }
-                try await Task.sleep(for: .seconds(player.duration))
+                let data = try await source()
+                try await output.play(data, through: RehearsalOutput.saved(in: defaults)?.id)
             } catch {
                 if !Task.isCancelled { message = error.localizedDescription }
             }
@@ -146,17 +203,86 @@ final class IPadSoundLibrary {
     }
 }
 
+protocol StudioClipPlayer: AnyObject {
+    var volume: Float { get set }
+    var duration: TimeInterval { get }
+    func prepareToPlay() -> Bool
+    func play() -> Bool
+    func stop()
+}
+
+extension AVAudioPlayer: StudioClipPlayer {}
+
+/// Core Audio can wait for a disconnected device while preparing a player.
+/// Keep it off the editor's main actor. A delayed clip must never start after
+/// the user has stopped it, changed sounds or closed the window.
+actor StudioPreviewOutput {
+    private let makePlayer: @Sendable (Data, String?) throws -> StudioClipPlayer
+    private let timeout: Double
+    private var active: StudioClipPlayer?
+    private var generation = UUID()
+
+    init(timeout: Double = 8, makePlayer: @escaping @Sendable (Data, String?) throws -> StudioClipPlayer = { data, uid in
+        let selected = try RehearsalOutput.check(uid, system: uid == nil ? RehearsalOutput.systemDevice : 0)
+        let player = try AVAudioPlayer(data: data)
+        player.currentDevice = selected
+        guard player.currentDevice == selected else {
+            throw LibraryError("Choose a connected rehearsal output with the speaker button.")
+        }
+        return player
+    }) {
+        self.timeout = timeout
+        self.makePlayer = makePlayer
+    }
+
+    func play(_ data: Data, through uid: String? = nil) async throws {
+        try Task.checkCancellation()
+        let ticket = UUID()
+        generation = ticket
+        active?.stop()
+        active = nil
+        let make = makePlayer
+        let player = try await StageOpening<StudioClipPlayer>().wait(seconds: timeout,
+            problem: "Mac audio couldn’t open. Use the speaker button to choose a rehearsal output.") { done in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    guard done.pending else { return }
+                    let candidate = try make(data, uid)
+                    candidate.volume = 0.5
+                    guard done.pending, candidate.prepareToPlay() else {
+                        candidate.stop()
+                        throw LibraryError("This preview couldn't play. Check the Mac audio output.")
+                    }
+                    if !done.finish(.success(candidate)) { candidate.stop() }
+                } catch { done.finish(.failure(error)) }
+            }
+        }
+        guard ticket == generation else { player.stop(); throw CancellationError() }
+        active = player
+        defer {
+            if active === player {
+                player.stop()
+                active = nil
+            }
+        }
+        try Task.checkCancellation()
+        guard player.play() else { throw LibraryError("This preview couldn't play. Check the Mac audio output.") }
+        try await Task.sleep(for: .seconds(player.duration))
+    }
+}
+
 struct IPadPatchDraft {
     var voice: SoundPatch.Voice?
     var preset: PluginSounds.Preset?
     var edits: [String: Double] = [:]
+    var order: [String] = []
 
     var isEmpty: Bool { voice == nil && preset == nil && edits.isEmpty }
 
     /// No preview IDs, raw AU states or sandbox URLs belong in a song.
     func patch(for plugin: DeviceInventory.Plugin, report: PluginSounds?) throws -> SoundPatch {
         guard plugin.kind == .instrument else { throw LibraryError("Choose an instrument.") }
-        let controls = edits.keys.sorted().compactMap { path in
+        let controls = (order + edits.keys.filter { !order.contains($0) }.sorted()).compactMap { path in
             edits[path].map { SoundPatch.Control(path: path, value: $0) }
         }
         let patch = SoundPatch(voice: voice, preset: preset?.name, number: preset?.number,

@@ -1,0 +1,4 @@
+module BloomCore {
+    header "BloomPreview.h"
+    export *
+}

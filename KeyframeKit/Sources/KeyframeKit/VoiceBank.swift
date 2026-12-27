@@ -22,9 +22,7 @@ public enum VoiceBank {
         }
     }
 
-    public static func make(_ patch: SoundPatch) throws -> Data {
-        try patch.validate(plugin: SoundPatch.samplerID)
-        guard let voice = patch.voice else { throw LibraryError("Choose a Keyframe voice.") }
+    private static func program(_ voice: SoundPatch.Voice) -> Tone {
         let tone: Tone
         switch voice {
         case .halo:    tone = Tone(0.32, 1.5, 24, 1.2, [1, 0.40, 0.20, 0.12, 0.04, 0.03], 0.30)
@@ -37,6 +35,18 @@ public enum VoiceBank {
         case .organ:   tone = Tone(0.03, 0.8, 10, 0.12, [1, 0.53, 0.32, 0.16, 0, 0.075], 0.04)
         }
 
+        return tone
+    }
+
+    public static func defaults(for voice: SoundPatch.Voice) -> (attack: Double, release: Double, tone: Double) {
+        let preset = program(voice)
+        return (preset.attack, preset.release, 0.5)
+    }
+
+    public static func make(_ patch: SoundPatch) throws -> Data {
+        try patch.validate(plugin: SoundPatch.samplerID)
+        guard let voice = patch.voice else { throw LibraryError("Choose a Keyframe voice.") }
+        let tone = program(voice)
         var pcm = Data(), samples = Data(), zones = Data(), generators = Data()
         let roots = [36, 48, 60, 72, 84]
         let brightness = patch.tone ?? 0.5

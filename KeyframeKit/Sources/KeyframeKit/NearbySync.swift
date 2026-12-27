@@ -12,6 +12,10 @@ struct NearbyRequest: Codable {
     var publicKey: Data?
     /// Set to sync.
     var package: SetlistPackage?
+    /// Studio can ask a paired iPad for its current setup before building a set.
+    var reportOnly: Bool?
+    var sound: NearbySoundRequest?
+    var probe: StudioProbe?
 }
 
 struct NearbyResponse: Codable {
@@ -19,6 +23,9 @@ struct NearbyResponse: Codable {
     var deviceID: UUID
     var deviceName: String
     var inventory: DeviceInventory?
+    var sound: NearbySoundReply?
+    var probe: StudioProbe.Reply?
+    var probesUnavailable: Bool?
     /// The answer to a request to pair.
     var publicKey: Data?
     var problem: String?
@@ -176,6 +183,10 @@ public final class NearbyHost {
     /// Called with a new code to show, because a code works for one try.
     public var onNewCode: ((PairingCode) -> Void)?
     public var onProblem: ((String) -> Void)?
+    /// This must not receive a setlist, change the open session or write to iCloud.
+    public var onReportRequested: (() async throws -> DeviceInventory)?
+    public var onProbeRequested: ((StudioProbe) async throws -> StudioProbe.Reply)?
+    public var onSoundRequested: ((NearbySoundRequest) async throws -> NearbySoundReply)?
 
     /// Only for tests, which connect without browsing.
     var port: NWEndpoint.Port? { listener?.port }
@@ -381,12 +392,26 @@ public final class NearbyHost {
     private func respond(to request: NearbyRequest) async -> NearbyResponse {
         var response = NearbyResponse(deviceID: deviceID, deviceName: deviceName)
         do {
-            if let package = request.package {
+            if let probe = request.probe {
+                guard probe.device == deviceID, request.package == nil, request.sound == nil,
+                      request.reportOnly != true else { throw LibraryError("Unexpected sound check request.") }
+                try probe.validate()
+                guard let onProbeRequested else { throw StudioProbe.Unavailable("Open Sounds on the iPad to allow a sound check.") }
+                let result = try await onProbeRequested(probe)
+                _ = try probe.checked(result)
+                response.probe = result
+            } else if let sound = request.sound {
+                guard sound.device == deviceID else { throw LibraryError("Choose this iPad’s sound report.") }
+                response.sound = try await onSoundRequested?(sound)
+            } else if let package = request.package {
                 guard package.macID == request.macID else { throw LibraryError("The setlists are from another Mac.") }
                 response.inventory = try await answer(package)
+            } else if request.reportOnly == true {
+                response.inventory = try await onReportRequested?()
             }
         } catch {
             response.problem = error.localizedDescription
+            if request.probe != nil && error is StudioProbe.Unavailable { response.probesUnavailable = true }
         }
         return response
     }
@@ -470,14 +495,96 @@ public struct NearbyClient: Sendable {
         return names
     }
 
-    func sync(with endpoint: NWEndpoint, pairing: Pairing) async throws {
-        let request = NearbyRequest(macID: try library.macID(), macName: macName, package: try library.locked { try library.package(macName: macName) })
+    /// Studio explicitly selects a destination. Never broadcast a reviewed
+    /// show to other paired tablets that happen to be on the same network.
+    public func sendStudio(_ baseline: StudioLibrary, to deviceID: UUID, searchTime: Double = 5) async throws {
+        let (endpoint, pairing) = try await find(deviceID, searchTime: searchTime)
+        try await sync(with: endpoint, pairing: pairing, baseline: baseline)
+    }
+
+    /// The report request contains no package. Older receivers return no report.
+    public func requestReport(from deviceID: UUID, searchTime: Double = 5) async throws {
+        let (endpoint, pairing) = try await find(deviceID, searchTime: searchTime)
+        try await requestReport(from: endpoint, pairing: pairing)
+    }
+
+    public func requestProbe(_ probe: StudioProbe, searchTime: Double = 5) async throws -> Data {
+        try probe.validate()
+        let endpoint: NWEndpoint, pairing: Pairing
+        do { (endpoint, pairing) = try await find(probe.device, searchTime: searchTime) }
+        catch {
+            try Task.checkCancellation()
+            throw StudioProbe.Unavailable(error.localizedDescription)
+        }
+        return try await requestProbe(probe, from: endpoint, pairing: pairing)
+    }
+
+    func requestProbe(_ probe: StudioProbe, from endpoint: NWEndpoint, pairing: Pairing) async throws -> Data {
+        try Task.checkCancellation()
+        try probe.validate()
+        guard probe.device == pairing.deviceID else { throw LibraryError("Choose the paired iPad.") }
+        let id = try library.locked { try library.macID() }
+        let request = NearbyRequest(macID: id, macName: macName, probe: probe)
+        let response = try await exchange(request, with: endpoint, identity: id.uuidString, key: pairing.key) { result, _ in result }
+        try Task.checkCancellation()
+        guard response.deviceID == pairing.deviceID, let audio = response.probe else {
+            throw StudioProbe.Unavailable("Use Keyframe 1.2 on iPad and allow sound checks under Mac setlists → Sounds.")
+        }
+        return try probe.checked(audio)
+    }
+
+    public func requestSound(_ sound: NearbySoundRequest, searchTime: Double = 5) async throws -> NearbySoundReply {
+        let (endpoint, pairing) = try await find(sound.device, searchTime: searchTime)
+        return try await requestSound(sound, from: endpoint, pairing: pairing)
+    }
+
+    func requestSound(_ sound: NearbySoundRequest, from endpoint: NWEndpoint, pairing: Pairing) async throws -> NearbySoundReply {
+        guard pairing.deviceID == sound.device else { throw LibraryError("Choose this iPad’s sound report.") }
+        let id = try library.locked { try library.macID() }
+        let request = NearbyRequest(macID: id, macName: macName, sound: sound)
+        let result = try await exchange(request, with: endpoint, identity: id.uuidString, key: pairing.key) { response, _ in response }
+        guard result.deviceID == pairing.deviceID, let answer = result.sound else {
+            throw LibraryError("Nearby sound browsing requires Keyframe 1.2 on iPad. You can also connect iCloud Drive.")
+        }
+        return try sound.checked(answer)
+    }
+
+    private func find(_ deviceID: UUID, searchTime: Double) async throws -> (NWEndpoint, Pairing) {
+        guard let pairing = try pairings.all().first(where: { $0.deviceID == deviceID }) else {
+            throw LibraryError("Pair this iPad with Studio first.")
+        }
+        let found = try await Self.browse(for: searchTime) { $0.deviceID == deviceID }
+        guard let ipad = found.first(where: { $0.deviceID == deviceID }) else {
+            throw LibraryError("Open Keyframe on \(pairing.name) and check that it’s on the same network.")
+        }
+        return (ipad.endpoint, pairing)
+    }
+
+    func requestReport(from endpoint: NWEndpoint, pairing: Pairing) async throws {
+        let id = try library.locked { try library.macID() }
+        let request = NearbyRequest(macID: id, macName: macName, reportOnly: true)
+        let result = try await exchange(request, with: endpoint, identity: id.uuidString, key: pairing.key) { response, _ in response }
+        guard let inventory = result.inventory else {
+            throw LibraryError("Requesting a report without sending requires Keyframe 1.2 on iPad. Connect iCloud Drive or send a saved setlist to get a report from this version.")
+        }
+        guard inventory.id == pairing.deviceID, result.deviceID == pairing.deviceID else {
+            throw LibraryError("The report is from a different iPad.")
+        }
+        try library.locked { try library.save(inventory) }
+    }
+
+    func sync(with endpoint: NWEndpoint, pairing: Pairing, baseline: StudioLibrary? = nil) async throws {
+        let package = try library.locked {
+            if let baseline { try library.verifyStudio(baseline) }
+            return try library.package(macName: macName)
+        }
+        let request = NearbyRequest(macID: package.macID, macName: macName, package: package)
         let response = try await exchange(request, with: endpoint, identity: request.macID.uuidString, key: pairing.key) { response, _ in response }
         guard let inventory = response.inventory, inventory.id == pairing.deviceID else {
             throw LibraryError("\(pairing.name) sent an unexpected answer.")
         }
         // It comes straight from the iPad, so it is the newest
-        try library.save(inventory)
+        try library.locked { try library.save(inventory) }
     }
 
     private func exchange<Result>(
@@ -486,7 +593,7 @@ public struct NearbyClient: Sendable {
     ) async throws -> Result {
         let connection = NWConnection(to: endpoint, using: .nearby(keys: [(identity, key)]))
         let isPairing = request.publicKey != nil
-        return try await connection.limited(to: 20) {
+        return try await connection.limited(to: request.probe == nil ? 20 : 50) {
             do {
                 try await connection.open(on: DispatchQueue(label: "keyframe.nearby.client"))
             } catch NWError.tls {
@@ -494,7 +601,13 @@ public struct NearbyClient: Sendable {
             }
             try await connection.sendRequest(request, key: key)
             let response: NearbyResponse = try await connection.receiveMessage()
-            if let problem = response.problem { throw LibraryError("\(response.deviceName): \(problem)") }
+            if let problem = response.problem {
+                let message = "\(response.deviceName): \(problem)"
+                if request.probe != nil, response.probesUnavailable == true {
+                    throw StudioProbe.Unavailable(message)
+                }
+                throw LibraryError(message)
+            }
             return try await finish(response, connection)
         }
     }

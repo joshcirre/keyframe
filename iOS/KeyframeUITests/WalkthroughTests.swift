@@ -881,6 +881,33 @@ final class WalkthroughTests: XCTestCase {
 
     // MARK: - Mac setlists and delivery
 
+    func testMacSoundChecksAreOptInForOneVisit() throws {
+        try start("paired")
+        button("home.sync").tap()
+        button("sync.sounds").tap()
+        let toggle = app.switches["sounds.checks"]
+        XCTAssertTrue(toggle.waitForExistence(timeout: 12))
+        XCTAssertEqual(toggle.value as? String, "0")
+        XCTAssertTrue(button("sounds.scan").exists)
+        toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
+        XCTAssertTrue(app.buttons["sounds.scan"].waitForNonExistence(timeout: 4))
+        XCTAssertEqual(toggle.value as? String, "1")
+        snap("paired-sound-check")
+        toggle.tap()
+        XCTAssertTrue(app.buttons["sounds.scan"].waitForExistence(timeout: 4))
+        XCTAssertEqual(toggle.value as? String, "0")
+        toggle.tap()
+        XCTAssertTrue(app.buttons["sounds.scan"].waitForNonExistence(timeout: 4))
+        button("editor.done").tap()
+        button("sync.sounds").tap()
+        XCTAssertTrue(toggle.waitForExistence(timeout: 6))
+        XCTAssertEqual(toggle.value as? String, "0")
+        XCTAssertTrue(button("sounds.scan").isEnabled)
+        button("editor.done").tap()
+        button("editor.done").tap()
+        XCTAssertTrue(button("home.sync").isHittable)
+    }
+
     func testPairAndCancel() throws {
         try start("empty")
         button("home.sync").tap()
@@ -3279,7 +3306,9 @@ extension WalkthroughTests {
         button("sounds.preview").tap()
         app.alerts.buttons["Make previews"].tap()
         XCTAssertTrue(listen.waitForExistence(timeout: 22))
-        XCTAssertTrue(app.buttons["sounds.preview"].waitForExistence(timeout: 30))
+        // This only reappears once all the sampler voices, including those
+        // after the first visible result, have rendered and finished saving.
+        XCTAssertTrue(app.buttons["sounds.preview"].waitForExistence(timeout: 90))
         XCTAssertTrue(listen.isEnabled)
         snap("sampler-previews")
         button("sounds.back").tap()

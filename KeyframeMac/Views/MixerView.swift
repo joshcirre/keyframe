@@ -119,6 +119,10 @@ struct MixerView: View {
 
     private var controls: some View {
         HStack(spacing: 7) {
+            Button { openWindow(id: "setlist-studio") } label: { Label("Studio", systemImage: "ipad") }
+                .buttonStyle(MacButtonStyle(colors))
+                .accessibilityIdentifier("mac.studio")
+                .help("Prepare setlists for your iPad (⇧⌘K)")
             Button { openWindow(id: "setlist") } label: { Label("Setlist", systemImage: "list.number") }
                 .buttonStyle(MacButtonStyle(colors))
                 .help("Open the setlist window (⌘L)")

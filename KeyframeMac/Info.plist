@@ -7,13 +7,24 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_keyframe._tcp</string>
+		<string>_keyframe-sync._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Keyframe uses the local network to connect with iOS devices for remote control.</string>
+	<string>Keyframe uses the local network to send setlists to your paired iPad and connect remote controls.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Keyframe uses audio input to monitor and process live instruments through audio channels.</string>
 	<key>UTExportedTypeDeclarations</key>
 	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>com.keyframe.studio-layer</string>
+			<key>UTTypeDescription</key>
+			<string>Keyframe Studio Layer</string>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+		</dict>
 		<dict>
 			<key>UTTypeConformsTo</key>
 			<array>

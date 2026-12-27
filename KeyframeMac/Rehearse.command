@@ -18,13 +18,15 @@ esac
 
 name="Keyframe Rehearsal"
 bundle=com.keyframe.qa.mac.rehearsal
-derived="$HOME/Library/Developer/Xcode/DerivedData/Keyframe-Mac-Rehearsal"
+derived="${KEYFRAME_REHEARSAL_DERIVED_DATA:-$HOME/Library/Developer/Xcode/DerivedData/Keyframe-Mac-Rehearsal}"
 app="$derived/Build/Products/Debug/$name.app"
 echo "Building the offline Mac show…"
+# Override the app name only. A global PRODUCT_NAME would give every
+# Swift package target the same object file.
 xcodebuild -quiet -project KeyframeMac.xcodeproj -scheme KeyframeMac -configuration Debug \
     -destination "platform=macOS,arch=$(uname -m)" -derivedDataPath "$derived" \
     SWIFT_ACTIVE_COMPILATION_CONDITIONS="DEBUG KEYFRAME_REHEARSAL" \
-    PRODUCT_BUNDLE_IDENTIFIER="$bundle" PRODUCT_NAME="$name" \
+    PRODUCT_BUNDLE_IDENTIFIER="$bundle" KEYFRAME_MAC_PRODUCT_NAME="$name" \
     INFOPLIST_FILE= INFOPLIST_KEY_CFBundleDisplayName="$name" \
     CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= \
     CODE_SIGN_ENTITLEMENTS=Debug/Rehearsal.entitlements build

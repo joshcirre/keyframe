@@ -233,6 +233,33 @@ extension AcousticTests {
 }
 
 extension AcousticTests {
+    func testStudioCanReadAnOfflineCatalogAndPlayOneSavedClip() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let device = UUID()
+        let library = SoundLibrary(directory: root, device: device)
+        let sampler = try XCTUnwrap(DeviceInventory.Plugin.installed().first { $0.id == SoundPatch.samplerID })
+        await library.open()
+        try await library.scan(sampler, previews: true, cloud: nil) { _ in }
+        let report = try XCTUnwrap(library.report(sampler))
+        let clip = try XCTUnwrap(report.voicePreviews?[SoundPatch.Voice.halo.rawValue])
+        let reopened = SoundLibrary(directory: root, device: device)
+        let catalog = NearbySoundRequest(report.summary, device: device)
+        let sample = NearbySoundRequest(report.summary, device: device, clip: clip.id)
+        guard case .catalog(let table) = try await reopened.nearbySound(catalog, installed: [sampler], cloud: nil),
+              case .audio(let bytes) = try await reopened.nearbySound(sample, installed: [sampler], cloud: nil) else {
+            return XCTFail("Expected a saved scan and a single preview")
+        }
+        XCTAssertEqual(table.parameters, report.parameters)
+        XCTAssertEqual(table.rendered, 8)
+        let player = try AVAudioPlayer(data: bytes)
+        XCTAssertEqual(player.duration, 2.60, accuracy: 0.1)
+        do {
+            _ = try await reopened.nearbySound(sample, installed: [], cloud: nil)
+            XCTFail("A removed instrument must not return a clip")
+        } catch is LibraryError {}
+    }
+
     func testSamplerPreviewsArePlayableAndResumeWhenReopened() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -493,5 +520,185 @@ extension AcousticTests {
         tablet.sounds = [item]
         let url = try cloud.audition(clip.id, plugin: effect.id, device: tablet)
         XCTAssertGreaterThan(try AVAudioFile(forReading: url).length, 100_000)
+    }
+}
+
+extension AcousticTests {
+    func testSoundChecksNeedExplicitPermissionAndRenderOnlyTheCurrentInstrument() async throws {
+        let device = UUID()
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        let library = SoundLibrary(directory: directory, device: device)
+        let patch = SoundPatch(voice: .halo, attack: 0.15, release: 0.75)
+        var settings = PluginConfiguration(name: "Sampler", manufacturerName: "Apple",
+            componentType: kAudioUnitType_MusicDevice, componentSubType: kAudioUnitSubType_Sampler,
+            componentManufacturer: kAudioUnitManufacturer_Apple)
+        settings.patch = patch
+        let plugin = DeviceInventory.Plugin(id: settings.inventoryID, name: "Sampler", manufacturer: "Apple", kind: .instrument)
+        var channel = ChannelConfiguration(name: "Sky", instrument: settings, volume: 0.37, pan: -0.6)
+        let initial = channel
+        let report = channel.studioReport
+        let revision = try XCTUnwrap(report.soundRevision)
+        let inventory = DeviceInventory(id: device, name: "Test", publishedAt: Date(), plugins: [plugin], channels: [report])
+        var song = StudioEntry(title: "Sound check")
+        song.song.elements = [.instrument(plugin.id, name: "Sky", patch: patch)]
+        let score = try StudioScore(StudioDraft(name: "Test", entries: [song]), device: inventory)
+        let cue = score.cues[0]
+        XCTAssertEqual(cue.layers.first?.channel?.id, channel.id)
+        XCTAssertEqual(cue.layers[0].level, 0.37, accuracy: 0.0001)
+        XCTAssertEqual(cue.layers[0].pan, -0.6, accuracy: 0.0001)
+        let phrase = StudioPhrase(cue: cue, layer: cue.layers[0])
+        let request = StudioProbe(device: device, source: .channel(id: channel.id, revision: revision), phrase: phrase)
+        let byName = StudioProbe(device: device, source: .instrument(plugin: plugin.id, version: nil, patch: patch), phrase: phrase)
+
+        func expectRefusal(_ test: StudioProbe, allowed: Bool = true, line: UInt = #line) async {
+            do {
+                _ = try await library.soundCheck(test, installed: { [plugin] }, channels: [channel]) { allowed }
+                XCTFail("Unexpected sound check", line: line)
+            } catch { XCTAssertNil(library.checking, line: line) }
+        }
+        do {
+            _ = try await library.soundCheck(request, installed: {
+                XCTFail("An unsolicited check must not scan installed instruments")
+                return [plugin]
+            }, channels: [channel]) { true }
+            XCTFail("Permission must start off")
+        } catch is StudioProbe.Unavailable {}
+        library.allowChecks(true)
+        do {
+            _ = try await library.soundCheck(request, installed: {
+                library.allowChecks(false)
+                await Task.yield()
+                return [plugin]
+            }, channels: [channel]) { true }
+            XCTFail("A request cannot outlive the visit that allowed it")
+        } catch is StudioProbe.Unavailable {}
+        XCTAssertNil(library.checking)
+        library.allowChecks(true)
+        await expectRefusal(request, allowed: false)
+        await expectRefusal(.init(device: UUID(), source: request.source, phrase: phrase))
+        await expectRefusal(.init(device: device, source: .instrument(plugin: plugin.id, version: "old", patch: patch), phrase: phrase))
+        for test in [request, byName] {
+            let reply = try await library.soundCheck(test, installed: { [plugin] }, channels: [channel]) { true }
+            let audio = try test.checked(reply)
+            XCTAssertTrue(audio.contains(where: { $0 != 0 }))
+            XCTAssertEqual(channel, initial)
+            XCTAssertNil(library.checking)
+            XCTAssertNil(library.playing)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+
+        channel.instrument?.patch = SoundPatch(voice: .felt)
+        XCTAssertNotEqual(channel.studioReport.soundRevision, revision)
+        await expectRefusal(request)
+        channel.kind = .audioInput
+        await expectRefusal(request)
+        library.cancel()
+        XCTAssertFalse(library.checksAllowed)
+        await expectRefusal(byName)
+    }
+}
+
+extension AcousticTests {
+    func testStudioMixMatchesTheReceivedSetAcrossRepeatedSongsAndEmptyCues() throws {
+        let source = ChannelConfiguration(kind: .audioInput, name: "Pickup", isMuted: true)
+        let template = Session(channels: [source])
+        let choices: [(BloomPart, SoundPatch.Voice)] = [(.strings, .strings), (.bass, .bass), (.synth, .pulse), (.steel, .steel)]
+        let layers = choices.enumerated().map { i, item in
+            Element(name: item.1.name, plugin: SoundPatch.samplerID, bloomPart: item.0, bloomSlot: i + 1,
+                    bloomStyle: item.0 == .synth ? .fastArpeggio : .simple, bloomVelocity: 60 + i, patch: SoundPatch(voice: item.1))
+        }
+        let song = LibrarySong(title: "Comparison", key: try MusicalKey("G"), playedKey: try MusicalKey("E"), bpm: 92,
+                       elements: layers, sections: [
+                        SongSection(name: "Sparse", elements: [.init(element: layers[1].name, level: 0.53)]),
+                        SongSection(name: "Full", elements: layers.enumerated().map { .init(element: $1.name, level: Double($0 + 1) * 0.17) },
+                                    fadeSeconds: 1.8),
+                        SongSection(name: "Rest", elements: [])
+                       ])
+        var again = SetlistItem(songID: song.id)
+        again.stageTitle = "Return"
+        again.key = try MusicalKey("Bb")
+        again.bpm = 99.6
+        let set = LibrarySetlist(name: "Review", guitar: GuitarSetup(channel: "Pickup", level: 0.75, dynamics: 67),
+                                 items: [SetlistItem(songID: song.id), again])
+        let session = SetlistConverter.convert(set, songs: [song], template: template, plugins: instruments).session
+        let mac = try StudioScore(StudioDraft(setlist: set, songs: [song]))
+        XCTAssertEqual(mac.cues.count, 6)
+        XCTAssertEqual(mac.cues.count, session.songs.count)
+        for (cue, preset) in zip(mac.cues, session.songs) {
+            XCTAssertEqual(cue.title, preset.songName)
+            XCTAssertEqual(cue.name, preset.name)
+            XCTAssertEqual(cue.bpm, preset.bpm)
+            XCTAssertEqual(cue.key?.pitchClass, preset.rootNote)
+            XCTAssertEqual((preset.transposeBaseNote + cue.keyboardOffset + 12) % 12, preset.rootNote)
+            let scene = try XCTUnwrap(preset.bloom)
+            XCTAssertEqual(cue.guitar, scene.setup)
+            XCTAssertEqual(cue.fade, scene.fadeSeconds)
+            for layer in cue.layers {
+                let lane = try XCTUnwrap(scene.lanes.first(where: { $0.slot == layer.slot }))
+                let strip = try XCTUnwrap(session.channels.first(where: { $0.id == lane.channelID }))
+                let state = try XCTUnwrap(preset.channelStates.first(where: { $0.channelId == lane.channelID }))
+                let level = state.muted == true ? 0 : Double(state.volume ?? strip.volume)
+                XCTAssertEqual(layer.level, level, accuracy: 0.0001)
+                XCTAssertEqual(layer.pan, Double(strip.pan))
+                XCTAssertEqual(layer.element.patch, strip.instrument?.patch)
+                XCTAssertEqual(layer.element.bloomPart, lane.part)
+                XCTAssertEqual(layer.element.bloomVelocity, lane.velocity)
+                XCTAssertEqual(layer.element.bloomStyle, lane.style)
+            }
+        }
+    }
+}
+
+extension AcousticTests {
+    func testNamedSoundCheckRestoresNativeInsertAndHonorsBypassAndRevocation() async throws {
+        let device = UUID()
+        let library = SoundLibrary(directory: URL.temporaryDirectory.appending(path: UUID().uuidString), device: device)
+        let delay = AVAudioUnitDelay()
+        delay.delayTime = 0.25
+        delay.wetDryMix = 100
+        delay.feedback = 0
+        let state = try XCTUnwrap(delay.auAudioUnit.fullState)
+        let bytes = try PropertyListSerialization.data(fromPropertyList: state, format: .binary, options: 0)
+        let insert = PluginConfiguration(name: "Delay", manufacturerName: "Apple",
+            componentType: kAudioUnitType_Effect, componentSubType: kAudioUnitSubType_Delay,
+            componentManufacturer: kAudioUnitManufacturer_Apple, presetData: bytes)
+        var sampler = PluginConfiguration(name: "Sampler", manufacturerName: "Apple",
+            componentType: kAudioUnitType_MusicDevice, componentSubType: kAudioUnitSubType_Sampler,
+            componentManufacturer: kAudioUnitManufacturer_Apple)
+        sampler.patch = .init(voice: .felt, attack: 0.005, release: 0.09)
+        var channel = ChannelConfiguration(name: "With delay", instrument: sampler, effects: [insert])
+        let installed = instruments + [.init(id: insert.inventoryID, name: "Delay", manufacturer: "Apple", kind: .effect)]
+        var song = StudioEntry(title: "Insert")
+        song.song.elements = [.existingChannel(channel.name)]
+        let cue = try StudioScore(StudioDraft(name: "Sample", entries: [song])).cues[0]
+        let phrase = StudioPhrase(cue: cue, layer: cue.layers[0])
+        func probe(_ channel: ChannelConfiguration) throws -> StudioProbe {
+            let key = try XCTUnwrap(channel.studioReport.soundRevision)
+            return StudioProbe(device: device, source: .channel(id: channel.id, revision: key), phrase: phrase)
+        }
+        library.allowChecks(true)
+        let first = try probe(channel)
+        let wet = try await library.soundCheck(first, installed: { installed }, channels: [channel]) { true }
+        let preDelay = 4 * StudioPhrase.rate / 8
+        func amplitude(_ data: Data) -> Int {
+            data.prefix(preDelay).withUnsafeBytes { $0.bindMemory(to: Int16.self).map { abs(Int($0)) }.max() ?? 0 }
+        }
+        XCTAssertTrue(wet.audio.dropFirst(preDelay * 2).contains(where: { $0 != 0 }))
+        channel.effects[0].isBypassed = true
+        let second = try probe(channel)
+        XCTAssertNotEqual(first.source, second.source)
+        let dry = try await library.soundCheck(second, installed: { installed }, channels: [channel]) { true }
+        XCTAssertGreaterThan(amplitude(dry.audio), 100)
+        XCTAssertLessThan(amplitude(wet.audio), amplitude(dry.audio) / 5, "A restored wet delay should move the attack")
+        XCTAssertEqual(channel.effects[0].presetData, bytes)
+
+        let running = Task { try await library.soundCheck(second, installed: { installed }, channels: [channel]) { true } }
+        for _ in 0..<200 where library.checking == nil { await Task.yield() }
+        XCTAssertNotNil(library.checking)
+        library.allowChecks(false)
+        do {
+            _ = try await running.value
+            XCTFail("A revoked session must discard even a late offline render")
+        } catch { XCTAssertNil(library.checking) }
     }
 }

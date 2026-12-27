@@ -45,9 +45,11 @@
 		0D23865FBA24E4AF6C273F11 /* SignalMeter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F13 /* SignalMeter.swift */; };
 		813FC7B65A835B1F3472E6C2 /* MIDIEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6042 /* MIDIEngine.swift */; };
 		831838F1EFAD57A897119123 /* KeyframeKit in Frameworks */ = {isa = PBXBuildFile; productRef = 7A74A74C099169BE1F4E5FBB /* KeyframeKit */; };
+		4809E1E8D3A54B3EBA51A6FF /* KeyframePlayback in Frameworks */ = {isa = PBXBuildFile; productRef = 756D024105E14A14A5AEBADD /* KeyframePlayback */; };
 		8A1B2C3D4E5F6001 /* KeyframeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6001 /* KeyframeApp.swift */; };
 		8A1B2C3D4E5F6005 /* ChordMapView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6005 /* ChordMapView.swift */; };
 		8A1B2C3D4E5F600B /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F600B /* Assets.xcassets */; };
+		4C1D1FD67FDA4B61ADDB515C /* Bloom-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = 1F646034DC304FD6A0A4B112 /* Bloom-LICENSE.txt */; };
 		8A1B2C3D4E5F600E /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F600E /* PrivacyInfo.xcprivacy */; };
 		8A1B2C3D4E5F6020 /* ScaleEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6020 /* ScaleEngine.swift */; };
 		8A1B2C3D4E5F6021 /* ChordEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6021 /* ChordEngine.swift */; };
@@ -88,6 +90,7 @@
 		8A1B2C3D4E5F6071 /* AIPresetGeneratorService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6071 /* AIPresetGeneratorService.swift */; };
 		8A1B2C3D4E5F6072 /* AIPresetGeneratorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6072 /* AIPresetGeneratorView.swift */; };
 		8BE8E9488B8084DDD552429C /* KeyframeKit in Frameworks */ = {isa = PBXBuildFile; productRef = C9F45C8C8A47B8D49947BF47 /* KeyframeKit */; };
+		DA3A7E8CC29D477681C05698 /* KeyframePlayback in Frameworks */ = {isa = PBXBuildFile; productRef = 18E5832461714DB59A057552 /* KeyframePlayback */; };
 		9122ACDBB579CE23A5D7BA13 /* MIDIRoutingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61D7C33F48D6868035EFBF20 /* MIDIRoutingTests.swift */; };
 		928244F2582282B312ECA2C3 /* ChordEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6021 /* ChordEngine.swift */; };
 		935FD2BDCD840C79E1DD1BE0 /* SetlistConverterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D76EF4D0EB4C362DC9090721 /* SetlistConverterTests.swift */; };
@@ -97,6 +100,7 @@
 		A688852BB479BA6EAF1946CF /* Session.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6050 /* Session.swift */; };
 		B2688EA5548D22E1B6A93FF8 /* AudioRestoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7DF2971A92679AECBC03152 /* AudioRestoreTests.swift */; };
 		2103A11F51E04436AC68EA5A /* AcousticTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3D2A032F8B4947C89BC51890 /* AcousticTests.swift */; };
+		0F3B6C0403D3480CB3CB339E /* StageComparison.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B4C398617264912904AAE7C /* StageComparison.swift */; };
 		0D23865FBA24E4AF6C273F21 /* SignalMeterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F22 /* SignalMeterTests.swift */; };
 		0D23865FBA24E4AF6C273F81 /* InstrumentThemeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F82 /* InstrumentThemeTests.swift */; };
 		0D23865FBA24E4AF6C273FB1 /* PluginLoadMessageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273FB2 /* PluginLoadMessageTests.swift */; };
@@ -154,6 +158,7 @@
 		9A1B2C3D4E5F6001 /* KeyframeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyframeApp.swift; sourceTree = "<group>"; };
 		9A1B2C3D4E5F6005 /* ChordMapView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChordMapView.swift; sourceTree = "<group>"; };
 		9A1B2C3D4E5F600B /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		1F646034DC304FD6A0A4B112 /* Bloom-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "../KeyframeKit/Bloom-LICENSE.txt"; sourceTree = SOURCE_ROOT; };
 		9A1B2C3D4E5F600C /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		9A1B2C3D4E5F600D /* Keyframe.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Keyframe.entitlements; sourceTree = "<group>"; };
 		9A1B2C3D4E5F600E /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
@@ -198,6 +203,7 @@
 		BC4C528C96658E877B5AC9CF /* SetlistReceiver.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SetlistReceiver.swift; sourceTree = "<group>"; };
 		C7DF2971A92679AECBC03152 /* AudioRestoreTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AudioRestoreTests.swift; sourceTree = "<group>"; };
 		3D2A032F8B4947C89BC51890 /* AcousticTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AcousticTests.swift; sourceTree = "<group>"; };
+		6B4C398617264912904AAE7C /* StageComparison.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = "../KeyframeKit/PlatformChecks/StageComparison.swift"; sourceTree = SOURCE_ROOT; };
 		0D23865FBA24E4AF6C273F22 /* SignalMeterTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = SignalMeterTests.swift; path = "../Shared/Tests/SignalMeterTests.swift"; sourceTree = SOURCE_ROOT; };
 		0D23865FBA24E4AF6C273F82 /* InstrumentThemeTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = InstrumentThemeTests.swift; path = "../Shared/Tests/InstrumentThemeTests.swift"; sourceTree = SOURCE_ROOT; };
 		0D23865FBA24E4AF6C273FB2 /* PluginLoadMessageTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = PluginLoadMessageTests.swift; path = "../Shared/Tests/PluginLoadMessageTests.swift"; sourceTree = SOURCE_ROOT; };
@@ -219,6 +225,7 @@
 			files = (
 				D7A2BC27FD86F224D4268E4F /* Foundation.framework in Frameworks */,
 				831838F1EFAD57A897119123 /* KeyframeKit in Frameworks */,
+				4809E1E8D3A54B3EBA51A6FF /* KeyframePlayback in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -227,6 +234,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				8BE8E9488B8084DDD552429C /* KeyframeKit in Frameworks */,
+				DA3A7E8CC29D477681C05698 /* KeyframePlayback in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -257,6 +265,7 @@
 				61D7C33F48D6868035EFBF20 /* MIDIRoutingTests.swift */,
 				C7DF2971A92679AECBC03152 /* AudioRestoreTests.swift */,
 				3D2A032F8B4947C89BC51890 /* AcousticTests.swift */,
+				6B4C398617264912904AAE7C /* StageComparison.swift */,
 				0D23865FBA24E4AF6C273F22 /* SignalMeterTests.swift */,
 				0D23865FBA24E4AF6C273F82 /* InstrumentThemeTests.swift */,
 				0D23865FBA24E4AF6C273FB2 /* PluginLoadMessageTests.swift */,
@@ -290,6 +299,7 @@
 				GA1B2C3D4E5F6005 /* Engine */,
 				GA1B2C3D4E5F6006 /* Network */,
 				9A1B2C3D4E5F600B /* Assets.xcassets */,
+				1F646034DC304FD6A0A4B112 /* Bloom-LICENSE.txt */,
 				9A1B2C3D4E5F600C /* Info.plist */,
 				9A1B2C3D4E5F600D /* Keyframe.entitlements */,
 				9A1B2C3D4E5F600E /* PrivacyInfo.xcprivacy */,
@@ -433,6 +443,7 @@
 			name = KeyframeTests;
 			packageProductDependencies = (
 				7A74A74C099169BE1F4E5FBB /* KeyframeKit */,
+				756D024105E14A14A5AEBADD /* KeyframePlayback */,
 			);
 			productName = KeyframeTests;
 			productReference = 55ACE33E4E0E3AAA8F331E02 /* KeyframeTests.xctest */;
@@ -453,6 +464,7 @@
 			name = Keyframe;
 			packageProductDependencies = (
 				C9F45C8C8A47B8D49947BF47 /* KeyframeKit */,
+				18E5832461714DB59A057552 /* KeyframePlayback */,
 			);
 			productName = Keyframe;
 			productReference = CA1B2C3D4E5F6000 /* Keyframe.app */;
@@ -537,6 +549,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				8A1B2C3D4E5F600B /* Assets.xcassets in Resources */,
+				4C1D1FD67FDA4B61ADDB515C /* Bloom-LICENSE.txt in Resources */,
 				8A1B2C3D4E5F600E /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -597,6 +610,7 @@
 				9122ACDBB579CE23A5D7BA13 /* MIDIRoutingTests.swift in Sources */,
 				B2688EA5548D22E1B6A93FF8 /* AudioRestoreTests.swift in Sources */,
 				2103A11F51E04436AC68EA5A /* AcousticTests.swift in Sources */,
+				0F3B6C0403D3480CB3CB339E /* StageComparison.swift in Sources */,
 				0D23865FBA24E4AF6C273F21 /* SignalMeterTests.swift in Sources */,
 				0D23865FBA24E4AF6C273F81 /* InstrumentThemeTests.swift in Sources */,
 				0D23865FBA24E4AF6C273FB1 /* PluginLoadMessageTests.swift in Sources */,
@@ -851,7 +865,7 @@
 				CODE_SIGN_ENTITLEMENTS = Keyframe/Keyframe.entitlements;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 6;
 				DEVELOPMENT_TEAM = NGQTUK9739;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -867,7 +881,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1;
+				MARKETING_VERSION = 1.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.keyframe.mki;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
@@ -885,7 +899,7 @@
 				CODE_SIGN_ENTITLEMENTS = Keyframe/Keyframe.entitlements;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 5;
+				CURRENT_PROJECT_VERSION = 6;
 				DEVELOPMENT_TEAM = NGQTUK9739;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = YES;
@@ -901,7 +915,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1;
+				MARKETING_VERSION = 1.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.keyframe.mki;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
@@ -990,9 +1004,17 @@
 			isa = XCSwiftPackageProductDependency;
 			productName = KeyframeKit;
 		};
+		756D024105E14A14A5AEBADD /* KeyframePlayback */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = KeyframePlayback;
+		};
 		C9F45C8C8A47B8D49947BF47 /* KeyframeKit */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = KeyframeKit;
+		};
+		18E5832461714DB59A057552 /* KeyframePlayback */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = KeyframePlayback;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

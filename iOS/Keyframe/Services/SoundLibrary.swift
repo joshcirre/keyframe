@@ -1,5 +1,6 @@
 import AVFoundation
 import KeyframeKit
+import KeyframePlayback
 import Observation
 
 /// User-initiated scans only. The normal inventory reads the saved reports
@@ -11,6 +12,10 @@ final class SoundLibrary {
     private(set) var progress: String?
     private(set) var status: String?
     private(set) var playing: UUID?
+    private(set) var checksAllowed = false
+    private(set) var checking: String?
+    @ObservationIgnored private var checkSession = UUID()
+    @ObservationIgnored private var rendering: Task<Data, Error>?
 
     @ObservationIgnored private let directory: URL
     @ObservationIgnored private let device: UUID
@@ -76,6 +81,25 @@ final class SoundLibrary {
         reports[item.plugin] = item
     }
 
+    /// The same layout is used locally when iCloud is off. Nearby reads only
+    /// the selected saved scan or clip. It never loads an AU or starts audio.
+    private var localClips: CloudFolder { CloudFolder(directory: directory.appending(path: "Offline")) }
+
+    func nearbySound(_ request: NearbySoundRequest, installed: [Plugin], cloud: CloudFolder?) async throws -> NearbySoundReply {
+        await open()
+        guard request.device == device, let unit = installed.first(where: { $0.id == request.plugin }),
+              let item = report(unit) else {
+            throw LibraryError("Open Mac setlists → Sounds on the iPad and scan this plug-in.")
+        }
+        let local = localClips
+        return try await queue.run {
+            if let clip = request.clip, FileManager.default.fileExists(atPath: local.previewURL(device: request.device, id: clip).path) {
+                return try request.read(item, in: local)
+            }
+            return try request.read(item, in: cloud)
+        }
+    }
+
     /// Only summaries need a sidecar. Retry on the next publication when a
     /// scan was made offline, or if iCloud was unavailable during the scan.
     func publishDetails(_ inventory: DeviceInventory, to cloud: CloudFolder) async throws {
@@ -92,7 +116,8 @@ final class SoundLibrary {
     }
 
     func start(_ plugins: [Plugin], previews: Bool, sync: MacSync) {
-        guard worker == nil else { return }
+        guard worker == nil, checking == nil else { return }
+        allowChecks(false)
         stopListening()
         progress = "Preparing…"
         status = nil
@@ -100,10 +125,6 @@ final class SoundLibrary {
             defer { worker = nil; progress = nil }
             await open()
             let cloud = await sync.cloudFolder()
-            guard !previews || cloud != nil else {
-                status = "Turn on iCloud Drive to save and share previews with your Mac."
-                return
-            }
             var completed = 0
             var failures = 0
             for (index, plugin) in plugins.enumerated() {
@@ -135,12 +156,13 @@ final class SoundLibrary {
             if let cloud {
                 do { try await sync.publish(to: cloud) }
                 catch { result += " iCloud sync failed. \(error.localizedDescription)" }
-            } else { result += " Connect to iCloud Drive for large catalogs." }
+            } else { result += " Saved on this iPad. Get a report in Studio to browse nearby." }
             status = result
         }
     }
 
     func cancel() {
+        allowChecks(false)
         worker?.cancel()
         if worker != nil { progress = "Stopping after this sound…" }
         stopListening()
@@ -165,7 +187,8 @@ final class SoundLibrary {
             item.voicePreviews = old.voicePreviews
         }
         try await save(item)
-        guard previews, plugin.kind != .midi, let cloud else { return }
+        guard previews, plugin.kind != .midi else { return }
+        let cloud = cloud ?? localClips
         let source: AVAudioUnitSampler?
         if plugin.kind == .effect {
             source = try await PatchLoader.sampler(SoundPatch(voice: .felt))
@@ -243,14 +266,19 @@ final class SoundLibrary {
     func listen(_ clip: PluginSounds.Preview) {
         let pause = playing == clip.id
         stopListening()
-        guard !pause, worker == nil, !AudioEngine.shared.isRunning else { return }
+        guard !pause, worker == nil, checking == nil, !AudioEngine.shared.isRunning else { return }
+        allowChecks(false)
         playing = clip.id
         listening = Task {
             defer { if !Task.isCancelled { stopListening() } }
             do {
-                guard let cloud = await MacSync.shared.cloudFolder() else { throw LibraryError("iCloud Drive is off.") }
-                let url = cloud.previewURL(device: device, id: clip.id)
-                let data = try await queue.run { try Data(contentsOf: url) }
+                let local = localClips.previewURL(device: device, id: clip.id)
+                let remote = await MacSync.shared.cloudFolder()?.previewURL(device: device, id: clip.id)
+                let data = try await queue.run {
+                    if FileManager.default.fileExists(atPath: local.path) { return try Data(contentsOf: local) }
+                    guard let remote else { throw LibraryError("Make this preview on the iPad or reconnect iCloud Drive.") }
+                    return try Data(contentsOf: remote)
+                }
                 guard !Task.isCancelled, !AudioEngine.shared.isRunning else { return }
                 let audio = try AVAudioPlayer(data: data)
                 player = audio
@@ -261,5 +289,96 @@ final class SoundLibrary {
                 if !Task.isCancelled { status = "Preview unavailable. \(error.localizedDescription)" }
             }
         }
+    }
+}
+
+extension SoundLibrary {
+    /// Permission is scoped to this visit to Sounds. Revoking it invalidates
+    /// even a late callback from an AU which is still loading.
+    func allowChecks(_ enabled: Bool) {
+        if enabled {
+            guard worker == nil, checking == nil else { return }
+            stopListening()
+        } else {
+            rendering?.cancel()
+        }
+        checkSession = UUID()
+        checksAllowed = enabled
+    }
+
+    func soundCheck(_ request: StudioProbe, installed lookup: () async -> [Plugin], channels: [ChannelConfiguration],
+                    canRender: () -> Bool) async throws -> StudioProbe.Reply {
+        try request.validate()
+        let session = checkSession
+        func permitted() throws {
+            try Task.checkCancellation()
+            guard checksAllowed, request.device == device, checkSession == session, canRender() else {
+                throw StudioProbe.Unavailable("On the paired iPad, stop audio and allow Mac sound checks in Mac setlists → Sounds.")
+            }
+        }
+        try permitted()
+        guard worker == nil, checking == nil, playing == nil else {
+            throw StudioProbe.Unavailable("The iPad is finishing another sound. Try again in a moment.")
+        }
+        checking = "Preparing sound…"
+        defer { rendering = nil; checking = nil }
+        // A closed or busy iPad must not even start a component scan. Take
+        // the permission snapshot before the first suspension, then recheck
+        // it if the player closes and reopens Sounds while scanning.
+        let installed = await lookup()
+        try permitted()
+
+        func load(_ id: String, kind: DeviceInventory.Kind, version: String? = nil,
+                  patch: SoundPatch?, state: Data? = nil) async throws -> AVAudioUnit {
+            try permitted()
+            guard let plugin = installed.first(where: { $0.id == id && $0.kind == kind }),
+                  version == nil || version == plugin.version else {
+                throw LibraryError("This sound has changed. Refresh the iPad report on your Mac.")
+            }
+            checking = plugin.name
+            if let patch, patch.voice != nil, kind == .instrument, id == SoundPatch.samplerID {
+                return try await PatchLoader.sampler(patch)
+            }
+            let unit = try await SoundInspector.load(plugin)
+            try permitted()
+            if let state {
+                guard let dictionary = try? PropertyListSerialization.propertyList(from: state, format: nil) as? [String: Any] else {
+                    throw LibraryError("The iPad couldn’t reopen the saved state for \(plugin.name).")
+                }
+                unit.auAudioUnit.fullState = dictionary
+            } else if let patch {
+                try PatchLoader.apply(patch, to: unit.auAudioUnit)
+            }
+            return unit
+        }
+
+        let instrument: AVAudioUnit
+        var effects: [AVAudioUnit] = []
+        switch request.source {
+        case let .instrument(plugin, version, patch):
+            instrument = try await load(plugin, kind: .instrument, version: version, patch: patch)
+        case let .channel(id, revision):
+            guard let channel = channels.first(where: { $0.id == id && $0.kind == .instrument }),
+                  let source = channel.instrument, !source.isBypassed else {
+                throw LibraryError("Choose an active instrument channel. Audio inputs cannot be previewed.")
+            }
+            let report = try await queue.run { channel.studioReport }
+            guard report.soundRevision == revision else {
+                throw LibraryError("This channel has changed. Refresh the iPad report on your Mac.")
+            }
+            instrument = try await load(source.inventoryID, kind: .instrument, patch: source.patch, state: source.presetData)
+            for effect in channel.effects where !effect.isBypassed {
+                effects.append(try await load(effect.inventoryID, kind: .effect, patch: effect.patch, state: effect.presetData))
+            }
+            checking = channel.name
+        }
+        try permitted()
+        let job = Task.detached(priority: .userInitiated) { [effects] in
+            try SoundCheck.render(request.phrase, instrument: instrument, effects: effects)
+        }
+        rendering = job
+        let bytes = try await withTaskCancellationHandler(operation: { try await job.value }, onCancel: { job.cancel() })
+        try permitted()
+        return StudioProbe.Reply(id: request.id, audio: bytes)
     }
 }

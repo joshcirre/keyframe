@@ -17,7 +17,7 @@ struct SoundsView: View {
     @State private var stopAudio = false
     @FocusState private var searching: Bool
     private var catalog: SoundLibrary { sync.sounds }
-    private var busy: Bool { catalog.progress != nil }
+    private var busy: Bool { catalog.progress != nil || catalog.checking != nil }
     private var targets: [Plugin] {
         if let selected { return [selected] }
         return plugins ?? []
@@ -74,14 +74,15 @@ struct SoundsView: View {
             await catalog.open()
             plugins = await sync.installedPlugins().sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
         }
-        .onChange(of: phase) { if phase == .background { catalog.cancel() } }
+        .onChange(of: phase) { if phase != .active { catalog.allowChecks(false) }; if phase == .background { catalog.cancel() } }
         .onChange(of: engine.isRunning) { if engine.isRunning { catalog.cancel() } }
+        .onChange(of: engine.isRestoringPlugins) { if engine.isRestoringPlugins { catalog.allowChecks(false) } }
         .onDisappear { catalog.cancel() }
         .alert("Save audio previews?", isPresented: $makingPreviews) {
             Button("Cancel", role: .cancel) {}
             Button("Make previews") { catalog.start(audibleUnits, previews: true, sync: sync) }
         } message: {
-            Text("Keyframe will play test notes through \(audibleUnits.count) plug-in\(audibleUnits.count == 1 ? "" : "s") offline. Effects use the same felt keys phrase. Allow about 75 KB per clip in iCloud Drive. Large libraries may take a while. Keep this page open. Your microphone is never recorded.")
+            Text("Keyframe will play test notes through \(audibleUnits.count) plug-in\(audibleUnits.count == 1 ? "" : "s") offline. Effects use the same felt keys phrase. Each clip uses about 75 KB in iCloud Drive or on this iPad when iCloud is off. Paired Macs can request saved previews. Large libraries may take a while. Keep this page open. Your microphone is never recorded.")
         }
         .alert("Stop live audio?", isPresented: $stopAudio) {
             Button("Cancel", role: .cancel) {}
@@ -107,11 +108,35 @@ struct SoundsView: View {
                 .buttonStyle(PanelButtonStyle(.destructive))
                 .disabled(engine.isRestoringPlugins)
         } else {
-            ViewThatFits(in: .horizontal) {
-                HStack { scanActions }
-                VStack(alignment: .leading) { scanActions }
+            if !sync.pairedMacs.isEmpty {
+                Toggle(isOn: Binding(get: { catalog.checksAllowed }, set: catalog.allowChecks)) {
+                    Text("Allow Mac sound checks")
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .onTapGesture { catalog.allowChecks(!catalog.checksAllowed) }
+                }
+                    .panelFont(.headline)
+                    .tint(ThemeColors.editor.ink)
+                    .disabled(!catalog.checksAllowed && catalog.checking != nil)
+                    .accessibilityIdentifier("sounds.checks")
+                if let sound = catalog.checking {
+                    HStack {
+                        ProgressView()
+                        Text(catalog.checksAllowed ? "Rendering \(sound)" : "Stopping…").lineLimit(1).panelFont(.subheadline)
+                    }
+                } else if catalog.checksAllowed {
+                    EditorHelp("Paired Macs can play test chords through copies of your instruments and inserts while this page is open. Only the rendered audio is returned. Your microphone stays off.")
+                } else {
+                    EditorHelp("Let a paired Mac try sounds on this iPad until you leave this page. Your microphone stays off.")
+                }
             }
-            .disabled(targets.isEmpty)
+            if !catalog.checksAllowed && catalog.checking == nil {
+                ViewThatFits(in: .horizontal) {
+                    HStack { scanActions }
+                    VStack(alignment: .leading) { scanActions }
+                }
+                .disabled(targets.isEmpty)
+            }
         }
     }
 
@@ -149,7 +174,11 @@ struct SoundsView: View {
     }
 
     @ViewBuilder private func overview(_ plugins: [Plugin]) -> some View {
-        EditorHelp("Scan to share preset names, MIDI ports and controls with Keyframe on your Mac. Pick a plug-in to create optional audio previews. Private preset browsers may hide some sounds.")
+        if catalog.checksAllowed || catalog.checking != nil {
+            EditorHelp("Turn off sound checks to scan plug-ins or save new previews.")
+        } else {
+            EditorHelp("Scan to share preset names, MIDI ports and controls with Keyframe on your Mac. Pick a plug-in to create optional audio previews. Private preset browsers may hide some sounds.")
+        }
         search("Find a plug-in or maker", $query)
         let matches = plugins.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.manufacturer.localizedCaseInsensitiveContains(query) }
         if matches.isEmpty { EditorHelp("No matching plug-ins.") }

@@ -47,6 +47,57 @@ final class SetlistReceiverTests: XCTestCase {
 
     // MARK: - Importing
 
+    func testStudioGuitarArrangementAndRevisionSurviveTheRoundTrip() async throws {
+        let source = Library(directory: directory.appending(path: "Mac/Library"))
+        let drop = CloudFolder(directory: directory.appending(path: "Distribution"))
+        var entry = StudioEntry(title: "Morning light")
+        entry.song.key = try MusicalKey("G")
+        entry.song.bpm = 89
+        entry.song.addSection("Intro")
+        entry.song.addSection("Lift")
+        var pad = KeyframeKit.Element.instrument(SoundPatch.samplerID, name: "Pad", patch: .init(voice: .halo))
+        pad.setPart(.pad)
+        var bass = KeyframeKit.Element.instrument(SoundPatch.samplerID, name: "Bass", patch: .init(voice: .bass))
+        bass.setPart(.bass)
+        try entry.song.addLayer(pad, in: 0, level: 0.32)
+        try entry.song.addLayer(bass, in: 1, level: 0.56)
+        entry.song.setLevel(0.48, for: "Pad", in: 1)
+        entry.song.sections?[1].fadeSeconds = 1.5
+        var draft = StudioDraft(name: "Acoustic", entries: [entry])
+        draft.guitar = GuitarSetup(channel: "Pickup", level: 0.81)
+        let before = try source.saveStudio(draft, comparedTo: .init())
+        try source.publishStudio(before, to: drop, macName: "Mac Studio")
+        let sent = try XCTUnwrap(try drop.packages().items.first)
+        let units: [DeviceInventory.Plugin] = [
+            .init(id: GuitarSetup.bloomID, name: "Bloom", manufacturer: "Bloom", kind: .effect),
+            .init(id: SoundPatch.samplerID, name: "AUSampler", manufacturer: "Apple", kind: .instrument)
+        ]
+        store.currentSession.channels = [ChannelConfiguration(kind: .audioInput, name: "Pickup", isMuted: true)]
+        let active = store.currentSession
+        try await receiver.receive(sent, over: .cloud) { units }
+        XCTAssertEqual(store.currentSession, active)
+        let session = try XCTUnwrap(store.savedSessions.first)
+        XCTAssertEqual(session.songs.count, 2)
+        XCTAssertEqual(session.channels.first?.effects.map(\.inventoryID), [GuitarSetup.bloomID])
+        XCTAssertEqual(session.channels.first?.volume, 0.81)
+        // Bloom assigns the pad and bass to their preferred lanes even with two layers.
+        XCTAssertEqual(session.channels.dropFirst().compactMap(\.bloomSlot), [1, 5])
+        XCTAssertTrue(session.songs.allSatisfy { $0.channelStates[0].volume == nil && $0.channelStates[0].muted == nil })
+        XCTAssertEqual(session.songs[0].channelStates[2].muted, true)
+        XCTAssertEqual(session.songs[1].channelStates[2].volume, 0.56)
+        var device = DeviceInventory(id: UUID(), name: "iPad", publishedAt: .now, plugins: units, channels: [
+            .init(id: UUID(), name: "Pickup", plugins: [], kind: .audioInput)
+        ], receipts: receiver.receipts)
+        device.soundDesignVersion = 1
+        try drop.publish(device)
+        let report = try XCTUnwrap(try source.updateStudioDevices(from: drop).items.first)
+        var reopened = try before.open(draft.id)
+        let check = reopened.check(on: report)
+        XCTAssertTrue(check.isReady, "\(check.problems) \(check.songs.flatMap(\.problems))")
+        reopened.entries[0].song.setLevel(0.40, for: "Bass", in: 1)
+        XCTAssertEqual(reopened.check(on: report).delivery, .outdated)
+    }
+
     func testNewSetlistIsSavedWithoutTouchingTheOpenSession() async throws {
         let open = store.currentSession
         try await receive()
