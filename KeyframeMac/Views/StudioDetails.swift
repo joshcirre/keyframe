@@ -181,6 +181,7 @@ struct StudioCueDetails: View {
     @State private var name: String
     @State private var notes: String
     @State private var bars: String
+    @State private var chords: String
     @State private var fade: Double
     @State private var copyMix = true
 
@@ -193,6 +194,7 @@ struct StudioCueDetails: View {
         _name = State(initialValue: field?.name ?? "")
         _notes = State(initialValue: field?.notes ?? "")
         _bars = State(initialValue: field?.bars.map(String.init) ?? "")
+        _chords = State(initialValue: field?.chords?.map(\.name).joined(separator: "  ") ?? "")
         _fade = State(initialValue: field?.fadeSeconds ?? 0)
     }
 
@@ -211,6 +213,12 @@ struct StudioCueDetails: View {
                         Text("s")
                     }
                 }
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                DetailField(name: "Chords · song key", placeholder: "Space or comma between chords", colors: colors,
+                            lines: 3, value: $chords)
+                Text("Studio spreads chords evenly across the bars. Leave blank for a test chord.")
+                    .panelFont(.callout).foregroundStyle(colors.secondaryText)
             }
             if !existing, studio.entry?.song.usesSectionMix == true {
                 Toggle("Start with the selected cue’s mix", isOn: $copyMix)
@@ -233,6 +241,8 @@ struct StudioCueDetails: View {
         }
         song.sections?[index].name = name.trimmed
         song.sections?[index].bars = Int(bars.trimmed)
+        let chart = try chords.split(whereSeparator: { $0.isWhitespace || $0 == "," || $0 == "|" }).map { try KeyframeKit.Chord(String($0)) }
+        song.sections?[index].chords = chart.isEmpty ? nil : chart
         song.sections?[index].notes = notes.optional
         if fade != 0 || song.sections?[index].fadeSeconds != nil { song.sections?[index].fadeSeconds = fade }
         try song.validate()

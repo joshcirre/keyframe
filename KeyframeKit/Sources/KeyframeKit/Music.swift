@@ -88,3 +88,38 @@ public struct Chord: Codable, Equatable, Sendable {
         try container.encode(name)
     }
 }
+
+extension Chord {
+    /// Keep the quality (including a 6/9) when a set occurrence changes key.
+    public func shifted(by semitones: Int, flats: Bool = false) -> String {
+        guard !semitones.isMultiple(of: 12), let (_, suffix) = parseNote(name[...]) else { return name }
+        let names = flats ? ["C","Db","D","Eb","E","F","Gb","G","Ab","A","Bb","B"]
+                          : ["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"]
+        func note(_ pitch: Int) -> String { names[(pitch + semitones % 12 + 12) % 12] }
+        if let slash = suffix.lastIndex(of: "/"), parseNote(suffix[suffix.index(after: slash)...]) != nil {
+            return note(root) + String(suffix[..<slash]) + "/" + note(bass)
+        }
+        return note(root) + suffix
+    }
+
+    /// Small, playable keyboard voicings for the chord-symbol audition.
+    /// Bloom chooses its own voicing from the root, bass and major/minor evidence.
+    var auditionIntervals: [Int] {
+        let quality = String(parseNote(name[...])?.rest ?? "")
+        let diminished = quality.contains("dim") || quality.contains("°") || quality.contains("ø")
+        let minor = diminished || quality.hasPrefix("-") || (quality.hasPrefix("m") && !quality.hasPrefix("maj"))
+        let augmented = quality.contains("aug") || quality.contains("+") || quality.contains("#5")
+        let third = quality.contains("sus2") ? 2 : quality.contains("sus") ? 5 : minor ? 3 : 4
+        let fifth = diminished || quality.contains("b5") ? 6 : augmented ? 8 : 7
+        var notes = [0]
+        if quality != "5", !quality.contains("no3"), !quality.contains("omit3") { notes.append(third) }
+        if !quality.contains("no5"), !quality.contains("omit5") { notes.append(fifth) }
+        if quality.contains("6") || quality.contains("dim7") || quality.contains("°7") {
+            notes.append(9)
+        } else if quality.contains("7") || (quality.contains("9") && !quality.contains("add")) || quality.contains("ø") {
+            notes.append(quality.contains("maj") || quality.contains("M") || quality.contains("Δ") ? 11 : 10)
+        }
+        if quality.contains("9") { notes.append(quality.contains("b9") ? 13 : quality.contains("#9") ? 15 : 14) }
+        return notes
+    }
+}

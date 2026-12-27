@@ -216,6 +216,15 @@ public struct DeviceInventory: Codable, Equatable, Identifiable, Sendable {
         /// Plugin ids, instrument first.
         public var plugins: [String]
         public var kind: Kind?
+        /// Only faders and a revision travel with the report. Native state
+        /// and effects stay on the device that owns the channel.
+        public var volume: Double?
+        public var pan: Double?
+        public var soundRevision: String?
+        /// Identifies the plug-in/patch/slot that SetlistConverter would reuse.
+        public var instrumentMatch: String?
+        public var hasNativeSound: Bool?
+        public var octaveTranspose: Int?
 
         public enum Kind: String, Codable, Sendable {
             case instrument

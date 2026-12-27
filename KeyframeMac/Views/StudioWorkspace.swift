@@ -7,9 +7,10 @@ import SwiftUI
 final class StudioWorkspace {
     static let shared = StudioWorkspace()
     enum Pane: String, CaseIterable { case sounds = "Sounds", layer = "Layer", guitar = "Guitar" }
-    enum Bank: String, CaseIterable { case voices = "Keyframe voices", units = "iPad plug-ins", channels = "iPad channels" }
+    enum Bank: String, CaseIterable { case voices = "Keyframe voices", mac = "Mac instruments", units = "iPad plug-ins", channels = "iPad channels" }
     enum Sheet: Identifiable, Equatable {
-        case set, newSet, copySet, song, newSong, delivery, library, sound(String, String?), cue(Int)
+        case set, newSet, copySet, song, newSong, delivery, library, sound(String, String?), cue(Int), macSound(String)
+        case macUnit(String, String?)
         var id: String { String(describing: self) }
     }
     private struct Position {
@@ -22,11 +23,11 @@ final class StudioWorkspace {
     private(set) var storage: StudioStorage
     private(set) var library = StudioLibrary()
     private(set) var libraryChanged = false
-    private(set) var reports = StudioStorage.Reports()
-    private(set) var draft: StudioDraft?
+    private(set) var reports = StudioStorage.Reports() { didSet { stage.changed() } }
+    private(set) var draft: StudioDraft? { didSet { stage.changed() } }
     private var original: StudioDraft?
-    private(set) var row: UUID?
-    private(set) var cue = 0
+    private(set) var row: UUID? { didSet { stage.changed() } }
+    private(set) var cue = 0 { didSet { stage.changed() } }
     private(set) var layer: String?
     private(set) var pending: String?
     private(set) var started = false
@@ -38,25 +39,36 @@ final class StudioWorkspace {
     @ObservationIgnored private var lastEdit = Date.distantPast
     @ObservationIgnored private let defaults: UserDefaults
     let sounds: IPadSoundLibrary
+    let stage: StudioStage
     var sheet: Sheet?
     var pane: Pane = .sounds
     var bank: Bank = .voices
     var soundSearch = ""
     var soundKind: DeviceInventory.Kind? = .instrument
     private(set) var replacement: String?
-    var tablet: UUID?
+    var tablet: UUID? { didSet { stage.changed() } }
     var problem: String?
     var notice: String?
     var deliveryNote: String?
     var deliveryProblem: String?
 
-    init(storage: StudioStorage = .init(), defaults: UserDefaults = .standard) {
+    init(storage: StudioStorage = .init(), defaults: UserDefaults = .standard, stage: StudioStage? = nil) {
         self.storage = storage
         self.defaults = defaults
         sounds = IPadSoundLibrary(defaults: defaults)
+        self.stage = stage ?? StudioStage(defaults: defaults)
+        self.stage.workspace = self
+        sounds.onWillPlay = { [weak self] in self?.stage.stop() }
     }
 
     var busy: Bool { pending != nil }
+    var canEditSet: Bool { !busy && sheet == nil && !stage.presented }
+
+    func panic() {
+        sounds.stop()
+        stage.stop()
+    }
+
     var dirty: Bool { draft != original }
     var canUndo: Bool { !history.isEmpty }
     var canRedo: Bool { !future.isEmpty }
@@ -153,6 +165,7 @@ final class StudioWorkspace {
 
     func load(_ next: StudioDraft?, saved: Bool = false) {
         sounds.stop()
+        stage.close()
         original = saved ? next : nil
         draft = next
         row = next?.entries.first?.id
@@ -180,13 +193,23 @@ final class StudioWorkspace {
         do {
             var show = StudioDraft(name: "Acoustic rehearsal".uniqueStudioName(among: library.setlists.map(\.name)))
             show.guitar = GuitarSetup()
-            let songs = [("Morning light", "G", 86.0), ("Open water", "A", 110.0), ("Home", "D", 76.0)]
+            // Short chord exercises make the first Listen demonstrate changes,
+            // slash bass and a moving part with no microphone or song files.
+            let songs: [(title: String, key: String, bpm: Double, charts: [String])] = [
+                ("Morning light", "G", 86, ["G C/G", "G Am C G", "C G/B Am G", "C G"]),
+                ("Open water", "A", 110, ["A D", "F#m D A", "D E F#m A", "D A"]),
+                ("Home", "D", 76, ["D G/D", "Bm G D", "G D/F# Em D", "G D"])
+            ]
+            let cues = ["Intro", "Verse", "Chorus", "Ending"]
             for (index, tune) in songs.enumerated() {
-                var entry = StudioEntry(title: tune.0)
-                entry.song.key = try MusicalKey(tune.1)
-                entry.song.bpm = tune.2
+                var entry = StudioEntry(title: tune.title)
+                entry.song.key = try MusicalKey(tune.key)
+                entry.song.bpm = tune.bpm
                 entry.song.timeSignature = "4/4"
-                for cue in ["Intro", "Verse", "Chorus", "Ending"] { entry.song.addSection(cue) }
+                for (i, chart) in tune.charts.enumerated() {
+                    entry.song.addSection(cues[i])
+                    entry.song.sections?[i].chords = try chart.split(separator: " ").map { try KeyframeKit.Chord(String($0)) }
+                }
                 let parts: [(SoundPatch.Voice, [Double?])] = [
                     (.halo, [0.26, 0.32, 0.44, 0.22]),
                     (.bass, [nil, 0.32, 0.46, nil]),
@@ -194,7 +217,9 @@ final class StudioWorkspace {
                     (.steel, [nil, nil, 0.24, 0.21])
                 ]
                 for (voice, levels) in parts {
-                    guard let layer = StudioSound(.voice(voice)).makeLayer(on: nil, guitar: true) else { continue }
+                    guard var layer = StudioSound(.voice(voice)).makeLayer(on: nil, guitar: true) else { continue }
+                    if index == 0, voice == .pulse { layer.bloomStyle = .eighths }
+                    if voice == .strings { layer.bloomStyle = .movingLine }
                     let name = try entry.song.addLayer(layer, in: 0)
                     for (cue, gain) in levels.enumerated() { entry.song.setLevel(gain, for: name, in: cue) }
                 }
@@ -224,6 +249,7 @@ final class StudioWorkspace {
         do {
             let saved = try await Task.detached(priority: .userInitiated) { try files.save(draft, baseline: base) }.value
             try display(saved, preferred: draft.id)
+            if let current = self.draft { stage.preserveChoices(from: draft, to: current) }
             if let index, let entries = self.draft?.entries, entries.indices.contains(index) {
                 select(entries[index].id)
                 cue = position

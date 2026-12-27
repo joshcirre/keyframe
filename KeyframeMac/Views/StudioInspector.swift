@@ -79,6 +79,38 @@ private struct StudioSoundBank: View {
                 Text(studio.replacement == nil ? "Drag a voice onto a cue or press +. Preview uses the Mac sampler."
                      : "Choose the swap button to replace the sound in every cue.")
                     .panelFont(.callout).foregroundStyle(colors.secondaryText).fixedSize(horizontal: false, vertical: true)
+            } else if source == .mac {
+                let installed = studio.stage.installed.filter { match($0.name) || match($0.manufacturer) }
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(installed) { plugin in
+                            let sound = StudioSound(.mac(plugin.id))
+                            HStack(spacing: 9) {
+                                Button { studio.sheet = .macUnit(plugin.id, studio.replacement) } label: {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "pianokeys").foregroundStyle(colors.accentInk)
+                                        soundLabel(plugin.name, detail: plugin.manufacturer)
+                                        Image(systemName: "chevron.right").font(.caption)
+                                    }.contentShape(Rectangle())
+                                }.buttonStyle(.plain).draggable(sound)
+                                add(sound, title: plugin.name)
+                            }.frame(height: 54)
+                            Divider()
+                        }
+                    }
+                }
+                .overlay {
+                    if studio.stage.scanning { ProgressView("Finding instruments…") }
+                    else if installed.isEmpty { empty(studio.stage.scanIssue ?? "No matching Mac instruments") }
+                }
+                .task { await studio.stage.discover() }
+                HStack(alignment: .top) {
+                    Text("Choose an instrument to hear its presets. The iPad needs the same Audio Unit to play it.")
+                        .panelFont(.callout).foregroundStyle(colors.secondaryText).fixedSize(horizontal: false, vertical: true)
+                    StudioIcon("arrow.clockwise", "Rescan Mac instruments", colors) {
+                        Task { await studio.stage.discover(refresh: true) }
+                    }.disabled(studio.stage.scanning)
+                }
             } else if let device = studio.device {
                 if source == .units {
                     let plugins = device.plugins.filter {
@@ -186,12 +218,13 @@ struct StudioSoundSheet: View {
     let colors: ThemeColors
     let pluginID: String
     let replacing: String?
+    var local = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("iPad sound").panelFont(.headline)
+                Text(local ? "Mac instrument" : "iPad sound").panelFont(.headline)
                 Spacer()
                 Button("Close") { dismiss() }.keyboardShortcut(.cancelAction).buttonStyle(MacButtonStyle(colors))
             }.padding(12).background(colors.sectionBackground)
@@ -199,25 +232,34 @@ struct StudioSoundSheet: View {
             if let problem = studio.sounds.message {
                 Text(problem).foregroundStyle(colors.error).padding(10)
             }
-            if let device = studio.device, let plugin = device.plugins.first(where: { $0.id == pluginID }) {
+            let device = local ? nil : studio.device
+            if let plugin = (local ? studio.stage.installed : device?.plugins ?? []).first(where: { $0.id == pluginID }) {
                 let old = studio.entry?.song.elements?.first { $0.name == replacing && $0.plugin == plugin.id }?.patch
                 SoundDetail(device: device, plugin: plugin, library: studio.sounds, colors: colors,
-                            original: old, action: replacing == nil ? "Add to cue" : "Apply patch") { patch in
-                    var element = KeyframeKit.Element.instrument(plugin.id, name: patch?.voice?.name ?? patch?.preset ?? plugin.name, patch: patch)
-                    if studio.isGuitar {
-                        let mapped = patch?.voice.flatMap { StudioSound(.voice($0)).makeLayer(on: device, guitar: true) }
-                        element.setPart(mapped?.bloomPart ?? .pad)
-                        element.bloomStyle = mapped?.bloomStyle
-                    }
-                    try studio.install(element, in: studio.cue, replacing: replacing)
+                            original: old, action: replacing == nil ? "Add to cue" : "Apply patch",
+                            audition: { patch in
+                    try studio.preview(element(plugin, patch), replacing: replacing, local: local)
+                }) { patch in
+                    try studio.install(element(plugin, patch), in: studio.cue, replacing: replacing)
                     dismiss()
                 }
             } else {
-                ContentUnavailableView("Refresh your iPad report", systemImage: "ipad")
+                ContentUnavailableView(local ? "Rescan your Mac instruments" : "Refresh your iPad report",
+                                       systemImage: local ? "desktopcomputer" : "ipad")
             }
         }
         .frame(width: 700, height: 560)
         .foregroundStyle(colors.primaryText).background(colors.windowBackground)
+    }
+
+    private func element(_ plugin: DeviceInventory.Plugin, _ patch: SoundPatch?) -> KeyframeKit.Element {
+        var part = KeyframeKit.Element.instrument(plugin.id, name: patch?.voice?.name ?? patch?.preset ?? plugin.name, patch: patch)
+        if studio.isGuitar {
+            let mapped = patch?.voice.flatMap { StudioSound(.voice($0)).makeLayer(on: nil, guitar: true) }
+            part.setPart(mapped?.bloomPart ?? .pad)
+            part.bloomStyle = mapped?.bloomStyle
+        }
+        return part
     }
 }
 
@@ -254,10 +296,21 @@ private struct StudioLayerEditor: View {
                     Text("Uses the channel’s saved instrument and effects.").panelFont(.callout)
                 } else if let plugin = element.plugin {
                     let unit = studio.device?.plugins.first { $0.id == plugin }
-                    Text(unit?.name ?? plugin).textSelection(.enabled)
+                    let mac = studio.stage.installed.first { $0.id == plugin }
+                    Text(unit?.name ?? mac?.name ?? plugin).textSelection(.enabled)
                     Text(element.patch?.preset ?? "Default sound").foregroundStyle(colors.secondaryText)
-                    Button("Edit patch…") { studio.sheet = .sound(plugin, element.name) }
-                        .buttonStyle(MacButtonStyle(colors)).disabled(unit == nil)
+                    HStack {
+                        if unit != nil {
+                            Button("iPad patch…") { studio.sheet = .sound(plugin, element.name) }
+                                .buttonStyle(MacButtonStyle(colors))
+                        }
+                        if mac != nil {
+                            Button("Mac patch…") { studio.sheet = .macUnit(plugin, element.name) }
+                                .buttonStyle(MacButtonStyle(colors))
+                        } else if unit == nil {
+                            Text("Check the Mac or iPad sound library.").foregroundStyle(colors.secondaryText)
+                        }
+                    }.task { if plugin != SoundPatch.samplerID { await studio.stage.discover() } }
                 }
                 Button("Change sound…") { studio.browse(replacing: element.name) }
                     .buttonStyle(MacButtonStyle(colors))
@@ -289,7 +342,7 @@ private struct StudioLayerEditor: View {
 
     private func program(_ voice: SoundPatch.Voice, _ patch: SoundPatch) -> some View {
         let values = VoiceBank.defaults(for: voice)
-        let playing = studio.sounds.playingVoice == patch
+        let playing = studio.stage.listening && studio.stage.solo == element.name
         return Group {
             Picker("Voice", selection: Binding(get: { voice }, set: { next in
                 studio.sounds.stop()
@@ -307,8 +360,10 @@ private struct StudioLayerEditor: View {
                 change("tone") { $0.patch?.tone = value }
             }
             HStack {
-                Button { studio.sounds.listen(patch) } label: {
-                    Label(playing ? "Stop" : "Preview", systemImage: playing ? "stop.fill" : "play.fill")
+                Button {
+                    if playing { studio.stage.stop() } else { studio.stage.listen(only: element.name) }
+                } label: {
+                    Label(playing ? "Stop" : "Solo layer", systemImage: playing ? "stop.fill" : "headphones")
                 }.buttonStyle(MacButtonStyle(colors, playing ? .selected : .standard))
                 Spacer()
                 Button("Reset") { change { $0.patch = SoundPatch(voice: voice) } }
@@ -360,7 +415,7 @@ private struct StudioGuitar: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 15) {
                 Label("Acoustic guitar", systemImage: "guitars").panelFont(.headline)
-                Text("Keyframe monitors your guitar. Bloom listens on that input and plays the assigned layers.")
+                Text("Bloom follows your guitar and plays the assigned layers. On Mac, choose Play live in Stage to use your audio input.")
                     .foregroundStyle(colors.secondaryText).fixedSize(horizontal: false, vertical: true)
                 if studio.isGuitar {
                     if !hasParts {
@@ -416,7 +471,7 @@ private struct StudioGuitar: View {
         let names = (studio.device?.channels ?? []).filter { $0.kind == .audioInput }.map(\.name)
         let values = Set(names + [setup.channel].compactMap { $0 }).sorted()
         return VStack(alignment: .leading, spacing: 12) {
-            Picker("Input", selection: Binding(get: { setup.channel }, set: { next in change { $0.channel = next } })) {
+            Picker("iPad input", selection: Binding(get: { setup.channel }, set: { next in change { $0.channel = next } })) {
                 Text("Automatic").tag(String?.none)
                 ForEach(values, id: \.self) { name in Text(name).tag(Optional(name)) }
             }

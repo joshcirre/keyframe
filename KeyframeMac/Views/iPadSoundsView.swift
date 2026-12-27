@@ -1,5 +1,6 @@
 import SwiftUI
 import KeyframeKit
+import KeyframePlayback
 
 struct IPadSoundsView: View {
     @ObservedObject var theme: ThemeProvider = .shared
@@ -140,12 +141,13 @@ struct SoundDetail: View {
     // SwiftUI merges the two ForEach groups inside this lazy stack. A plug-in
     // can also expose duplicate parameter paths, so use a distinct index type.
     private struct ControlID: Hashable { let index: Int }
-    let device: DeviceInventory
+    let device: DeviceInventory?
     let plugin: DeviceInventory.Plugin
     let library: IPadSoundLibrary
     let colors: ThemeColors
     var original: SoundPatch?
     var action: String?
+    var audition: ((SoundPatch?) throws -> Void)?
     var apply: ((SoundPatch?) throws -> Void)?
     @State private var report: PluginSounds?
     @State private var draft = IPadPatchDraft()
@@ -173,7 +175,7 @@ struct SoundDetail: View {
                 Text(warning).foregroundStyle(colors.warning)
             } else if loading {
                 ProgressView().controlSize(.small)
-            } else if report == nil {
+            } else if report == nil && device != nil {
                 Text("On your iPad, open Mac setlists → Sounds and scan this plug-in.")
                     .foregroundStyle(colors.secondaryText)
             }
@@ -221,10 +223,29 @@ struct SoundDetail: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(draft.voice?.name ?? draft.preset?.name ?? (draft.isEmpty ? (apply == nil ? "Choose a sound" : "Default sound") : "Custom patch"))
                             .panelFont(.headline).lineLimit(1)
-                        Text("\(draft.edits.count) edits · Previews play the scanned sound.").panelFont(.caption)
+                        Text("\(draft.edits.count) edits" + (device == nil ? " · Mac AU" : " · Clips use the saved scan")).panelFont(.caption)
                             .foregroundStyle(colors.secondaryText)
                     }
                     Spacer()
+                    if let audition {
+                        Button {
+                            if library.checking {
+                                library.stop()
+                            } else {
+                                do {
+                                    issue = nil
+                                    try audition(draft.isEmpty ? nil : draft.patch(for: plugin, report: report))
+                                } catch { issue = error.localizedDescription }
+                            }
+                        } label: {
+                            let title = device == nil || draft.voice != nil ? "Listen" : "Check on iPad"
+                            Label(library.checking ? "Stop" : title, systemImage: library.checking ? "stop.fill" : "headphones")
+                        }
+                        .buttonStyle(MacButtonStyle(colors, library.checking ? .selected : .standard))
+                        .disabled(loading || (device == nil && report == nil))
+                        .accessibilityIdentifier("studio.audition")
+                        .help("Hear this patch and its edits in the current cue before adding it")
+                    }
                     Button("Clear") { draft = IPadPatchDraft(); issue = nil }
                         .buttonStyle(MacButtonStyle(colors)).disabled(draft.isEmpty)
                     if let apply, let action {
@@ -235,7 +256,7 @@ struct SoundDetail: View {
                             } catch { issue = error.localizedDescription }
                         }
                         .buttonStyle(MacButtonStyle(colors, .primary))
-                        .disabled(loading)
+                        .disabled(loading || (device == nil && report == nil))
                     } else {
                         Button(copied ? "Copied" : "Copy element") { copy() }
                             .buttonStyle(MacButtonStyle(colors, .primary))
@@ -256,7 +277,13 @@ struct SoundDetail: View {
                     draft.edits[edit.path] = edit.value
                 }
             }
-            if let item = device.sounds?.first(where: { $0.plugin == plugin.id }) {
+            if device == nil {
+                do {
+                    let node = try await StageProgram(plugin.id).load()
+                    try Task.checkCancellation()
+                    report = InstrumentCatalog.report(node.auAudioUnit, plugin: plugin)
+                } catch { issue = error.localizedDescription }
+            } else if let device, let item = device.sounds?.first(where: { $0.plugin == plugin.id }) {
                 do { report = try await library.details(item, device: device.id) }
                 catch { issue = error.localizedDescription }
             }
@@ -270,7 +297,9 @@ struct SoundDetail: View {
             }
         }
         .onDisappear { library.stop() }
-        .onChange(of: draft.edits) { copied = false }
+        .onChange(of: draft.edits) { copied = false; if library.checking { library.stop() } }
+        .onChange(of: draft.preset) { if library.checking { library.stop() } }
+        .onChange(of: draft.voice) { if library.checking { library.stop() } }
     }
 
     private func heading(_ text: String) -> some View {
@@ -281,7 +310,7 @@ struct SoundDetail: View {
     private func sound(_ name: String, clip: PluginSounds.Preview?, selected: Bool = false, detail: String? = nil,
                        choose: (() -> Void)? = nil) -> some View {
         HStack(spacing: 10) {
-            if let clip {
+            if let clip, let device {
                 let playing = library.playing == clip.id
                 Button { library.listen(clip.id, unit: plugin.id, device: device) } label: {
                     Image(systemName: playing ? "stop.fill" : "play.fill")

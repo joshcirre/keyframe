@@ -8,7 +8,9 @@
 
 /* Begin PBXBuildFile section */
 		02C769C626AE491C9EA4CB3C /* KeyframeKit in Frameworks */ = {isa = PBXBuildFile; productRef = AF8FF811403C42C18533A946 /* KeyframeKit */; };
+		28F6315D5C9F4BE0AAB53CE9 /* KeyframePlayback in Frameworks */ = {isa = PBXBuildFile; productRef = 8F6DCB37E5B64DB58A0859D6 /* KeyframePlayback */; };
 		770AC127BB834B288E246195 /* KeyframeKit in Frameworks */ = {isa = PBXBuildFile; productRef = 6FF7660A2D55477D9C5BB45B /* KeyframeKit */; };
+		69B9A0D6BF744A42968AD3DD /* KeyframePlayback in Frameworks */ = {isa = PBXBuildFile; productRef = D61FB0D0A1F74D929315AFF2 /* KeyframePlayback */; };
 		4B4655491000000000000002 /* MacRehearsal.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B4655491000000000000001 /* MacRehearsal.swift */; };
 		0DDF463C0572DE8BBC5B81E3 /* TEDesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002022 /* TEDesignSystem.swift */; };
 		1D9DFCE54D3626104765A480 /* LayoutDebugger.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002023 /* LayoutDebugger.swift */; };
@@ -42,6 +44,8 @@
 		4E9FB39B573C4C869FE30A9C /* StudioWalkthroughTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B2C84E8C8C14523BC16BD6E /* StudioWalkthroughTests.swift */; };
 		8FBA4157938147C6B8AE81C0 /* StudioWorkflowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11B0440ECE4A4F0495FB17FF /* StudioWorkflowTests.swift */; };
 		DB4376DA20744EAB8C5D5A38 /* StudioAudioTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 44F4FBF9452A42D89AC25AFD /* StudioAudioTests.swift */; };
+		B7F505158700477E8E396EE5 /* StageComparison.swift in Sources */ = {isa = PBXBuildFile; fileRef = DAD0CB02FE804E00B24B3825 /* StageComparison.swift */; };
+		9C631D740128424C8C904C79 /* StudioStageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D3BEA1178C64B7E8020C2A5 /* StudioStageTests.swift */; };
 		B081547B4D80B9B74644CF4E /* SetlistEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002018 /* SetlistEditorView.swift */; };
 		BB6B2E46032528CBD27F111A /* SetlistView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002017 /* SetlistView.swift */; };
 		FC1AE54DB7594920B8AF536C /* iPadSoundLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9DF949F6D284DB8A42E7DF7 /* iPadSoundLibrary.swift */; };
@@ -54,6 +58,16 @@
 		5D96373D9E494CDA9964E762 /* StudioWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 407AF65CF838438FBF135DD7 /* StudioWorkspace.swift */; };
 		214C42A820C54E57A125053D /* StudioStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 978B3CF81EE04D8DBE27E1FE /* StudioStorage.swift */; };
 		1F1B4413FACE4EC988AC2245 /* VoiceAudition.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0502BA4C2E4E58B130D2C2 /* VoiceAudition.swift */; };
+		94CABF0B08E340179B61E9A1 /* PrepareStage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A128C45CFD2486D942499EA /* PrepareStage.swift */; };
+		4082AE52F11F4465B1FABEDB /* StageArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4FF0707522E34C1684156E46 /* StageArchive.swift */; };
+		2379972329544B7D83D51139 /* StageSetup.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5A8ED2B44594266A7C01AF7 /* StageSetup.swift */; };
+		CF73748975B341BFB0696C0A /* StageLive.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D5E339AA86493699B1E46F /* StageLive.swift */; };
+		87C544688CE744B284127217 /* StageMapping.swift in Sources */ = {isa = PBXBuildFile; fileRef = F26E084E432543F8B32C14B1 /* StageMapping.swift */; };
+		FAE431CE85194F28BC76824A /* StageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4BE451A3518B49D1845D1490 /* StageView.swift */; };
+		0C6675CCE3874739AB2BEABA /* StudioStage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 252D307C655E466695A816AB /* StudioStage.swift */; };
+		5FED0035AB9B4D45AF45F3CE /* StageMix.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1ECF96224264EE1B033F5C4 /* StageMix.swift */; };
+		68FCC98FA4F940F3A5F55B52 /* StageOutput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0DA3EA2223BF4065BFDC6471 /* StageOutput.swift */; };
+		2AF13C53A3E04B7DB538C187 /* StageSounds.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B12D92875EF473F8539082D /* StageSounds.swift */; };
 		C037E12FEB05E15BDCD7E052 /* Cocoa.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1B571CD567A5D04BA90558F1 /* Cocoa.framework */; };
 		C83ECFC8985880A0EA6CD7BC /* SessionRecovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13F492CE89AEFD9DD0212514 /* SessionRecovery.swift */; };
 		D7727D4D9C3085625046E9C5 /* MacDocumentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 680759BD2D1F3AAD9D33EF15 /* MacDocumentTests.swift */; };
@@ -81,6 +95,7 @@
 		MAC001008 /* MixerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002008 /* MixerView.swift */; };
 		MAC001009 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002009 /* SettingsView.swift */; };
 		MAC001010 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = MAC002010 /* Assets.xcassets */; };
+		9333D7EB8233481292843C68 /* Bloom-LICENSE.txt in Resources */ = {isa = PBXBuildFile; fileRef = 663EF0D81EB64C20833C4B0C /* Bloom-LICENSE.txt */; };
 		MAC001011 /* PluginWindowManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002012 /* PluginWindowManager.swift */; };
 		MAC001012 /* ChannelDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002013 /* ChannelDetailView.swift */; };
 		MAC001013 /* PresetGridView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002014 /* PresetGridView.swift */; };
@@ -96,6 +111,16 @@
 		6469CEDBEAF349DAB2EDA8D6 /* StudioWorkspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 407AF65CF838438FBF135DD7 /* StudioWorkspace.swift */; };
 		ABF4F48B12674E35BE03243B /* StudioStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 978B3CF81EE04D8DBE27E1FE /* StudioStorage.swift */; };
 		E123240CC4114ECE8AA4A6F0 /* VoiceAudition.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC0502BA4C2E4E58B130D2C2 /* VoiceAudition.swift */; };
+		AF55C895D4D74311B391AA0D /* PrepareStage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7A128C45CFD2486D942499EA /* PrepareStage.swift */; };
+		31D5E25BADD04FB6915B3212 /* StageArchive.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4FF0707522E34C1684156E46 /* StageArchive.swift */; };
+		518467DDC142498B90EEC153 /* StageSetup.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5A8ED2B44594266A7C01AF7 /* StageSetup.swift */; };
+		E46DA73607054B25840B0CF5 /* StageLive.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D5E339AA86493699B1E46F /* StageLive.swift */; };
+		275D8B7C09334589A76BB937 /* StageMapping.swift in Sources */ = {isa = PBXBuildFile; fileRef = F26E084E432543F8B32C14B1 /* StageMapping.swift */; };
+		AD8DBAE6CDE647CFB068EF36 /* StageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4BE451A3518B49D1845D1490 /* StageView.swift */; };
+		36D447FBEBBE4BDC844950D7 /* StudioStage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 252D307C655E466695A816AB /* StudioStage.swift */; };
+		CEC091278EB94A82B79A3886 /* StageMix.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1ECF96224264EE1B033F5C4 /* StageMix.swift */; };
+		2BCC23F073E04903A4D78489 /* StageOutput.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0DA3EA2223BF4065BFDC6471 /* StageOutput.swift */; };
+		0B523978160A489CA83CADCD /* StageSounds.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B12D92875EF473F8539082D /* StageSounds.swift */; };
 		MAC001016 /* SetlistEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002018 /* SetlistEditorView.swift */; };
 		MAC001017 /* ZoneEditorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002019 /* ZoneEditorView.swift */; };
 		MAC001018 /* BackingTrackView.swift in Sources */ = {isa = PBXBuildFile; fileRef = MAC002020 /* BackingTrackView.swift */; };
@@ -123,6 +148,8 @@
 		3B2C84E8C8C14523BC16BD6E /* StudioWalkthroughTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioWalkthroughTests.swift; sourceTree = "<group>"; };
 		11B0440ECE4A4F0495FB17FF /* StudioWorkflowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioWorkflowTests.swift; sourceTree = "<group>"; };
 		44F4FBF9452A42D89AC25AFD /* StudioAudioTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioAudioTests.swift; sourceTree = "<group>"; };
+		DAD0CB02FE804E00B24B3825 /* StageComparison.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../KeyframeKit/PlatformChecks/StageComparison.swift"; sourceTree = SOURCE_ROOT; };
+		9D3BEA1178C64B7E8020C2A5 /* StudioStageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioStageTests.swift; sourceTree = "<group>"; };
 		MAC002001 /* KeyframeMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyframeMacApp.swift; sourceTree = "<group>"; };
 		MAC002002 /* MacAudioEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacAudioEngine.swift; sourceTree = "<group>"; };
 		0D23865FBA24E4AF6C273F33 /* EffectVariants.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = EffectVariants.swift; path = "../Shared/EffectVariants.swift"; sourceTree = SOURCE_ROOT; };
@@ -141,6 +168,7 @@
 		MAC002008 /* MixerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MixerView.swift; sourceTree = "<group>"; };
 		MAC002009 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		MAC002010 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		663EF0D81EB64C20833C4B0C /* Bloom-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "../KeyframeKit/Bloom-LICENSE.txt"; sourceTree = SOURCE_ROOT; };
 		MAC002011 /* KeyframeMac.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = KeyframeMac.entitlements; sourceTree = "<group>"; };
 		MAC002012 /* PluginWindowManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluginWindowManager.swift; sourceTree = "<group>"; };
 		MAC002013 /* ChannelDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelDetailView.swift; sourceTree = "<group>"; };
@@ -158,6 +186,16 @@
 		407AF65CF838438FBF135DD7 /* StudioWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioWorkspace.swift; sourceTree = "<group>"; };
 		978B3CF81EE04D8DBE27E1FE /* StudioStorage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioStorage.swift; sourceTree = "<group>"; };
 		BC0502BA4C2E4E58B130D2C2 /* VoiceAudition.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceAudition.swift; sourceTree = "<group>"; };
+		7A128C45CFD2486D942499EA /* PrepareStage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrepareStage.swift; sourceTree = "<group>"; };
+		4FF0707522E34C1684156E46 /* StageArchive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageArchive.swift; sourceTree = "<group>"; };
+		C5A8ED2B44594266A7C01AF7 /* StageSetup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageSetup.swift; sourceTree = "<group>"; };
+		E8D5E339AA86493699B1E46F /* StageLive.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageLive.swift; sourceTree = "<group>"; };
+		F26E084E432543F8B32C14B1 /* StageMapping.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageMapping.swift; sourceTree = "<group>"; };
+		4BE451A3518B49D1845D1490 /* StageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageView.swift; sourceTree = "<group>"; };
+		252D307C655E466695A816AB /* StudioStage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioStage.swift; sourceTree = "<group>"; };
+		B1ECF96224264EE1B033F5C4 /* StageMix.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageMix.swift; sourceTree = "<group>"; };
+		0DA3EA2223BF4065BFDC6471 /* StageOutput.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageOutput.swift; sourceTree = "<group>"; };
+		1B12D92875EF473F8539082D /* StageSounds.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StageSounds.swift; sourceTree = "<group>"; };
 		MAC002018 /* SetlistEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetlistEditorView.swift; sourceTree = "<group>"; };
 		MAC002019 /* ZoneEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneEditorView.swift; sourceTree = "<group>"; };
 		MAC002020 /* BackingTrackView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackingTrackView.swift; sourceTree = "<group>"; };
@@ -175,6 +213,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				770AC127BB834B288E246195 /* KeyframeKit in Frameworks */,
+				69B9A0D6BF744A42968AD3DD /* KeyframePlayback in Frameworks */,
 				C037E12FEB05E15BDCD7E052 /* Cocoa.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -184,6 +223,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				02C769C626AE491C9EA4CB3C /* KeyframeKit in Frameworks */,
+				28F6315D5C9F4BE0AAB53CE9 /* KeyframePlayback in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -221,6 +261,8 @@
 				3B2C84E8C8C14523BC16BD6E /* StudioWalkthroughTests.swift */,
 				11B0440ECE4A4F0495FB17FF /* StudioWorkflowTests.swift */,
 				44F4FBF9452A42D89AC25AFD /* StudioAudioTests.swift */,
+				DAD0CB02FE804E00B24B3825 /* StageComparison.swift */,
+				9D3BEA1178C64B7E8020C2A5 /* StudioStageTests.swift */,
 			);
 			name = KeyframeMacTests;
 			path = KeyframeMacTests;
@@ -246,6 +288,7 @@
 				MAC005007 /* Network */,
 				MAC005006 /* Debug */,
 				MAC002010 /* Assets.xcassets */,
+				663EF0D81EB64C20833C4B0C /* Bloom-LICENSE.txt */,
 				MAC002011 /* KeyframeMac.entitlements */,
 				MAC002016 /* Info.plist */,
 				MAC002025 /* PrivacyInfo.xcprivacy */,
@@ -304,6 +347,16 @@
 				407AF65CF838438FBF135DD7 /* StudioWorkspace.swift */,
 				978B3CF81EE04D8DBE27E1FE /* StudioStorage.swift */,
 				BC0502BA4C2E4E58B130D2C2 /* VoiceAudition.swift */,
+				7A128C45CFD2486D942499EA /* PrepareStage.swift */,
+				4FF0707522E34C1684156E46 /* StageArchive.swift */,
+				C5A8ED2B44594266A7C01AF7 /* StageSetup.swift */,
+				E8D5E339AA86493699B1E46F /* StageLive.swift */,
+				F26E084E432543F8B32C14B1 /* StageMapping.swift */,
+				4BE451A3518B49D1845D1490 /* StageView.swift */,
+				252D307C655E466695A816AB /* StudioStage.swift */,
+				B1ECF96224264EE1B033F5C4 /* StageMix.swift */,
+				0DA3EA2223BF4065BFDC6471 /* StageOutput.swift */,
+				1B12D92875EF473F8539082D /* StageSounds.swift */,
 				MAC002018 /* SetlistEditorView.swift */,
 				MAC002019 /* ZoneEditorView.swift */,
 				MAC002020 /* BackingTrackView.swift */,
@@ -355,6 +408,7 @@
 			name = KeyframeMacTests;
 			packageProductDependencies = (
 				6FF7660A2D55477D9C5BB45B /* KeyframeKit */,
+				D61FB0D0A1F74D929315AFF2 /* KeyframePlayback */,
 			);
 			productName = KeyframeMacTests;
 			productReference = D710672A16732C7B056F4DB6 /* KeyframeMacTests.xctest */;
@@ -375,6 +429,7 @@
 			name = KeyframeMac;
 			packageProductDependencies = (
 				AF8FF811403C42C18533A946 /* KeyframeKit */,
+				8F6DCB37E5B64DB58A0859D6 /* KeyframePlayback */,
 			);
 			productName = KeyframeMac;
 			productReference = MAC003000 /* KeyframeMac.app */;
@@ -430,6 +485,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				MAC001010 /* Assets.xcassets in Resources */,
+				9333D7EB8233481292843C68 /* Bloom-LICENSE.txt in Resources */,
 				MAC001023 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -473,6 +529,16 @@
 				5D96373D9E494CDA9964E762 /* StudioWorkspace.swift in Sources */,
 				214C42A820C54E57A125053D /* StudioStorage.swift in Sources */,
 				1F1B4413FACE4EC988AC2245 /* VoiceAudition.swift in Sources */,
+				94CABF0B08E340179B61E9A1 /* PrepareStage.swift in Sources */,
+				4082AE52F11F4465B1FABEDB /* StageArchive.swift in Sources */,
+				2379972329544B7D83D51139 /* StageSetup.swift in Sources */,
+				CF73748975B341BFB0696C0A /* StageLive.swift in Sources */,
+				87C544688CE744B284127217 /* StageMapping.swift in Sources */,
+				FAE431CE85194F28BC76824A /* StageView.swift in Sources */,
+				0C6675CCE3874739AB2BEABA /* StudioStage.swift in Sources */,
+				5FED0035AB9B4D45AF45F3CE /* StageMix.swift in Sources */,
+				68FCC98FA4F940F3A5F55B52 /* StageOutput.swift in Sources */,
+				2AF13C53A3E04B7DB538C187 /* StageSounds.swift in Sources */,
 				B081547B4D80B9B74644CF4E /* SetlistEditorView.swift in Sources */,
 				8539BD0BDE214E29D2CF8A6A /* ZoneEditorView.swift in Sources */,
 				E231AFD36A3C339214E66F22 /* BackingTrackView.swift in Sources */,
@@ -492,6 +558,8 @@
 				4E9FB39B573C4C869FE30A9C /* StudioWalkthroughTests.swift in Sources */,
 				8FBA4157938147C6B8AE81C0 /* StudioWorkflowTests.swift in Sources */,
 				DB4376DA20744EAB8C5D5A38 /* StudioAudioTests.swift in Sources */,
+				B7F505158700477E8E396EE5 /* StageComparison.swift in Sources */,
+				9C631D740128424C8C904C79 /* StudioStageTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -531,6 +599,16 @@
 				6469CEDBEAF349DAB2EDA8D6 /* StudioWorkspace.swift in Sources */,
 				ABF4F48B12674E35BE03243B /* StudioStorage.swift in Sources */,
 				E123240CC4114ECE8AA4A6F0 /* VoiceAudition.swift in Sources */,
+				AF55C895D4D74311B391AA0D /* PrepareStage.swift in Sources */,
+				31D5E25BADD04FB6915B3212 /* StageArchive.swift in Sources */,
+				518467DDC142498B90EEC153 /* StageSetup.swift in Sources */,
+				E46DA73607054B25840B0CF5 /* StageLive.swift in Sources */,
+				275D8B7C09334589A76BB937 /* StageMapping.swift in Sources */,
+				AD8DBAE6CDE647CFB068EF36 /* StageView.swift in Sources */,
+				36D447FBEBBE4BDC844950D7 /* StudioStage.swift in Sources */,
+				CEC091278EB94A82B79A3886 /* StageMix.swift in Sources */,
+				2BCC23F073E04903A4D78489 /* StageOutput.swift in Sources */,
+				0B523978160A489CA83CADCD /* StageSounds.swift in Sources */,
 				MAC001016 /* SetlistEditorView.swift in Sources */,
 				MAC001017 /* ZoneEditorView.swift in Sources */,
 				MAC001018 /* BackingTrackView.swift in Sources */,
@@ -557,9 +635,17 @@
 			isa = XCSwiftPackageProductDependency;
 			productName = KeyframeKit;
 		};
+		D61FB0D0A1F74D929315AFF2 /* KeyframePlayback */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = KeyframePlayback;
+		};
 		AF8FF811403C42C18533A946 /* KeyframeKit */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = KeyframeKit;
+		};
+		8F6DCB37E5B64DB58A0859D6 /* KeyframePlayback */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = KeyframePlayback;
 		};
 /* End XCSwiftPackageProductDependency section */
 
@@ -724,13 +810,14 @@
 				INFOPLIST_KEY_CFBundleDisplayName = Keyframe;
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.music";
 				INFOPLIST_KEY_NSHumanReadableCopyright = "";
+				KEYFRAME_MAC_PRODUCT_NAME = Keyframe;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
 				MARKETING_VERSION = 1.2;
 				PRODUCT_BUNDLE_IDENTIFIER = com.keyframe.mac;
-				PRODUCT_NAME = Keyframe;
+				PRODUCT_NAME = "$(KEYFRAME_MAC_PRODUCT_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
 				SWIFT_VERSION = 5.0;
 			};

@@ -14,7 +14,11 @@ Use the palette button on Start or **Edit → Settings → Appearance**. Choose 
 
 ## Try the sample show
 
-In the Mac app, choose **Setlist → Open Studio…** and **Try an acoustic set** in an empty library. Switch from **Chorus** to **Intro** to compare levels. Choose a layer, change its tone and preview it. Save stays on this Mac. The separate rehearsal app below exercises the player.
+In the Mac app, choose **Setlist → Open Studio…** and **Try an acoustic set** in an empty library. Choose **Listen** and switch between **Chorus** and **Intro**. Click the headphones on a muted layer, then click them again. Check that the original mix returns with the layer still muted. Change its tone, try a Mac sound and undo the edit. Save stays on this Mac.
+
+Choose **Stage** and check the cue, next cue, notes and source labels. Try **Play through**, interrupt it with a solo, and press Esc. A stage rehearsal needs no MIDI controller or microphone. Use [Play live](Studio.md#perform-on-mac) to check a physical rig. The separate rehearsal app below exercises the iPad player.
+
+Use the speaker in the footer to change the rehearsal output. Playback should stop. Press **Listen** and check a layer and a patch comparison. Disconnecting a selected output should stop the check without sending the mix to another device. Live follows the devices selected under Mac Sound settings.
 
 On a Mac with Xcode and an iPad simulator runtime, open [Rehearse.command](../iOS/Rehearse.command). The script creates or reuses an iPad named **Keyframe Rehearsal** and installs a separate Debug app. Choose **Play** to start. For a different show, run one of these from the repository root.
 
@@ -43,6 +47,8 @@ Open [the Mac rehearsal](../KeyframeMac/Rehearse.command). It builds **Keyframe 
 ./KeyframeMac/Rehearse.command --check       # Load, recall and verify silently
 ./KeyframeMac/Rehearse.command --build-only  # Print the built app path
 ```
+
+Set `KEYFRAME_REHEARSAL_DERIVED_DATA` to an absolute directory to keep a check’s build files in a separate location. The script names only the Debug app so the audio libraries keep distinct filenames.
 
 Select **Songs → Open Skies**. Compare Intro and Chorus. The first fader moves from 61.5% to 82% and the number of unmuted channels changes. Open **Setlist** with ⌘L. Check the notes by the first entry, move forward, and choose **Soundcheck** for an empty list. This example includes both Mac presets and song sections. The same titles are deliberate. The setlist references the presets, while the Songs editor changes the sections.
 
@@ -312,6 +318,18 @@ The fixtures do not scan the user’s music library. The plugin browser and the 
 The keyboard comes from `KEYFRAME_UI_PROBE=keyboard` in the simulator harness. The **Measure output** button in test captures requests a manual render. Release builds contain neither the button nor the fixture.
 
 ### From Mac preparation to sound
+
+On Mac, `testWholeAcousticExampleReopensAndEveryCueAndSoloPlaysWithoutRendering` prepares the starter set with the real patches. It closes the first player, opens a second player with an empty memory cache, and checks the mix and every solo on each chart page. The `acoustic-chorus` attachment captures the opening four-part mix. The `acoustic-pad`, `acoustic-bass`, `acoustic-synth` and `acoustic-steel` attachments isolate the same parts through the deck. The test uses temporary storage and a silent manual output.
+
+For a cross-platform sound check, run `StageComparison` in both native unit test targets. The Mac renders six layers and checks the mixed output of the rehearsal player. The iPad test pairs a nearby client and host over loopback, checks access before permission, then requests each layer through the Sounds service. Save each result bundle with Xcode’s `-resultBundlePath` option. After both suites pass, run the comparison from the repository root.
+
+```sh
+python3 KeyframeKit/PlatformChecks/compare.py Mac.xcresult iPad.xcresult --wav Listen
+```
+
+The [comparison](../KeyframeKit/PlatformChecks/compare.py) checks the six `render-` attachments sample by sample. It applies the cue levels, master and short startup ramp to the iPad tracks and checks that sum against the Mac mix within one 16-bit step. The optional `--wav` flag writes stereo listening copies at 44.1 kHz to a new directory. This checks the supplied voices on one chord. Repeat the listening check on hardware for installed Audio Units, inserts and the live input.
+
+Run `testMacSoundChecksAreOptInForOneVisit` on the iPad UI scheme. Open **Mac setlists → Sounds**, leave and return. Confirm a fresh visit starts with **Allow Mac sound checks** off. Keep the page open with permission on while testing a paired Mac. Use **Hear Mac** and **Hear iPad** in Studio to compare the same part before applying a choice.
 
 Run `testShowPreparedOnMacReachesTheStage` with the UI scheme. The [sample show](../iOS/KeyframeUITests/FridaySoundcheck.json) came from the Mac `save-song`, `save-setlist` and `sync-ipad` commands with an isolated library and a temporary exchange folder. The Mac used an inventory from a 13-inch iPad simulator. The example uses a generic Mac name. The test bundles this file only with the UI tests.
 

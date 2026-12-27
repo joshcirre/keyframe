@@ -113,13 +113,30 @@ final class MacWalkthroughTests: MacEngineTestCase {
         }
         window.isReleasedWhenClosed = false
         window.contentView = host
+        // AppKit can retain unordered windows across test cases. Disconnect
+        // each host so the next change to the shared theme only redraws the
+        // windows that the current walkthrough is exercising.
+        addTeardownBlock { [weak window] in
+            await MainActor.run { [weak window] in
+                window?.contentView = nil
+                window?.close()
+            }
+        }
         window.setContentSize(rect.size)
         host.layoutSubtreeIfNeeded()
-        drainMainQueue(for: 0.10)
-        host.layoutSubtreeIfNeeded()
+        settleLayout(window, for: 0.10)
         XCTAssertEqual(host.bounds.size, rect.size, name)
         if captureInitial { try capture(window, as: name) }
         return window
+    }
+
+    /// Let AppKit commit the SwiftUI transaction, then force layout before
+    /// checking actual pixels and controls. A timer fulfilled on the same
+    /// main queue can expire inside a long repaint during a debug test.
+    @MainActor
+    private func settleLayout(_ window: NSWindow, for seconds: TimeInterval = 0.08) {
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: seconds))
+        window.contentView?.layoutSubtreeIfNeeded()
     }
 
     @MainActor
@@ -172,7 +189,7 @@ final class MacWalkthroughTests: MacEngineTestCase {
         if let release = NSApp.nextEvent(matching: .leftMouseUp, until: nil, inMode: .default, dequeue: true) {
             NSApp.sendEvent(release)
         }
-        drainMainQueue(for: 0.08)
+        settleLayout(window)
     }
 
     @MainActor
@@ -663,7 +680,7 @@ final class MacWalkthroughTests: MacEngineTestCase {
                 } else {
                     // Additional rows may be below the fold in this fixed test window.
                     library.select(choice.id)
-                    drainMainQueue(for: 0.08)
+                    settleLayout(settings)
                 }
                 XCTAssertEqual(library.selected.id, choice.id)
                 XCTAssertEqual(ThemeLibrary(defaults: .standard).selected.id, choice.id)

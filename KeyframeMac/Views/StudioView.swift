@@ -16,6 +16,30 @@ struct StudioView: View {
     private var colors: ThemeColors { theme.colors }
 
     var body: some View {
+        ZStack {
+            if studio.stage.presented {
+                StageView(studio: studio, colors: colors)
+            } else {
+                editor
+            }
+        }
+        .foregroundStyle(colors.primaryText)
+        .background(colors.windowBackground)
+        .macAppearance(colors)
+        .focusedSceneValue(\.setlistStudio, studio)
+        .sheet(item: $studio.sheet, onDismiss: { studio.sounds.stop() }) { item in
+            sheet(item).macAppearance(colors)
+        }
+        .task {
+            if studio.started { await studio.checkLibrary() } else { await studio.start() }
+        }
+        .onChange(of: phase) {
+            if phase == .active && !studio.stage.presented { Task { await studio.checkLibrary() } }
+        }
+        .onDisappear { studio.sounds.stop(); studio.stage.close() }
+    }
+
+    private var editor: some View {
         VStack(spacing: 0) {
             bar
             Divider()
@@ -70,26 +94,12 @@ struct StudioView: View {
             footer
         }
         .disabled(studio.busy)
-        .foregroundStyle(colors.primaryText)
-        .background(colors.windowBackground)
-        .macAppearance(colors)
-        .focusedSceneValue(\.setlistStudio, studio)
         .onKeyPress(characters: CharacterSet(charactersIn: "zZ"), phases: .down) { key in
             guard studio.sheet == nil, !studio.busy, !(NSApp.keyWindow?.firstResponder is NSTextView) else { return .ignored }
             if key.modifiers == .command, studio.canUndo { studio.undo(); return .handled }
             if key.modifiers == [.command, .shift], studio.canRedo { studio.redo(); return .handled }
             return .ignored
         }
-        .sheet(item: $studio.sheet, onDismiss: { studio.sounds.stop() }) { item in
-            sheet(item).macAppearance(colors)
-        }
-        .task {
-            if studio.started { await studio.checkLibrary() } else { await studio.start() }
-        }
-        .onChange(of: phase) {
-            if phase == .active { Task { await studio.checkLibrary() } }
-        }
-        .onDisappear { studio.sounds.stop() }
     }
 
     @ViewBuilder private func sheet(_ panel: StudioWorkspace.Sheet) -> some View {
@@ -105,6 +115,12 @@ struct StudioView: View {
             }
         case .sound(let plugin, let layer):
             StudioSoundSheet(studio: studio, colors: colors, pluginID: plugin, replacing: layer)
+        case .macUnit(let plugin, let layer):
+            StudioSoundSheet(studio: studio, colors: colors, pluginID: plugin, replacing: layer, local: true)
+        case .macSound(let name):
+            if let cue = studio.stage.current, let layer = cue.layers.first(where: { $0.id == name }) {
+                StageMapping(studio: studio, colors: colors, cue: cue, layer: layer)
+            }
         }
     }
 
@@ -167,7 +183,11 @@ struct StudioView: View {
     }
 
     private var footer: some View {
-        HStack(spacing: 12) {
+        // Use the existing status line for playback. Inserting a new row
+        // above the mix would move the headphones under the pointer.
+        let stage = studio.stage
+        let transport = stage.listening || stage.message != nil || stage.chartProblem != nil
+        return HStack(spacing: 12) {
             Menu {
                 Button("Choose library folder…") { studio.chooseFolder(cloud: false) }
                 if studio.storage.root != nil {
@@ -182,12 +202,16 @@ struct StudioView: View {
                 Label(studio.libraryTitle, systemImage: "folder")
                     .lineLimit(1).truncationMode(.middle)
             }
-            .menuStyle(.borderlessButton).frame(maxWidth: 210, alignment: .leading)
+            .menuStyle(.borderlessButton).frame(width: 210, alignment: .leading)
             .help(studio.storage.root?.path ?? "Choose a library to work with your CLI and MCP songs.")
             Divider().frame(height: 16)
+            RehearsalOutputButton(stage: stage, colors: colors)
             if let pending = studio.pending {
                 ProgressView().controlSize(.small)
                 Text(pending)
+            } else if transport {
+                StageStatus(studio: studio, colors: colors)
+                    .foregroundStyle(colors.primaryText).layoutPriority(1)
             } else if let draft = studio.draft {
                 Text("\(draft.entries.count) songs · \(draft.cueCount) cues").monospacedDigit()
                 Text(studio.dirty ? "Unsaved changes" : studio.notice ?? draft.date ?? "")
@@ -198,13 +222,16 @@ struct StudioView: View {
                 if let device = studio.device {
                     HStack(spacing: 6) {
                         Image(systemName: "ipad")
-                        Text(device.name).lineLimit(1)
-                        Text("· \(device.plugins.count) plug-ins · \(device.publishedAt.formatted(date: .abbreviated, time: .shortened))")
-                            .lineLimit(1).monospacedDigit()
+                        Text(device.name).lineLimit(1).frame(maxWidth: transport ? 102 : nil, alignment: .leading)
+                        if !transport {
+                            Text("· \(device.plugins.count) plug-ins · \(device.publishedAt.formatted(date: .abbreviated, time: .shortened))")
+                                .lineLimit(1).monospacedDigit()
+                        }
                     }
                 } else { Label("Connect an iPad", systemImage: "ipad") }
             }
             .buttonStyle(.plain).help("Review iPad reports, sounds and delivery")
+            .layoutPriority(transport ? 2 : 0)
             StudioIcon("arrow.clockwise", "Refresh iPad reports and check for library changes", colors) {
                 Task { await studio.refresh(); await studio.checkLibrary() }
             }
@@ -218,15 +245,17 @@ struct StudioView: View {
     private var welcome: some View {
         VStack(spacing: 16) {
             KeyframeMark(height: 39, colors: colors)
-            Text("Prepare a set for your iPad").panelFont(.system(size: 25, weight: .bold))
-            Text("Build the running order here. Your iPad plays the sounds.")
+            Text("Build your live set").panelFont(.system(size: 25, weight: .bold))
+            Text("Hear each part as you arrange it. Play live on this Mac or send the set to your iPad.")
                 .foregroundStyle(colors.secondaryText)
             HStack(spacing: 10) {
                 Button("New setlist…") { studio.create() }.buttonStyle(MacButtonStyle(colors, .primary))
                 Button { studio.chooseFolder(cloud: false) } label: { Label("Open library…", systemImage: "folder") }
                     .buttonStyle(MacButtonStyle(colors))
             }
-            Button("Try an acoustic set") { studio.tryAcousticSet() }
+            Button { studio.tryAcousticSet() } label: {
+                Label("Try an acoustic set", systemImage: "guitars")
+            }
                 .buttonStyle(MacButtonStyle(colors, .plain))
                 .help("Open an unsaved example with four Bloom parts. Nothing goes to your iPad until you send.")
                 .accessibilityIdentifier("studio.example")
@@ -327,6 +356,7 @@ private struct StudioOrder: View {
                     .help(entry.title)
                     .accessibilityIdentifier("studio.row.\(index)")
                     .listRowInsets(.init(top: 2, leading: 6, bottom: 2, trailing: 6))
+                    .listRowBackground(colors.sectionBackground)
                     .listRowSeparator(.hidden)
                     .tag(entry.id)
                 }.onMove { from, to in studio.move(from, to: to) }

@@ -15,6 +15,7 @@ struct NearbyRequest: Codable {
     /// Studio can ask a paired iPad for its current setup before building a set.
     var reportOnly: Bool?
     var sound: NearbySoundRequest?
+    var probe: StudioProbe?
 }
 
 struct NearbyResponse: Codable {
@@ -23,6 +24,8 @@ struct NearbyResponse: Codable {
     var deviceName: String
     var inventory: DeviceInventory?
     var sound: NearbySoundReply?
+    var probe: StudioProbe.Reply?
+    var probesUnavailable: Bool?
     /// The answer to a request to pair.
     var publicKey: Data?
     var problem: String?
@@ -182,6 +185,7 @@ public final class NearbyHost {
     public var onProblem: ((String) -> Void)?
     /// This must not receive a setlist, change the open session or write to iCloud.
     public var onReportRequested: (() async throws -> DeviceInventory)?
+    public var onProbeRequested: ((StudioProbe) async throws -> StudioProbe.Reply)?
     public var onSoundRequested: ((NearbySoundRequest) async throws -> NearbySoundReply)?
 
     /// Only for tests, which connect without browsing.
@@ -388,7 +392,15 @@ public final class NearbyHost {
     private func respond(to request: NearbyRequest) async -> NearbyResponse {
         var response = NearbyResponse(deviceID: deviceID, deviceName: deviceName)
         do {
-            if let sound = request.sound {
+            if let probe = request.probe {
+                guard probe.device == deviceID, request.package == nil, request.sound == nil,
+                      request.reportOnly != true else { throw LibraryError("Unexpected sound check request.") }
+                try probe.validate()
+                guard let onProbeRequested else { throw StudioProbe.Unavailable("Open Sounds on the iPad to allow a sound check.") }
+                let result = try await onProbeRequested(probe)
+                _ = try probe.checked(result)
+                response.probe = result
+            } else if let sound = request.sound {
                 guard sound.device == deviceID else { throw LibraryError("Choose this iPad’s sound report.") }
                 response.sound = try await onSoundRequested?(sound)
             } else if let package = request.package {
@@ -399,6 +411,7 @@ public final class NearbyHost {
             }
         } catch {
             response.problem = error.localizedDescription
+            if request.probe != nil && error is StudioProbe.Unavailable { response.probesUnavailable = true }
         }
         return response
     }
@@ -495,6 +508,31 @@ public struct NearbyClient: Sendable {
         try await requestReport(from: endpoint, pairing: pairing)
     }
 
+    public func requestProbe(_ probe: StudioProbe, searchTime: Double = 5) async throws -> Data {
+        try probe.validate()
+        let endpoint: NWEndpoint, pairing: Pairing
+        do { (endpoint, pairing) = try await find(probe.device, searchTime: searchTime) }
+        catch {
+            try Task.checkCancellation()
+            throw StudioProbe.Unavailable(error.localizedDescription)
+        }
+        return try await requestProbe(probe, from: endpoint, pairing: pairing)
+    }
+
+    func requestProbe(_ probe: StudioProbe, from endpoint: NWEndpoint, pairing: Pairing) async throws -> Data {
+        try Task.checkCancellation()
+        try probe.validate()
+        guard probe.device == pairing.deviceID else { throw LibraryError("Choose the paired iPad.") }
+        let id = try library.locked { try library.macID() }
+        let request = NearbyRequest(macID: id, macName: macName, probe: probe)
+        let response = try await exchange(request, with: endpoint, identity: id.uuidString, key: pairing.key) { result, _ in result }
+        try Task.checkCancellation()
+        guard response.deviceID == pairing.deviceID, let audio = response.probe else {
+            throw StudioProbe.Unavailable("Use Keyframe 1.2 on iPad and allow sound checks under Mac setlists → Sounds.")
+        }
+        return try probe.checked(audio)
+    }
+
     public func requestSound(_ sound: NearbySoundRequest, searchTime: Double = 5) async throws -> NearbySoundReply {
         let (endpoint, pairing) = try await find(sound.device, searchTime: searchTime)
         return try await requestSound(sound, from: endpoint, pairing: pairing)
@@ -555,7 +593,7 @@ public struct NearbyClient: Sendable {
     ) async throws -> Result {
         let connection = NWConnection(to: endpoint, using: .nearby(keys: [(identity, key)]))
         let isPairing = request.publicKey != nil
-        return try await connection.limited(to: 20) {
+        return try await connection.limited(to: request.probe == nil ? 20 : 50) {
             do {
                 try await connection.open(on: DispatchQueue(label: "keyframe.nearby.client"))
             } catch NWError.tls {
@@ -563,7 +601,13 @@ public struct NearbyClient: Sendable {
             }
             try await connection.sendRequest(request, key: key)
             let response: NearbyResponse = try await connection.receiveMessage()
-            if let problem = response.problem { throw LibraryError("\(response.deviceName): \(problem)") }
+            if let problem = response.problem {
+                let message = "\(response.deviceName): \(problem)"
+                if request.probe != nil, response.probesUnavailable == true {
+                    throw StudioProbe.Unavailable(message)
+                }
+                throw LibraryError(message)
+            }
             return try await finish(response, connection)
         }
     }

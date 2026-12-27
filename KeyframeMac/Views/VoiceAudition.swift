@@ -61,3 +61,29 @@ enum VoiceAudition {
         return try Data(contentsOf: file)
     }
 }
+
+extension VoiceAudition {
+    /// AVAudioPlayer needs a container for the short patch comparison.
+    /// The stage mixer reads the same unmodified interleaved PCM directly.
+    static func wave(_ samples: Data) throws -> Data {
+        guard samples.count > 0, samples.count <= StudioPhrase.longest * 4,
+              samples.count.isMultiple(of: 4) else { throw LibraryError("Incomplete sound check.") }
+        var data = Data("RIFF".utf8)
+        func append<T: FixedWidthInteger>(_ value: T) {
+            withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
+        }
+        append(UInt32(36 + samples.count))
+        data.append(contentsOf: "WAVEfmt ".utf8)
+        append(UInt32(16))
+        append(UInt16(1))
+        append(UInt16(2))
+        append(UInt32(StudioPhrase.rate))
+        append(UInt32(StudioPhrase.rate * 4))
+        append(UInt16(4))
+        append(UInt16(16))
+        data.append(contentsOf: "data".utf8)
+        append(UInt32(samples.count))
+        data.append(samples)
+        return data
+    }
+}

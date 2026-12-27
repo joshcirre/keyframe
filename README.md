@@ -9,6 +9,8 @@ Prepare a show, play Audio Units and live inputs, or control a second Keyframe d
 | Perform on this iPad or iPhone | Choose **Play**. Tap a preset to recall it. **Edit** opens the channel and preset editors. |
 | Use this device as a controller | Choose **Remote control**, then select a Keyframe host on the same network. Both apps can share channel levels, pan, mute and master volume. Mac hosts show song sections on the pads. Older hosts may only show the master fader. |
 | Prepare the iPad library on a Mac | Open **Setlist → Open Studio…** (⇧⌘K). The KeyframeKit CLI and MCP server can work in the same library. On iPad, open **Mac setlists** to pair or review deliveries. |
+| Rehearse the set on Mac | In Studio, choose **Listen** for a cue or the headphones beside a layer. **Stage → Prepare set…** saves the sounds for offline rehearsal. |
+| Perform the Studio set on Mac | Choose **Stage → Play live…**. Assign local instruments, then play with a MIDI keyboard or a guitar through Bloom. The Mac can run the set on its own. |
 | Change the appearance | Tap the theme name on Start or use **Edit → Settings → Appearance** on iPad and iPhone. On Mac, open **Settings → Appearance**. |
 | Build a Mac session | Open **Mixer** to set up local sounds, then **Songs** to create songs with sections. The Mac **Setlist** window orders presets saved in that Mac session. |
 

@@ -1,37 +1,14 @@
 import AVFoundation
 import KeyframeKit
+import KeyframePlayback
 
 /// A short-lived, isolated instance. This never opens an input, starts the live
 /// engine or changes a preset on a channel in the user's session.
 enum SoundInspector {
-    private static let units = [
-        "value", "index", "switch", "%", "s", "frames", "phase", "rate", "Hz", "cents", "semitones",
-        "MIDI note", "CC", "dB", "gain", "degrees", "crossfade", "fader", "pan", "m", "absolute cents",
-        "octaves", "BPM", "beats", "ms", "ratio", "custom", "MIDI 2 controller"
-    ]
-
-    static func version(_ version: UInt32) -> String {
-        "\(version >> 16).\((version >> 8) & 255).\(version & 255)"
-    }
+    static func version(_ version: UInt32) -> String { InstrumentCatalog.version(version) }
 
     static func report(_ unit: AUAudioUnit, plugin: DeviceInventory.Plugin) -> PluginSounds {
-        let presets = (unit.factoryPresets ?? []).map { PluginSounds.Preset(name: $0.name, number: $0.number, source: "factory") }
-            + (unit.supportsUserPresets ? unit.userPresets : []).map { PluginSounds.Preset(name: $0.name, number: $0.number, source: "user") }
-        let controls = (unit.parameterTree?.allParameters ?? []).compactMap { p -> PluginSounds.Parameter? in
-            guard p.minValue.isFinite, p.maxValue.isFinite else { return nil }
-            let index = Int(p.unit.rawValue)
-            let label = p.unitName ?? (units.indices.contains(index) ? units[index] : "unit \(index)")
-            let value = p.flags.contains(.flag_IsReadable) ? p.value : nil
-            return PluginSounds.Parameter(path: p.keyPath, name: p.displayName, address: String(p.address),
-                                          min: Double(p.minValue), max: Double(p.maxValue),
-                                          value: value.flatMap { $0.isFinite ? Double($0) : nil },
-                                          unit: label, choices: p.valueStrings, writable: p.flags.contains(.flag_IsWritable))
-        }
-        return PluginSounds(plugin: plugin.id, version: version(unit.componentVersion),
-                            presets: presets, parameters: controls, midiOutputs: unit.midiOutputNames,
-                            receivesMIDI: unit.scheduleMIDIEventBlock != nil, latency: unit.latency.isFinite ? unit.latency : 0,
-                            inputs: unit.inputBusses.count, outputs: unit.outputBusses.count,
-                            hasEditor: unit.providesUserInterface, currentPreset: unit.currentPreset?.name)
+        InstrumentCatalog.report(unit, plugin: plugin)
     }
 
     @MainActor

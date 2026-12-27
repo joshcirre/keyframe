@@ -47,20 +47,24 @@ private struct StudioApp: App {
         StudioWindows()
             .commands {
                 CommandGroup(replacing: .newItem) {
-                    Button("New iPad Setlist…") { studio?.create() }
+                    Button("New Setlist…") { studio?.create() }
                         .keyboardShortcut("n", modifiers: .command)
-                        .disabled(studio == nil || studio?.busy == true || studio?.sheet != nil)
+                        .disabled(studio?.canEditSet != true)
                     Button("Open Studio Library…") { studio?.chooseFolder(cloud: false) }
                         .keyboardShortcut("o", modifiers: .command)
-                        .disabled(studio == nil || studio?.busy == true || studio?.sheet != nil)
+                        .disabled(studio?.canEditSet != true)
                 }
                 CommandGroup(replacing: .saveItem) {
-                    Button("Save iPad Setlist") { Task { await studio?.save() } }
+                    Button("Save Setlist") { Task { await studio?.save() } }
                         .keyboardShortcut("s", modifiers: .command)
-                        .disabled(studio?.dirty != true || studio?.busy == true || studio?.sheet != nil)
+                        .disabled(studio?.dirty != true || studio?.canEditSet != true)
                     Button("New Arrangement…") { studio?.duplicate() }
                         .keyboardShortcut("s", modifiers: [.command, .shift])
-                        .disabled(studio?.draft == nil || studio?.busy == true || studio?.sheet != nil)
+                        .disabled(studio?.draft == nil || studio?.canEditSet != true)
+                }
+                CommandMenu("Playback") {
+                    Button("Panic") { StudioWorkspace.shared.panic() }
+                        .keyboardShortcut(".", modifiers: .command)
                 }
                 CommandMenu("Setlist") {
                     Button("Open Studio…") { openWindow(id: "setlist-studio") }
@@ -109,6 +113,13 @@ struct KeyframeMacApp: App {
     @FocusedValue(\.setlistStudio) private var studio
 
     init() {
+        // Starting Studio alone must never construct the other audio graph.
+        StudioWorkspace.shared.stage.live.reserve = {
+            guard !MacAudioEngine.shared.isRunning else { return false }
+            MacAudioEngine.shared.studioIsLive = true
+            return true
+        }
+        StudioWorkspace.shared.stage.live.release = { MacAudioEngine.shared.studioIsLive = false }
         // Creating the show controller connects the session, audio and MIDI engines
         MacShowController.shared.onShowRestored = {
             KeyframeDiscovery.shared.broadcastState()
@@ -347,11 +358,12 @@ struct KeyframeMacApp: App {
         .commands {
             // File menu - replace default new item
             CommandGroup(replacing: .newItem) {
-                Button(studio == nil ? "New Session" : "New iPad Setlist…") {
+                Button(studio == nil ? "New Session" : "New Setlist…") {
                     if let studio { studio.create() }
                     else { MacShowController.shared.newShow() }
                 }
                 .keyboardShortcut("n", modifiers: .command)
+                .disabled(studio?.canEditSet == false)
 
                 Divider()
 
@@ -360,6 +372,7 @@ struct KeyframeMacApp: App {
                     else { MacShowController.shared.openShow() }
                 }
                 .keyboardShortcut("o", modifiers: .command)
+                .disabled(studio?.canEditSet == false)
 
                 // Recent documents submenu
                 Menu("Open Recent") {
@@ -380,12 +393,12 @@ struct KeyframeMacApp: App {
             }
 
             CommandGroup(replacing: .saveItem) {
-                Button(studio == nil ? "Save" : "Save iPad Setlist") {
+                Button(studio == nil ? "Save" : "Save Setlist") {
                     if let studio { Task { await studio.save() } }
                     else { MacShowController.shared.save() }
                 }
                 .keyboardShortcut("s", modifiers: .command)
-                .disabled(studio.map { !$0.dirty || $0.busy || $0.sheet != nil }
+                .disabled(studio.map { !$0.dirty || !$0.canEditSet }
                     ?? (!sessionStore.isDocumentDirty && !pluginWindows.mayHaveUnsavedEdits && sessionStore.currentFileURL != nil))
 
                 Button(studio == nil ? "Save As…" : "New Arrangement…") {
@@ -393,7 +406,7 @@ struct KeyframeMacApp: App {
                     else { MacShowController.shared.saveAs() }
                 }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
-                .disabled(studio.map { $0.draft == nil || $0.busy || $0.sheet != nil } ?? false)
+                .disabled(studio.map { $0.draft == nil || !$0.canEditSet } ?? false)
             }
 
             // Playback menu
@@ -411,6 +424,7 @@ struct KeyframeMacApp: App {
                 Divider()
 
                 Button("Panic (All Notes Off)") {
+                    StudioWorkspace.shared.panic()
                     audioEngine.panicAllNotesOff()
                 }
                 .keyboardShortcut(".", modifiers: .command)
@@ -419,6 +433,7 @@ struct KeyframeMacApp: App {
             // MIDI menu
             CommandMenu("MIDI") {
                 Button("Panic (All Notes Off)") {
+                    StudioWorkspace.shared.panic()
                     audioEngine.panicAllNotesOff()
                 }
                 .keyboardShortcut(".", modifiers: [.command, .shift])

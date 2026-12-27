@@ -163,6 +163,13 @@ struct StudioStorage: Sendable {
         }
     }
 
+    func requestProbe(_ probe: StudioProbe) async throws -> Data {
+        try await scoped(root) {
+            let client = try NearbyClient(library: store, pairings: pairings, macName: name)
+            return try await client.requestProbe(probe)
+        }
+    }
+
     func requestSound(_ sound: NearbySoundRequest) async throws -> NearbySoundReply {
         try await scoped(root) {
             let client = try NearbyClient(library: store, pairings: pairings, macName: name)

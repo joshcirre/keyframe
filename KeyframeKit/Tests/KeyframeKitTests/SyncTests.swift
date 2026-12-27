@@ -132,6 +132,45 @@ final class SyncTests: XCTestCase {
         XCTAssertEqual(try library.devices().items.map(\.id), [ipadID])
     }
 
+    func testPairedSoundCheckReturnsOnlyTheRequestedStereoPart() async throws {
+        let host = makeHost { _ in XCTFail("An audition cannot transfer the setlist") }
+        host.start()
+        defer { host.stop() }
+        _ = try await client.pair(code: host.beginPairing(), with: endpoint(of: host))
+        let target = try await endpoint(of: host)
+        let paired = try XCTUnwrap(macPairings.all().first)
+        var entry = StudioEntry(title: "Live")
+        entry.song.elements = [.instrument(SoundPatch.samplerID, name: "One", patch: .init(voice: .pulse))]
+        let cue = try XCTUnwrap(StudioScore(.init(name: "Live", entries: [entry])).cues.first)
+        let phrase = StudioPhrase(cue: cue, layer: cue.layers[0])
+        let request = StudioProbe(device: ipadID, source: .instrument(plugin: SoundPatch.samplerID,
+            version: nil, patch: .init(voice: .pulse)), phrase: phrase)
+        await assertThrows("allow a sound check") {
+            _ = try await client.requestProbe(request, from: target, pairing: paired)
+        }
+        host.onProbeRequested = { _ in throw StudioProbe.Unavailable("Permission ended") }
+        do {
+            _ = try await client.requestProbe(request, from: target, pairing: paired)
+            XCTFail("A disabled device should end the batch")
+        } catch let issue as StudioProbe.Unavailable {
+            XCTAssertTrue(issue.message.contains("Permission ended"))
+        }
+        host.onProbeRequested = { _ in throw LibraryError("Unknown preset") }
+        do {
+            _ = try await client.requestProbe(request, from: target, pairing: paired)
+            XCTFail("The requested sound must fail")
+        } catch let issue as LibraryError {
+            XCTAssertTrue(issue.message.contains("Unknown preset"))
+        }
+        let frames = Data(repeating: 32, count: 4 * phrase.frames)
+        host.onProbeRequested = { .init(id: $0.id, audio: frames) }
+        let reply = try await client.requestProbe(request, from: target, pairing: paired)
+        XCTAssertEqual(reply, frames)
+        XCTAssertThrowsError(try request.checked(.init(id: UUID(), audio: frames)))
+        XCTAssertThrowsError(try request.checked(.init(id: request.id, audio: Data())))
+        XCTAssertTrue(try library.devices().items.isEmpty)
+    }
+
     func testNearbyCatalogAndSingleOptInClipStayBoundToTheScan() async throws {
         let host = makeHost { _ in XCTFail("A sound request must never sync a setlist") }
         host.start()

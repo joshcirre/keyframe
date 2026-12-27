@@ -13,8 +13,10 @@ final class IPadSoundLibrary {
     private(set) var message: String?
     private(set) var playing: UUID?
     private(set) var playingVoice: SoundPatch?
+    private(set) var checking = false
 
     @ObservationIgnored private var request = UUID()
+    @ObservationIgnored var onWillPlay: (() -> Void)?
     @ObservationIgnored private let output = StudioPreviewOutput()
     @ObservationIgnored private var playback: Task<Void, Never>?
     typealias SoundLookup = @Sendable (NearbySoundRequest) async throws -> NearbySoundReply
@@ -136,6 +138,7 @@ final class IPadSoundLibrary {
         playback = nil
         playing = nil
         playingVoice = nil
+        checking = false
     }
 
     func clearMessage() { message = nil }
@@ -179,13 +182,20 @@ final class IPadSoundLibrary {
         }
     }
 
+    func check(_ source: @escaping @MainActor () async throws -> Data) {
+        stop()
+        checking = true
+        play { try await VoiceAudition.wave(source()) }
+    }
+
     private func play(_ source: @escaping @MainActor () async throws -> Data) {
+        onWillPlay?()
         message = nil
         playback = Task {
             defer { if !Task.isCancelled { stop() } }
             do {
                 let data = try await source()
-                try await output.play(data)
+                try await output.play(data, through: RehearsalOutput.saved(in: defaults)?.id)
             } catch {
                 if !Task.isCancelled { message = error.localizedDescription }
             }
@@ -207,18 +217,47 @@ extension AVAudioPlayer: StudioClipPlayer {}
 /// Keep it off the editor's main actor. A delayed clip must never start after
 /// the user has stopped it, changed sounds or closed the window.
 actor StudioPreviewOutput {
-    private let makePlayer: @Sendable (Data) throws -> StudioClipPlayer
+    private let makePlayer: @Sendable (Data, String?) throws -> StudioClipPlayer
+    private let timeout: Double
     private var active: StudioClipPlayer?
+    private var generation = UUID()
 
-    init(makePlayer: @escaping @Sendable (Data) throws -> StudioClipPlayer = { try AVAudioPlayer(data: $0) }) {
+    init(timeout: Double = 8, makePlayer: @escaping @Sendable (Data, String?) throws -> StudioClipPlayer = { data, uid in
+        let selected = try RehearsalOutput.check(uid, system: uid == nil ? RehearsalOutput.systemDevice : 0)
+        let player = try AVAudioPlayer(data: data)
+        player.currentDevice = selected
+        guard player.currentDevice == selected else {
+            throw LibraryError("Choose a connected rehearsal output with the speaker button.")
+        }
+        return player
+    }) {
+        self.timeout = timeout
         self.makePlayer = makePlayer
     }
 
-    func play(_ data: Data) async throws {
+    func play(_ data: Data, through uid: String? = nil) async throws {
         try Task.checkCancellation()
+        let ticket = UUID()
+        generation = ticket
         active?.stop()
         active = nil
-        let player = try makePlayer(data)
+        let make = makePlayer
+        let player = try await StageOpening<StudioClipPlayer>().wait(seconds: timeout,
+            problem: "Mac audio couldn’t open. Use the speaker button to choose a rehearsal output.") { done in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    guard done.pending else { return }
+                    let candidate = try make(data, uid)
+                    candidate.volume = 0.5
+                    guard done.pending, candidate.prepareToPlay() else {
+                        candidate.stop()
+                        throw LibraryError("This preview couldn't play. Check the Mac audio output.")
+                    }
+                    if !done.finish(.success(candidate)) { candidate.stop() }
+                } catch { done.finish(.failure(error)) }
+            }
+        }
+        guard ticket == generation else { player.stop(); throw CancellationError() }
         active = player
         defer {
             if active === player {
@@ -227,10 +266,7 @@ actor StudioPreviewOutput {
             }
         }
         try Task.checkCancellation()
-        player.volume = 0.5
-        let ready = player.prepareToPlay()
-        try Task.checkCancellation()
-        guard ready, player.play() else { throw LibraryError("This preview couldn't play. Check the Mac audio output.") }
+        guard player.play() else { throw LibraryError("This preview couldn't play. Check the Mac audio output.") }
         try await Task.sleep(for: .seconds(player.duration))
     }
 }

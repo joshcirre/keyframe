@@ -248,7 +248,7 @@ struct SetlistConverter {
         if let key = item.key ?? song.key {
             preset.rootNote = key.pitchClass
             preset.scaleType = key.isMinor ? .minor : .major
-            preset.transposeBaseNote = song.playedKey.map { Self.root(of: $0, asMinor: key.isMinor) } ?? key.pitchClass
+            preset.transposeBaseNote = song.playedKey.map { StudioScore.playedRoot($0, asMinor: key.isMinor) } ?? key.pitchClass
             preset.transposeEnabled = preset.transposeBaseNote != preset.rootNote
         } else {
             // A preset needs a root note, but nothing may be moved to a key nobody chose
@@ -257,7 +257,7 @@ struct SetlistConverter {
         }
 
         if let bpm = item.bpm ?? song.bpm {
-            preset.bpm = Int(min(max(bpm, 20), 300).rounded())
+            preset.bpm = StudioScore.tempo(bpm)
         } else {
             report("\(song.title) has no tempo, so it keeps the tempo of the song before it.")
         }
@@ -276,10 +276,8 @@ struct SetlistConverter {
             preset.channelStates = channelStates(for: song, channelIDs: channelIDs, levels: nil)
             return [preset]
         }
-        // Levels that nobody wrote down are not silence
-        let hasLevels = sections.contains { $0.elements != nil }
-        return sections.map { section in
-            let levels = Dictionary((section.elements ?? []).map { ($0.element, $0.level) }, uniquingKeysWith: max)
+        return sections.enumerated().map { index, section in
+            let levels = song.cueLevels(at: index)
             var copy = PerformanceSong(
                 name: section.name,
                 songName: item.stageTitle ?? song.title,
@@ -292,15 +290,9 @@ struct SetlistConverter {
             )
             copy.bloom = preset.bloom
             copy.bloom?.fadeSeconds = section.fadeSeconds ?? 0
-            copy.channelStates = channelStates(for: song, channelIDs: channelIDs, levels: hasLevels ? levels : nil)
+            copy.channelStates = channelStates(for: song, channelIDs: channelIDs, levels: levels)
             return copy
         }
-    }
-
-    /// Transposing cannot turn minor into major, so hands in Am for a song in Bb play in C.
-    private static func root(of played: MusicalKey, asMinor isMinor: Bool) -> Int {
-        guard played.isMinor != isMinor else { return played.pitchClass }
-        return (played.pitchClass + (isMinor ? 9 : 3)) % 12
     }
 
     /// Covers every channel, because a channel that is left out keeps what the last preset did.

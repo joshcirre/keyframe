@@ -19,6 +19,7 @@ final class MacAudioEngine: ObservableObject {
 
     @Published private(set) var isRunning = false
     @Published private(set) var startFailure: String?
+    var studioIsLive = false
     @Published private(set) var cpuUsage: Float = 0.0
     @Published private(set) var peakLevel: Float = -60.0
     @Published private(set) var isRestoringPlugins = false
@@ -186,6 +187,10 @@ final class MacAudioEngine: ObservableObject {
 
     func attemptStart(_ startEngine: () throws -> Void) {
         guard !isRunning else { return }
+        guard !studioIsLive else {
+            startFailure = "Stop Live in Keyframe Studio before starting the mixer."
+            return
+        }
 
         do {
             // Log audio graph state before starting

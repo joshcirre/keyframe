@@ -8,7 +8,7 @@ struct StudioSound: Codable, Transferable {
     private static let session = UUID()
     private let origin: UUID
     let source: Source
-    enum Source: Codable { case voice(SoundPatch.Voice), instrument(UUID, String), channel(UUID, UUID) }
+    enum Source: Codable { case voice(SoundPatch.Voice), mac(String), instrument(UUID, String), channel(UUID, UUID) }
 
     init(_ source: Source) {
         origin = Self.session
@@ -20,7 +20,7 @@ struct StudioSound: Codable, Transferable {
             .visibility(.ownProcess)
     }
 
-    func makeLayer(on tablet: DeviceInventory?, guitar: Bool) -> KeyframeKit.Element? {
+    func makeLayer(on tablet: DeviceInventory?, guitar: Bool, mac: [DeviceInventory.Plugin] = []) -> KeyframeKit.Element? {
         guard origin == Self.session else { return nil }
         var layer: KeyframeKit.Element
         var part: BloomPart = .pad
@@ -34,6 +34,9 @@ struct StudioSound: Codable, Transferable {
             case .pulse: part = .synth
             default: break
             }
+        case .mac(let id):
+            guard let unit = mac.first(where: { $0.id == id && $0.kind == .instrument }) else { return nil }
+            layer = .instrument(id, name: unit.name)
         case .instrument(let deviceID, let id):
             guard let tablet, tablet.id == deviceID,
                   let plugin = tablet.plugins.first(where: { $0.id == id && $0.kind == .instrument }) else { return nil }
@@ -55,7 +58,7 @@ extension StudioWorkspace {
     @discardableResult
     func drop(_ sounds: [StudioSound], at cue: Int, replacing name: String? = nil) -> Bool {
         guard !busy, entry != nil, sounds.count == 1,
-              let element = sounds.first?.makeLayer(on: device, guitar: isGuitar) else { return false }
+              let element = sounds.first?.makeLayer(on: device, guitar: isGuitar, mac: stage.installed) else { return false }
         do {
             try install(element, in: cue, replacing: name)
             return true
@@ -100,6 +103,7 @@ struct StudioSongView: View {
     private var sections: [KeyframeKit.SongSection] { entry.song.sections ?? [] }
     private var layers: [KeyframeKit.Element] { entry.song.elements ?? [] }
     private var current: KeyframeKit.SongSection? { sections.indices.contains(studio.cue) ? sections[studio.cue] : nil }
+    private var stage: StudioStage { studio.stage }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -121,6 +125,19 @@ struct StudioSongView: View {
             HStack {
                 StudioCaption("Song " + String(format: "%02d", (studio.selectedIndex ?? 0) + 1), colors)
                 Spacer()
+                Button { stage.togglePlayback() } label: {
+                    ZStack {
+                        Label("Listen", systemImage: "play.fill").hidden().accessibilityHidden(true)
+                        Label(stage.listening ? "Stop" : "Listen", systemImage: stage.listening ? "stop.fill" : "play.fill")
+                    }
+                }
+                .buttonStyle(MacButtonStyle(colors, stage.listening ? .selected : .primary))
+                .disabled(!stage.listening && (layers.isEmpty || stage.chartProblem != nil))
+                .accessibilityIdentifier("studio.listen")
+                .help("Loop this cue using its key, chord chart and mix")
+                Button { stage.enter() } label: { Label("Stage", systemImage: "rectangle.expand.vertical") }
+                    .buttonStyle(MacButtonStyle(colors)).disabled(stage.chartProblem != nil)
+                    .accessibilityIdentifier("studio.stage")
                 Button("Song details…") { studio.sheet = .song }
                     .buttonStyle(MacButtonStyle(colors, .plain)).accessibilityIdentifier("studio.editSong")
             }
@@ -274,18 +291,24 @@ struct StudioSongView: View {
         let binding = Binding<Double>(get: { amount ?? last }, set: { level in
             studio.update("gain-\(index)-\(name)") { $0.song.setLevel(level, for: name, in: index) }
         })
-        return HStack(spacing: 9) {
+        let auditioning = stage.listening && stage.solo == name
+        return HStack(spacing: 7) {
             StudioIcon(active ? "speaker.wave.2.fill" : "speaker.slash", (active ? "Mute " : "Enable ") + name, colors,
                        active ? .standard : .plain) {
                 if let amount { levels[index, default: [:]][name] = amount }
                 studio.update { $0.song.setLevel(active ? nil : last, for: name, in: index) }
             }.disabled(!explicit)
+            StudioIcon("headphones", auditioning ? "Return to cue mix" : "Listen to \(name) alone",
+                       colors, auditioning ? .selected : .plain) { stage.toggleSolo(name) }
+                .frame(width: 38, height: 30)
+                .accessibilityIdentifier("studio.solo." + name)
+                .disabled(stage.chartProblem != nil)
             Button { studio.inspect(name) } label: {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(name).panelFont(.headline).lineLimit(1)
                     Text(layer.bloomPart?.rawValue.capitalized ?? (layer.channel != nil ? "iPad channel" : "Keyboard"))
                         .panelFont(.caption).foregroundStyle(colors.secondaryText)
-                }.frame(minWidth: 106, idealWidth: 135, maxWidth: 162, alignment: .leading).contentShape(Rectangle())
+                }.frame(minWidth: 80, idealWidth: 128, maxWidth: 162, alignment: .leading).contentShape(Rectangle())
             }
             .buttonStyle(.plain).help("Edit \(name)").accessibilityLabel("Edit layer \(name)")
             if explicit {
@@ -298,6 +321,10 @@ struct StudioSongView: View {
                 Spacer()
                 Text("iPad level").foregroundStyle(colors.secondaryText)
             }
+            StudioIcon(stage.problems[name] == nil ? "desktopcomputer" : "exclamationmark.triangle",
+                       "Choose a Mac sound for \(name)", colors, stage.problems[name] == nil ? .plain : .danger) {
+                studio.sheet = .macSound(name)
+            }.accessibilityIdentifier("studio.mapping." + name)
             StudioIcon("slider.horizontal.3", "Edit \(name) patch and routing", colors, selected ? .selected : .plain) { studio.inspect(name) }
         }
         .foregroundStyle(active ? colors.primaryText : colors.secondaryText)

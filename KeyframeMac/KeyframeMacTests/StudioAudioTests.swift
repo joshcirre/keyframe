@@ -8,12 +8,13 @@ final class StudioAudioTests: XCTestCase {
         var duration: TimeInterval = 0
         var starts = 0
         var stops = 0
+        var didStop: (() -> Void)?
         let prepare: () -> Bool
 
         init(prepare: @escaping () -> Bool) { self.prepare = prepare }
         func prepareToPlay() -> Bool { prepare() }
         func play() -> Bool { starts += 1; return true }
-        func stop() { stops += 1 }
+        func stop() { stops += 1; didStop?() }
     }
 
     @MainActor func testCancellingWhileOutputOpensDoesNotPlayALateNote() async throws {
@@ -24,7 +25,9 @@ final class StudioAudioTests: XCTestCase {
             waiting.fulfill()
             return resume.wait(timeout: .now() + 5) == .success
         }
-        let output = StudioPreviewOutput { _ in player }
+        let stopped = expectation(description: "Discard prepared player")
+        player.didStop = { stopped.fulfill() }
+        let output = StudioPreviewOutput { _, _ in player }
         let preview = Task { try await output.play(Data()) }
         await fulfillment(of: [waiting], timeout: 3)
         preview.cancel()
@@ -33,6 +36,7 @@ final class StudioAudioTests: XCTestCase {
             try await preview.value
             XCTFail("A cancelled preview started")
         } catch is CancellationError {}
+        await fulfillment(of: [stopped], timeout: 3)
         XCTAssertEqual(player.starts, 0)
         XCTAssertEqual(player.stops, 1)
     }
@@ -40,7 +44,7 @@ final class StudioAudioTests: XCTestCase {
     func testUnavailableOutputStopsBeforePlayingAndTheNextPreviewRecovers() async throws {
         let missing = TestPlayer { false }
         let next = TestPlayer { true }
-        let output = StudioPreviewOutput { data in data.isEmpty ? missing : next }
+        let output = StudioPreviewOutput { data, _ in data.isEmpty ? missing : next }
         do {
             try await output.play(Data())
             XCTFail("Unavailable output was ignored")
@@ -51,6 +55,33 @@ final class StudioAudioTests: XCTestCase {
         XCTAssertEqual(next.starts, 1)
         XCTAssertEqual(next.stops, 1)
         XCTAssertEqual(next.volume, 0.5)
+    }
+
+    func testSwitchOutputsAfterAStalledPreviewWithoutPlayingTheLateClip() async throws {
+        let resume = DispatchSemaphore(value: 0)
+        let stopped = expectation(description: "Old device discarded")
+        let waiting = expectation(description: "Blocked on audio")
+        let blocked = TestPlayer {
+            waiting.fulfill()
+            return resume.wait(timeout: .now() + 8) == .success
+        }
+        blocked.didStop = { stopped.fulfill() }
+        let next = TestPlayer { true }
+        let output = StudioPreviewOutput(timeout: 0.8) { _, choice in
+            if let choice { XCTAssertEqual(choice, "headphones"); return next }
+            return blocked
+        }
+        let first = Task { try await output.play(Data()) }
+        await fulfillment(of: [waiting], timeout: 3)
+        do {
+            try await first.value
+            XCTFail("Expected a timeout")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("speaker button")) }
+        try await output.play(Data(), through: "headphones")
+        XCTAssertEqual(next.starts, 1)
+        resume.signal()
+        await fulfillment(of: [stopped], timeout: 3)
+        XCTAssertEqual(blocked.starts, 0)
     }
 
     func testEveryStudioVoiceRendersFromTheActualProgramWithoutPlayingIt() throws {
