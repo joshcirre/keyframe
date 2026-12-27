@@ -233,6 +233,33 @@ extension AcousticTests {
 }
 
 extension AcousticTests {
+    func testStudioCanReadAnOfflineCatalogAndPlayOneSavedClip() async throws {
+        let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let device = UUID()
+        let library = SoundLibrary(directory: root, device: device)
+        let sampler = try XCTUnwrap(DeviceInventory.Plugin.installed().first { $0.id == SoundPatch.samplerID })
+        await library.open()
+        try await library.scan(sampler, previews: true, cloud: nil) { _ in }
+        let report = try XCTUnwrap(library.report(sampler))
+        let clip = try XCTUnwrap(report.voicePreviews?[SoundPatch.Voice.halo.rawValue])
+        let reopened = SoundLibrary(directory: root, device: device)
+        let catalog = NearbySoundRequest(report.summary, device: device)
+        let sample = NearbySoundRequest(report.summary, device: device, clip: clip.id)
+        guard case .catalog(let table) = try await reopened.nearbySound(catalog, installed: [sampler], cloud: nil),
+              case .audio(let bytes) = try await reopened.nearbySound(sample, installed: [sampler], cloud: nil) else {
+            return XCTFail("Expected a saved scan and a single preview")
+        }
+        XCTAssertEqual(table.parameters, report.parameters)
+        XCTAssertEqual(table.rendered, 8)
+        let player = try AVAudioPlayer(data: bytes)
+        XCTAssertEqual(player.duration, 2.60, accuracy: 0.1)
+        do {
+            _ = try await reopened.nearbySound(sample, installed: [], cloud: nil)
+            XCTFail("A removed instrument must not return a clip")
+        } catch is LibraryError {}
+    }
+
     func testSamplerPreviewsArePlayableAndResumeWhenReopened() async throws {
         let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }

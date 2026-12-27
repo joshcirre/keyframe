@@ -81,6 +81,94 @@ final class SyncTests: XCTestCase {
         XCTAssertNil(host.port)
     }
 
+    func testStudioChecksTheReviewedVersionBeforeSending() async throws {
+        var packages: [SetlistPackage] = []
+        let host = makeHost { packages.append($0) }
+        host.start()
+        defer { host.stop() }
+        let code = host.beginPairing()
+        _ = try await client.pair(code: code, with: endpoint(of: host))
+        let target = try await endpoint(of: host)
+        let paired = try XCTUnwrap(macPairings.all().first)
+        let snapshot = try library.studioLibrary()
+        try await client.sync(with: target, pairing: paired, baseline: snapshot)
+        XCTAssertEqual(packages.count, 1)
+        XCTAssertEqual(try library.devices().items.first?.id, ipadID)
+        try library.save(LibrarySong(title: "Another"))
+        await assertThrows("changed") {
+            try await client.sync(with: target, pairing: paired, baseline: snapshot)
+        }
+        XCTAssertEqual(packages.count, 1)
+    }
+
+    func testStudioCanReadSetupWithoutTransmittingAnySetlists() async throws {
+        var packages: [SetlistPackage] = []
+        let host = makeHost { packages.append($0) }
+        host.start()
+        defer { host.stop() }
+        _ = try await client.pair(code: host.beginPairing(), with: endpoint(of: host))
+        let target = try await endpoint(of: host)
+        let paired = try XCTUnwrap(macPairings.all().first)
+
+        // Receivers without the report callback still acknowledge the request.
+        // In particular, never fall back to sending the library.
+        await assertThrows("Keyframe 1.2") {
+            try await client.requestReport(from: target, pairing: paired)
+        }
+        XCTAssertTrue(packages.isEmpty)
+        XCTAssertTrue(try library.devices().items.isEmpty)
+        var report = inventory()
+        report.plugins = [.init(id: SoundPatch.samplerID, name: "Sampler", manufacturer: "Apple", kind: .instrument)]
+        host.onReportRequested = { report }
+        try await client.requestReport(from: target, pairing: paired)
+        XCTAssertTrue(packages.isEmpty)
+        XCTAssertEqual(try library.devices().items.first?.plugins, report.plugins)
+        host.onReportRequested = {
+            DeviceInventory(id: UUID(), name: "Someone else", publishedAt: Date(), plugins: [], channels: [])
+        }
+        await assertThrows("different iPad") {
+            try await client.requestReport(from: target, pairing: paired)
+        }
+        XCTAssertEqual(try library.devices().items.map(\.id), [ipadID])
+    }
+
+    func testNearbyCatalogAndSingleOptInClipStayBoundToTheScan() async throws {
+        let host = makeHost { _ in XCTFail("A sound request must never sync a setlist") }
+        host.start()
+        defer { host.stop() }
+        _ = try await client.pair(code: host.beginPairing(), with: endpoint(of: host))
+        let target = try await endpoint(of: host)
+        let paired = try XCTUnwrap(macPairings.all().first)
+        var scan = PluginSounds(plugin: "aumu/Test/Keys", version: "3", presets: [.init(name: "Mist", number: 5)])
+        let clipID = UUID()
+        scan.presets[0].preview = .init(id: clipID, peakDB: -6, sustainDB: -9, tailDB: -21)
+        let summary = scan.summary
+        let bytes = Data([0, 0, 0, 20]) + Data("ftypM4A ".utf8) + Data(repeating: 0, count: 8)
+        let cache = CloudFolder(directory: folder.appending(path: "Offline"))
+        try cache.savePreview(bytes, device: ipadID, id: clipID)
+        let catalog = NearbySoundRequest(summary, device: ipadID)
+        let audio = NearbySoundRequest(summary, device: ipadID, clip: clipID)
+        await assertThrows("Keyframe 1.2") { _ = try await client.requestSound(catalog, from: target, pairing: paired) }
+        host.onSoundRequested = { try $0.read(scan, in: cache) }
+        guard case .catalog(let report) = try await client.requestSound(catalog, from: target, pairing: paired),
+              case .audio(let received) = try await client.requestSound(audio, from: target, pairing: paired) else {
+            return XCTFail("Missing catalog or preview")
+        }
+        XCTAssertEqual(report.presets, scan.presets)
+        XCTAssertEqual(received, bytes)
+        let unrelated = UUID()
+        try cache.savePreview(bytes, device: ipadID, id: unrelated)
+        let unknown = NearbySoundRequest(summary, device: ipadID, clip: unrelated)
+        await assertThrows("Make a preview") { _ = try await client.requestSound(unknown, from: target, pairing: paired) }
+        let other = NearbySoundRequest(summary, device: UUID())
+        await assertThrows("Choose this iPad") { _ = try await client.requestSound(other, from: target, pairing: paired) }
+        scan.scannedAt.addTimeInterval(15)
+        await assertThrows("catalog changed") { _ = try await client.requestSound(catalog, from: target, pairing: paired) }
+        XCTAssertThrowsError(try audio.checked(.audio(Data())))
+        XCTAssertThrowsError(try audio.checked(.catalog(scan)))
+        XCTAssertThrowsError(try catalog.checked(.audio(bytes)))
+    }
+
     /// Needs local network access, so it only runs when asked. It does not connect: the Mac
     /// firewall ignores connections to unsigned programs, such as this test, except on loopback.
     func testDiscovery() async throws {

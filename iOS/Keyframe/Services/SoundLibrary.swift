@@ -76,6 +76,25 @@ final class SoundLibrary {
         reports[item.plugin] = item
     }
 
+    /// The same layout is used locally when iCloud is off. Nearby reads only
+    /// the selected saved scan or clip. It never loads an AU or starts audio.
+    private var localClips: CloudFolder { CloudFolder(directory: directory.appending(path: "Offline")) }
+
+    func nearbySound(_ request: NearbySoundRequest, installed: [Plugin], cloud: CloudFolder?) async throws -> NearbySoundReply {
+        await open()
+        guard request.device == device, let unit = installed.first(where: { $0.id == request.plugin }),
+              let item = report(unit) else {
+            throw LibraryError("Open Mac setlists → Sounds on the iPad and scan this plug-in.")
+        }
+        let local = localClips
+        return try await queue.run {
+            if let clip = request.clip, FileManager.default.fileExists(atPath: local.previewURL(device: request.device, id: clip).path) {
+                return try request.read(item, in: local)
+            }
+            return try request.read(item, in: cloud)
+        }
+    }
+
     /// Only summaries need a sidecar. Retry on the next publication when a
     /// scan was made offline, or if iCloud was unavailable during the scan.
     func publishDetails(_ inventory: DeviceInventory, to cloud: CloudFolder) async throws {
@@ -100,10 +119,6 @@ final class SoundLibrary {
             defer { worker = nil; progress = nil }
             await open()
             let cloud = await sync.cloudFolder()
-            guard !previews || cloud != nil else {
-                status = "Turn on iCloud Drive to save and share previews with your Mac."
-                return
-            }
             var completed = 0
             var failures = 0
             for (index, plugin) in plugins.enumerated() {
@@ -135,7 +150,7 @@ final class SoundLibrary {
             if let cloud {
                 do { try await sync.publish(to: cloud) }
                 catch { result += " iCloud sync failed. \(error.localizedDescription)" }
-            } else { result += " Connect to iCloud Drive for large catalogs." }
+            } else { result += " Saved on this iPad. Get a report in Studio to browse nearby." }
             status = result
         }
     }
@@ -165,7 +180,8 @@ final class SoundLibrary {
             item.voicePreviews = old.voicePreviews
         }
         try await save(item)
-        guard previews, plugin.kind != .midi, let cloud else { return }
+        guard previews, plugin.kind != .midi else { return }
+        let cloud = cloud ?? localClips
         let source: AVAudioUnitSampler?
         if plugin.kind == .effect {
             source = try await PatchLoader.sampler(SoundPatch(voice: .felt))
@@ -248,9 +264,13 @@ final class SoundLibrary {
         listening = Task {
             defer { if !Task.isCancelled { stopListening() } }
             do {
-                guard let cloud = await MacSync.shared.cloudFolder() else { throw LibraryError("iCloud Drive is off.") }
-                let url = cloud.previewURL(device: device, id: clip.id)
-                let data = try await queue.run { try Data(contentsOf: url) }
+                let local = localClips.previewURL(device: device, id: clip.id)
+                let remote = await MacSync.shared.cloudFolder()?.previewURL(device: device, id: clip.id)
+                let data = try await queue.run {
+                    if FileManager.default.fileExists(atPath: local.path) { return try Data(contentsOf: local) }
+                    guard let remote else { throw LibraryError("Make this preview on the iPad or reconnect iCloud Drive.") }
+                    return try Data(contentsOf: remote)
+                }
                 guard !Task.isCancelled, !AudioEngine.shared.isRunning else { return }
                 let audio = try AVAudioPlayer(data: data)
                 player = audio

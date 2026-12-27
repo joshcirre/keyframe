@@ -136,16 +136,23 @@ struct IPadSoundsView: View {
     }
 }
 
-private struct SoundDetail: View {
+struct SoundDetail: View {
+    // SwiftUI merges the two ForEach groups inside this lazy stack. A plug-in
+    // can also expose duplicate parameter paths, so use a distinct index type.
+    private struct ControlID: Hashable { let index: Int }
     let device: DeviceInventory
     let plugin: DeviceInventory.Plugin
     let library: IPadSoundLibrary
     let colors: ThemeColors
+    var original: SoundPatch?
+    var action: String?
+    var apply: ((SoundPatch?) throws -> Void)?
     @State private var report: PluginSounds?
     @State private var draft = IPadPatchDraft()
     @State private var query = ""
     @State private var issue: String?
     @State private var copied = false
+    @State private var loading = true
 
     private var sampler: Bool { plugin.id == SoundPatch.samplerID }
     private func matches(_ name: String) -> Bool { query.isEmpty || name.localizedCaseInsensitiveContains(query) }
@@ -164,13 +171,15 @@ private struct SoundDetail: View {
             }
             if let warning = issue ?? report?.issue {
                 Text(warning).foregroundStyle(colors.warning)
+            } else if loading {
+                ProgressView().controlSize(.small)
             } else if report == nil {
                 Text("On your iPad, open Mac setlists → Sounds and scan this plug-in.")
                     .foregroundStyle(colors.secondaryText)
             }
             if sampler || report != nil {
                 TextField("Filter presets and controls", text: $query)
-                    .textFieldStyle(.roundedBorder)
+                    .macField(colors)
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 7) {
@@ -200,8 +209,8 @@ private struct SoundDetail: View {
                             Text("No published AU presets. The plug-in may have its own browser.").foregroundStyle(colors.secondaryText)
                         }
                         heading("Controls · \(report.parameterCount)")
-                        ForEach(report.parameters.indices.filter { matches(report.parameters[$0].name) || matches(report.parameters[$0].path) }, id: \.self) { index in
-                            parameter(report.parameters[index])
+                        ForEach(report.parameters.indices.filter { matches(report.parameters[$0].name) || matches(report.parameters[$0].path) }.map(ControlID.init), id: \.self) { row in
+                            parameter(report.parameters[row.index])
                         }
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
@@ -210,7 +219,7 @@ private struct SoundDetail: View {
                 Divider()
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(draft.voice?.name ?? draft.preset?.name ?? (draft.isEmpty ? "Choose a sound" : "Custom patch"))
+                        Text(draft.voice?.name ?? draft.preset?.name ?? (draft.isEmpty ? (apply == nil ? "Choose a sound" : "Default sound") : "Custom patch"))
                             .panelFont(.headline).lineLimit(1)
                         Text("\(draft.edits.count) edits · Previews play the scanned sound.").panelFont(.caption)
                             .foregroundStyle(colors.secondaryText)
@@ -218,19 +227,46 @@ private struct SoundDetail: View {
                     Spacer()
                     Button("Clear") { draft = IPadPatchDraft(); issue = nil }
                         .buttonStyle(MacButtonStyle(colors)).disabled(draft.isEmpty)
-                    Button(copied ? "Copied" : "Copy element") { copy() }
+                    if let apply, let action {
+                        Button(action) {
+                            do {
+                                let patch = draft.isEmpty ? nil : try draft.patch(for: plugin, report: report)
+                                try apply(patch)
+                            } catch { issue = error.localizedDescription }
+                        }
                         .buttonStyle(MacButtonStyle(colors, .primary))
-                        .disabled(draft.isEmpty)
-                        .help("Copy this instrument and patch as JSON for a Keyframe song")
+                        .disabled(loading)
+                    } else {
+                        Button(copied ? "Copied" : "Copy element") { copy() }
+                            .buttonStyle(MacButtonStyle(colors, .primary))
+                            .disabled(draft.isEmpty)
+                            .help("Copy this instrument and patch as JSON for a Keyframe song")
+                    }
                 }
             }
         }
         .padding(20)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .task {
+            defer { loading = false }
+            if let original {
+                draft.voice = original.voice
+                for edit in original.parameters ?? [] {
+                    draft.order.append(edit.path)
+                    draft.edits[edit.path] = edit.value
+                }
+            }
             if let item = device.sounds?.first(where: { $0.plugin == plugin.id }) {
                 do { report = try await library.details(item, device: device.id) }
                 catch { issue = error.localizedDescription }
+            }
+            if let original, let name = original.preset {
+                let matches = report?.presets.filter { $0.name == name && (original.number == nil || $0.number == original.number) } ?? []
+                if matches.count == 1 { draft.preset = matches[0] }
+                else {
+                    draft.preset = .init(name: name, number: original.number ?? -1)
+                    issue = "This preset could not be verified. Choose another or scan the plug-in again."
+                }
             }
         }
         .onDisappear { library.stop() }
@@ -298,6 +334,7 @@ private struct SoundDetail: View {
                     draft.edits[path] = parameter.choices == nil && parameter.unit != "switch" ? next : next.rounded()
                 })
                 Slider(value: value, in: parameter.min...parameter.max).accessibilityLabel(parameter.name)
+                    .accessibilityIdentifier("sound.control.\(path)")
             }
             Text("\(path)  ·  \(parameter.min.formatted()) – \(parameter.max.formatted())" + (parameter.writable ? "" : "  ·  Read only"))
                 .panelFont(.caption).foregroundStyle(colors.secondaryText).textSelection(.enabled)

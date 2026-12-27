@@ -81,7 +81,7 @@ struct SoundsView: View {
             Button("Cancel", role: .cancel) {}
             Button("Make previews") { catalog.start(audibleUnits, previews: true, sync: sync) }
         } message: {
-            Text("Keyframe will play test notes through \(audibleUnits.count) plug-in\(audibleUnits.count == 1 ? "" : "s") offline. Effects use the same felt keys phrase. Allow about 75 KB per clip in iCloud Drive. Large libraries may take a while. Keep this page open. Your microphone is never recorded.")
+            Text("Keyframe will play test notes through \(audibleUnits.count) plug-in\(audibleUnits.count == 1 ? "" : "s") offline. Effects use the same felt keys phrase. Each clip uses about 75 KB in iCloud Drive or on this iPad when iCloud is off. Paired Macs can request saved previews. Large libraries may take a while. Keep this page open. Your microphone is never recorded.")
         }
         .alert("Stop live audio?", isPresented: $stopAudio) {
             Button("Cancel", role: .cancel) {}

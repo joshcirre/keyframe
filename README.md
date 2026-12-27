@@ -8,7 +8,7 @@ Prepare a show, play Audio Units and live inputs, or control a second Keyframe d
 | --- | --- |
 | Perform on this iPad or iPhone | Choose **Play**. Tap a preset to recall it. **Edit** opens the channel and preset editors. |
 | Use this device as a controller | Choose **Remote control**, then select a Keyframe host on the same network. Both apps can share channel levels, pan, mute and master volume. Mac hosts show song sections on the pads. Older hosts may only show the master fader. |
-| Prepare the iPad library on a Mac | Use the **KeyframeKit** command line or MCP server. On the iPad, open **Mac setlists** to pair or review deliveries. |
+| Prepare the iPad library on a Mac | Open **Setlist → Open Studio…** (⇧⌘K). The KeyframeKit CLI and MCP server can work in the same library. On iPad, open **Mac setlists** to pair or review deliveries. |
 | Change the appearance | Tap the theme name on Start or use **Edit → Settings → Appearance** on iPad and iPhone. On Mac, open **Settings → Appearance**. |
 | Build a Mac session | Open **Mixer** to set up local sounds, then **Songs** to create songs with sections. The Mac **Setlist** window orders presets saved in that Mac session. |
 
@@ -28,6 +28,10 @@ The iOS player offers major and natural minor. The Mac offers 13 scales. Snap mo
 
 ## Prepare an iPad setlist on a Mac
 
+In Keyframe 1.2, open [Studio](docs/Studio.md) and choose **Try an acoustic set** for an unsaved example or **Open library…** to use an existing folder. For the default CLI and MCP library, press ⇧⌘G in the folder picker and enter `~/Library/Application Support/Keyframe`. Choose a song and cue, drag in sounds, then save locally. **Send to iPad** opens a review before you send all saved sets. Receiving a new version leaves the open performance alone.
+
+### CLI and MCP
+
 From the repository root, run `swift run --package-path KeyframeKit keyframe help` to see available commands. Run `keyframe mcp` with the built executable to serve the same library over standard input and output.
 
 1. For nearby sync, open **Mac setlists → Pair a Mac** on the iPad. Keep the code visible while pairing from the Mac. Use `keyframe help pair-ipad` for the options.
@@ -37,7 +41,7 @@ From the repository root, run `swift run --package-path KeyframeKit keyframe hel
 
 ## Acoustic guitar and iPad sounds
 
-Keyframe can host Bloom as an AUv3 on your guitar input and use its MIDI output to play up to six parts per song. You can also recall a patch from a keyboard without using Bloom. On the iPad, open **Mac setlists → Sounds** to inspect plug-ins or make short previews while audio is stopped. On the Mac, open **Setlist → iPad Sounds…** to hear those previews and copy the settings for a song.
+Keyframe can host Bloom as an AUv3 on your guitar input and use its MIDI output to play up to six parts per song. You can also recall a patch from a keyboard without using Bloom. On the iPad, open **Mac setlists → Sounds** to inspect plug-ins or make short previews while audio is stopped. On the Mac, use Studio’s **Sounds** pane to hear previews and apply a patch directly to the selected cue. The separate **Setlist → iPad Sounds…** browser still supports copying an element for the CLI.
 
 See [Guitar, patches and soundcheck](docs/Guitar-and-sounds.md) for setup, a working KeyframeKit example and the stage controls.
 

@@ -29,7 +29,8 @@ public struct Readiness: Codable, Equatable {
     public var warnings: [String]
     public var songs: [SongReport]
 
-    public init(_ setlist: LibrarySetlist, songs: [LibrarySong], device: DeviceInventory?, now: Date = Date()) {
+    public init(_ setlist: LibrarySetlist, songs: [LibrarySong], device: DeviceInventory?, now: Date = Date(),
+                conciseWarnings: Bool = false) {
         var problems: [String] = []
         if setlist.items.isEmpty {
             problems.append("The setlist has no songs.")
@@ -67,7 +68,7 @@ public struct Readiness: Codable, Equatable {
             guard let song = songs.first(where: { $0.id == item.songID }) else {
                 return SongReport(title: "Missing song", problems: ["This song was deleted or cannot be read."], warnings: [])
             }
-            return Self.check(song, item: item, device: device, hasArrived: hasArrived)
+            return Self.check(song, item: item, device: device, hasArrived: hasArrived, conciseWarnings: conciseWarnings)
         }
 
         let ready = reports.filter(\.problems.isEmpty).count
@@ -101,7 +102,8 @@ public struct Readiness: Codable, Equatable {
 
     /// - Parameter hasArrived: The iPad has its own session for this version, and its receipt says
     ///   what is wrong with the channels there. The ones that are open now may be others.
-    private static func check(_ song: LibrarySong, item: SetlistItem, device: DeviceInventory?, hasArrived: Bool) -> SongReport {
+    private static func check(_ song: LibrarySong, item: SetlistItem, device: DeviceInventory?, hasArrived: Bool,
+                              conciseWarnings: Bool) -> SongReport {
         var problems: [String] = []
         var warnings: [String] = []
 
@@ -159,14 +161,16 @@ public struct Readiness: Codable, Equatable {
                 }
             }
             if !silent.isEmpty {
-                warnings.append("Silent in this song, because it has elements and none of them uses: \(silent.map(\.name).joined(separator: ", ")).")
+                let names = silent.map(\.name).joined(separator: ", ")
+                warnings.append(conciseWarnings ? "Unused iPad channels stay muted · \(names)"
+                    : "Silent in this song, because it has elements and none of them uses: \(names).")
             }
         }
 
         let sections = song.sections ?? []
-        if sections.isEmpty { warnings.append("No sections.") }
+        if sections.isEmpty, !conciseWarnings { warnings.append("No sections.") }
         let used = Set(sections.flatMap { ($0.elements ?? []).filter { $0.level > 0 }.map(\.element) })
-        for element in elements where !sections.isEmpty && !used.contains(element.name) {
+        for element in elements where song.usesSectionMix && !used.contains(element.name) {
             warnings.append("\"\(element.name)\" is not heard in any section.")
         }
         return SongReport(title: song.title, problems: problems, warnings: warnings)

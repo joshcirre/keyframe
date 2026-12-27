@@ -2,7 +2,95 @@ import SwiftUI
 import UniformTypeIdentifiers
 import AppKit
 
+/// Preparing an iPad set must work even if Core Audio is waiting for the
+/// output device. Select the scene before any live engine singleton is read.
 @main
+enum KeyframeLaunch {
+    @MainActor static func main() {
+        #if KEYFRAME_STUDIO_PREVIEW
+        StudioApp.main()
+        #else
+        if CommandLine.arguments.contains("--studio") || NSEvent.modifierFlags.contains(.option) {
+            StudioApp.main()
+        } else {
+            KeyframeMacApp.main()
+        }
+        #endif
+    }
+}
+
+private struct StudioWindows: Scene {
+    var body: some Scene {
+        Window("Keyframe Studio", id: "setlist-studio") {
+            StudioView(studio: .shared)
+                .frame(minWidth: 1040, minHeight: 620)
+        }
+        .defaultSize(width: 1240, height: 750)
+
+        Window("iPad Sounds", id: "ipad-sounds") {
+            IPadSoundsView()
+                .frame(minWidth: 780, minHeight: 510)
+        }
+        .defaultSize(width: 1000, height: 690)
+    }
+}
+
+/// A standalone editor for preproduction. Opening it never starts the live
+/// MIDI client, scans Mac plug-ins, or advertises another remote mixer.
+private struct StudioApp: App {
+    @NSApplicationDelegateAdaptor(StudioDelegate.self) private var delegate
+    @Environment(\.openWindow) private var openWindow
+    @FocusedValue(\.setlistStudio) private var studio
+    @ObservedObject private var theme = ThemeProvider.shared
+
+    var body: some Scene {
+        StudioWindows()
+            .commands {
+                CommandGroup(replacing: .newItem) {
+                    Button("New iPad Setlist…") { studio?.create() }
+                        .keyboardShortcut("n", modifiers: .command)
+                        .disabled(studio == nil || studio?.busy == true || studio?.sheet != nil)
+                    Button("Open Studio Library…") { studio?.chooseFolder(cloud: false) }
+                        .keyboardShortcut("o", modifiers: .command)
+                        .disabled(studio == nil || studio?.busy == true || studio?.sheet != nil)
+                }
+                CommandGroup(replacing: .saveItem) {
+                    Button("Save iPad Setlist") { Task { await studio?.save() } }
+                        .keyboardShortcut("s", modifiers: .command)
+                        .disabled(studio?.dirty != true || studio?.busy == true || studio?.sheet != nil)
+                    Button("New Arrangement…") { studio?.duplicate() }
+                        .keyboardShortcut("s", modifiers: [.command, .shift])
+                        .disabled(studio?.draft == nil || studio?.busy == true || studio?.sheet != nil)
+                }
+                CommandMenu("Setlist") {
+                    Button("Open Studio…") { openWindow(id: "setlist-studio") }
+                        .keyboardShortcut("k", modifiers: [.command, .shift])
+                    Button("iPad Sounds…") { openWindow(id: "ipad-sounds") }
+                        .keyboardShortcut("i", modifiers: [.command, .shift])
+                }
+            }
+
+        Settings {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    AppearanceSettingsContent(themeProvider: theme)
+                }
+                .padding(20)
+            }
+            .frame(width: 540, height: 520)
+            .foregroundStyle(theme.colors.primaryText)
+            .background(theme.colors.windowBackground)
+            .macAppearance(theme.colors)
+        }
+    }
+}
+
+private final class StudioDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        StudioWorkspace.shared.canLeave("quit") ? .terminateNow : .terminateCancel
+    }
+}
+
 struct KeyframeMacApp: App {
 
     // Engine singletons
@@ -18,6 +106,7 @@ struct KeyframeMacApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
 
     @Environment(\.openWindow) private var openWindow
+    @FocusedValue(\.setlistStudio) private var studio
 
     init() {
         // Creating the show controller connects the session, audio and MIDI engines
@@ -258,15 +347,17 @@ struct KeyframeMacApp: App {
         .commands {
             // File menu - replace default new item
             CommandGroup(replacing: .newItem) {
-                Button("New Session") {
-                    MacShowController.shared.newShow()
+                Button(studio == nil ? "New Session" : "New iPad Setlist…") {
+                    if let studio { studio.create() }
+                    else { MacShowController.shared.newShow() }
                 }
                 .keyboardShortcut("n", modifiers: .command)
 
                 Divider()
 
-                Button("Open…") {
-                    MacShowController.shared.openShow()
+                Button(studio == nil ? "Open…" : "Open Studio Library…") {
+                    if let studio { studio.chooseFolder(cloud: false) }
+                    else { MacShowController.shared.openShow() }
                 }
                 .keyboardShortcut("o", modifiers: .command)
 
@@ -285,20 +376,24 @@ struct KeyframeMacApp: App {
                         }
                     }
                 }
-                .disabled(sessionStore.recentDocuments.isEmpty)
+                .disabled(studio != nil || sessionStore.recentDocuments.isEmpty)
             }
 
             CommandGroup(replacing: .saveItem) {
-                Button("Save") {
-                    MacShowController.shared.save()
+                Button(studio == nil ? "Save" : "Save iPad Setlist") {
+                    if let studio { Task { await studio.save() } }
+                    else { MacShowController.shared.save() }
                 }
                 .keyboardShortcut("s", modifiers: .command)
-                .disabled(!sessionStore.isDocumentDirty && !pluginWindows.mayHaveUnsavedEdits && sessionStore.currentFileURL != nil)
+                .disabled(studio.map { !$0.dirty || $0.busy || $0.sheet != nil }
+                    ?? (!sessionStore.isDocumentDirty && !pluginWindows.mayHaveUnsavedEdits && sessionStore.currentFileURL != nil))
 
-                Button("Save As…") {
-                    MacShowController.shared.saveAs()
+                Button(studio == nil ? "Save As…" : "New Arrangement…") {
+                    if let studio { studio.duplicate() }
+                    else { MacShowController.shared.saveAs() }
                 }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
+                .disabled(studio.map { $0.draft == nil || $0.busy || $0.sheet != nil } ?? false)
             }
 
             // Playback menu
@@ -311,6 +406,7 @@ struct KeyframeMacApp: App {
                     }
                 }
                 .keyboardShortcut(" ", modifiers: [])
+                .disabled(studio != nil)
 
                 Divider()
 
@@ -338,6 +434,8 @@ struct KeyframeMacApp: App {
 
             // Setlist menu
             CommandMenu("Setlist") {
+                Button("Open Studio…") { openWindow(id: "setlist-studio") }
+                    .keyboardShortcut("k", modifiers: [.command, .shift])
                 Button("iPad Sounds…") { openWindow(id: "ipad-sounds") }
                     .keyboardShortcut("i", modifiers: [.command, .shift])
                 Button("Show Setlist") {
@@ -350,13 +448,13 @@ struct KeyframeMacApp: App {
                     nextSetlistSong()
                 }
                 .keyboardShortcut(.rightArrow, modifiers: .command)
-                .disabled(sessionStore.currentSession.activeSetlist?.hasNext != true)
+                .disabled(studio != nil || sessionStore.currentSession.activeSetlist?.hasNext != true)
 
                 Button("Previous Preset") {
                     previousSetlistSong()
                 }
                 .keyboardShortcut(.leftArrow, modifiers: .command)
-                .disabled(sessionStore.currentSession.activeSetlist?.hasPrevious != true)
+                .disabled(studio != nil || sessionStore.currentSession.activeSetlist?.hasPrevious != true)
 
                 Divider()
 
@@ -401,11 +499,7 @@ struct KeyframeMacApp: App {
         .defaultSize(width: 800, height: 600)
         .keyboardShortcut("l", modifiers: .command)
 
-        Window("iPad Sounds", id: "ipad-sounds") {
-            IPadSoundsView()
-                .frame(minWidth: 780, minHeight: 510)
-        }
-        .defaultSize(width: 1000, height: 690)
+        StudioWindows()
 
         // Settings window
         Settings {
@@ -470,6 +564,7 @@ struct KeyframeMacApp: App {
 class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        MacShowController.shared.resolveUnsavedChanges(before: "quit") ? .terminateNow : .terminateCancel
+        guard StudioWorkspace.shared.canLeave("quit") else { return .terminateCancel }
+        return MacShowController.shared.resolveUnsavedChanges(before: "quit") ? .terminateNow : .terminateCancel
     }
 }

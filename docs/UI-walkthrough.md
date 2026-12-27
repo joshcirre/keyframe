@@ -5,7 +5,7 @@ This review covers the iPad and iPhone player, the remote, the Mac app and its s
 ## What the current apps support
 
 - The iPad player recalls sounds and mixes, routes instruments and audio inputs, and hosts effects. This checkout has no iPad loop recorder or Freeze/Hold control. Backing-track and zone editor captures come from standalone Mac test windows.
-- To plan around the iPad’s plugins, use KeyframeKit on the Mac. The Mac app’s Songs and Setlist windows edit local session data. A Mac song section and a preset are separate records. The command-line library handles delivery to iPad.
+- To prepare an iPad show, use [Studio](Studio.md) on the Mac. Studio and the KeyframeKit tools work with the same library format. The Mac **Songs** and **Setlist** windows edit a local Mac session. A Mac song section and a preset are separate records.
 - The short code and copy action remain available. The earlier review flagged pairing for a separate security check before public distribution. This pass leaves that protocol unchanged.
 
 ## Choose a theme
@@ -13,6 +13,8 @@ This review covers the iPad and iPhone player, the remote, the Mac app and its s
 Use the palette button on Start or **Edit → Settings → Appearance**. Choose one of the eight themes, then switch among Auto, Light and Dark. Auto gives Play a dark faceplate and Edit a light one. Mac has the same eight choices under **Settings → Appearance** and retains its saved Light or Dark setting. See [Themes](Themes.md) for the full bank, code and test routes.
 
 ## Try the sample show
+
+In the Mac app, choose **Setlist → Open Studio…** and **Try an acoustic set** in an empty library. Switch from **Chorus** to **Intro** to compare levels. Choose a layer, change its tone and preview it. Save stays on this Mac. The separate rehearsal app below exercises the player.
 
 On a Mac with Xcode and an iPad simulator runtime, open [Rehearse.command](../iOS/Rehearse.command). The script creates or reuses an iPad named **Keyframe Rehearsal** and installs a separate Debug app. Choose **Play** to start. For a different show, run one of these from the repository root.
 

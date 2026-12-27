@@ -113,6 +113,11 @@ public struct PluginSounds: Codable, Equatable, Sendable, Identifiable {
         return copy
     }
 
+    func containsPreview(_ id: UUID) -> Bool {
+        defaultPreview?.id == id || voicePreviews?.values.contains(where: { $0.id == id }) == true
+            || presets.contains(where: { $0.preview?.id == id })
+    }
+
     public func validate(_ patch: SoundPatch) throws {
         try patch.validate(plugin: plugin)
         guard patch.voice == nil else { return }
@@ -167,8 +172,7 @@ extension CloudFolder {
             throw LibraryError("Scan this instrument in Mac setlists → Sounds first.")
         }
         if report.separate == true { report = try loadSounds(report, device: device.id) }
-        guard report.defaultPreview?.id == id || report.voicePreviews?.values.contains(where: { $0.id == id }) == true
-                || report.presets.contains(where: { $0.preview?.id == id }) else {
+        guard report.containsPreview(id) else {
             throw LibraryError("This preview does not belong to the selected plug-in.")
         }
         let file = previewURL(device: device.id, id: id)
@@ -192,10 +196,70 @@ extension CloudFolder {
         }
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
-        guard let data = try handle.read(upToCount: 262_145), data.count == count,
-              data[4..<8].elementsEqual("ftyp".utf8), data[8..<12].elementsEqual("M4A ".utf8) else {
+        guard let data = try handle.read(upToCount: 262_145), data.count == count else {
+            throw LibraryError("The preview is unreadable. Make it again on the iPad.")
+        }
+        return try checkedPreview(data)
+    }
+
+    static func checkedPreview(_ data: Data) throws -> Data {
+        guard (20...262_144).contains(data.count),
+              data.dropFirst(4).prefix(8).elementsEqual("ftypM4A ".utf8) else {
             throw LibraryError("The preview is unreadable. Make it again on the iPad.")
         }
         return data
     }
+}
+
+/// One saved scan or one of its opt-in test clips. A paired Mac supplies
+/// identifiers only. The iPad supplies the report, storage and file names.
+public struct NearbySoundRequest: Codable, Sendable {
+    public let plugin: String
+    public let device: UUID
+    public let clip: UUID?
+    private let scan: UUID
+    private let version: String
+    private let scannedAt: Date
+
+    public init(_ report: PluginSounds, device: UUID, clip: UUID? = nil) {
+        plugin = report.plugin
+        scan = report.id
+        version = report.version
+        scannedAt = report.scannedAt
+        self.device = device
+        self.clip = clip
+    }
+
+    func validate(_ report: PluginSounds) throws {
+        guard report.formatVersion == libraryFormatVersion, report.separate != true,
+              report.id == scan, report.plugin == plugin, report.version == version,
+              abs(report.scannedAt.timeIntervalSince(scannedAt)) < 0.002 else {
+            throw LibraryError("The sound catalog changed. Get a new iPad report and reopen this plug-in.")
+        }
+    }
+
+    public func read(_ report: PluginSounds, in folder: CloudFolder?) throws -> NearbySoundReply {
+        try validate(report)
+        guard let clip else { return .catalog(report) }
+        guard report.containsPreview(clip), let folder else {
+            throw LibraryError("Make a preview for this sound on the iPad first.")
+        }
+        return .audio(try CloudFolder.previewData(at: folder.previewURL(device: device, id: clip)))
+    }
+
+    func checked(_ answer: NearbySoundReply) throws -> NearbySoundReply {
+        switch (clip, answer) {
+        case (nil, .catalog(let detail)):
+            try validate(detail)
+            return .catalog(detail)
+        case (.some, .audio(let bytes)):
+            return .audio(try CloudFolder.checkedPreview(bytes))
+        default: throw LibraryError("The iPad sent an unexpected sound report.")
+        }
+    }
+}
+
+public enum NearbySoundReply: Codable, Sendable {
+    case catalog(PluginSounds)
+    case audio(Data)
 }

@@ -58,6 +58,15 @@ final class MacSync {
             guard let self else { throw CancellationError() }
             return try await self.receiveNearby(package)
         }
+        host.onReportRequested = { [weak self] in
+            guard let self else { throw CancellationError() }
+            return await self.inventory()
+        }
+        host.onSoundRequested = { [weak self] request in
+            guard let self else { throw CancellationError() }
+            let cloud = request.clip != nil ? await self.cloudFolder() : nil
+            return try await self.sounds.nearbySound(request, installed: self.installedPlugins(), cloud: cloud)
+        }
         host.onPairingEnded = { [weak self] _ in
             self?.offer = nil
             self?.loadPairings()
