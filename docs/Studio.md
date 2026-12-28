@@ -1,13 +1,13 @@
 # Keyframe Studio
 
-In Keyframe for Mac 1.2, open **Studio** from the mixer or choose **Setlist → Open Studio…** (⇧⌘K). You can edit a set, hear the arrangement and perform it here, then send the same set to your iPad. **Songs** and **Setlist** still belong to the local Mac session.
+In Keyframe for Mac, open **Studio** from the mixer or choose **Setlist → Open Studio…** (⇧⌘K). You can edit a set, hear the arrangement and perform it here, then send the same set to your iPad. **Songs** and **Setlist** still belong to the local Mac session.
 
 To prepare a show without starting the mixer, quit Keyframe and hold **Option** while launching the Mac app. You can also run `open -a Keyframe --args --studio` with Keyframe closed. This opens Studio, iPad Sounds and appearance settings without starting the live audio engine, MIDI or remote control. Quit and launch normally to use the mixer. The separate **Keyframe Studio Preview** always starts in this mode.
 
 ## Try it without connecting anything
 
 1. In an empty library choose **Try an acoustic set**. Studio opens three songs and twelve cues as an unsaved draft. It starts on a chorus with four parts. The short chord charts let you hear the bass move under the pad, a synth playing eighth notes and the steel coming in.
-2. Choose **Listen**. Compare **Intro** and **Chorus**. Click the headphones beside a layer to solo it, even if it’s muted. Adjust **Tone**, **Attack** or **Release** and listen again. Choose **Hear mix** to return to the cue.
+2. Choose **Listen**. Compare **Intro** and **Chorus**. In Board, click **S** beside a layer to solo it, even if it’s muted. Click the layer name to adjust **Tone**, **Attack** or **Release**. Click **S** again to return to the mix.
 3. Choose **Change sound…** to replace a layer across the song. Its label, cue levels and Bloom assignment stay in place. Undo restores the previous sound.
 4. **Save** (⌘S) writes the set to the selected Mac library. Studio asks before discarding edits. Closing the editor keeps the draft until you quit.
 
@@ -15,7 +15,7 @@ To prepare a show without starting the mixer, quit Keyframe and hold **Option** 
 
 Use the **speaker** in the Studio footer or the Stage header to choose where to hear rehearsals and patch comparisons. **Mac default** follows the output selected in Sound settings when playback starts. Choosing a specific device saves the choice on this Mac. Changing outputs stops playback. Press **Listen** to resume. If an interface is disconnected or stalls, choose a working output here. The live rig uses Mac Sound settings independently.
 
-Open the pencil beside a cue and enter its chords in the original song key. Separate symbols with spaces, commas or bar lines. Studio spaces them evenly over **Bars**, defaulting to one bar per chord. A key override transposes both the chart and what you hear. A blank chart uses a single test chord in the song key, or C if there is no key. A missing tempo carries the preceding tempo, starting at 120 BPM.
+Click the chord line or **Add chords** under the parts and enter chords in the original song key. Separate symbols with spaces, commas or bar lines. Studio spaces them evenly over **Bars**, defaulting to one bar per chord. A key override transposes both the chart and what you hear. A blank chart uses a single test chord in the song key, or C if there is no key. A missing tempo carries the preceding tempo, starting at 120 BPM.
 
 **Listen** loops a short performance of that cue. Keyframe uses the same sampler programs as iPad. Keyboard layers play simple chord voicings. For Bloom parts the Mac passes known chords and regular strokes to Bloom’s engine. Each part gets its own role, style and velocity. This lets you check timing, balance and instrument choices before playing guitar. Real strumming, chord recognition, extended chord voicings, room sound and the dry guitar can change the result.
 
@@ -68,20 +68,22 @@ When you return to Studio it checks the library for changes. Use the refresh arr
 
 ## Arrange a show
 
-- **Running order** — Add a song or choose **Library** to reuse one. Drag rows to reorder them or use the arrows at the bottom. Removing a row keeps the song in the library.
+Studio opens in **Board** (⌘1). Choose **Run sheet** (⌘2) to check song transitions or **Grid** (⌘3) to compare every part of one song. Switching layouts keeps the same mix, selection, undo history and playback. Keyframe remembers your choice on this Mac. See [Switchboard](Switchboard.md) for the iPhone and iPad controls.
+
+- **Set order** — Add a song or choose **Library** to reuse one. Drag rows to reorder them or use the arrows at the bottom. Removing a row keeps the song in the library.
 - **Song details** — Enter the stage title, sounding key, tempo, meter, playing key and notes. Clear a key or tempo override to use the original value. A repeated song can have different settings each time.
-- **Cues** — Select a tile or use the chevrons to move through the song. The menu beside the chevrons lets you edit, duplicate, move or remove the selected cue. Duplicate keeps the mix and transition. Cue changes are manual on the iPad.
-- **Levels** — Drag a sound onto a cue, or press **+** beside the sound. The speaker button enables or mutes a layer for that cue. Removing a layer in the inspector removes it from every cue in that song.
+- **Parts** — Select a numbered pad or use **Previous**, **Next** or **Jump** at the bottom. The menu beside **Parts** lets you edit, duplicate, move or remove the selected part. Duplicate keeps its mix and transition. Each part becomes a preset when the iPad opens the set.
+- **Levels** — Choose **+ Layer** to browse sounds. Drag a sound onto a pad, or press **+** beside the sound. In Board, the checkbox enables or mutes a layer for the selected part. Click a value in Grid or Run sheet to make the same edit. Removing a layer in the inspector removes it from every part of that song.
 - **Alternate rigs** — Use the two-sheets button or ⇧⌘S to make an independent arrangement. Editing the sound or cues of a song shared with other sets also gives the edited occurrence its own song record. The other arrangements keep their existing sound.
 
-Older songs may rely on the iPad’s current faders. Switching to explicit cue levels starts the existing layers at 70% in every cue. Check the mix before sending.
+Older songs may rely on the iPad’s current faders. Choosing **Use part levels** starts the existing layers at 70% in every part. Check the mix before sending.
 
 ## Choose sounds and route guitar
 
 1. On iPad, open **Mac setlists → Pair a Mac**. Enter the four characters in Studio’s iPad setup. With both apps on 1.2, **Get iPad report** requests the available plug-ins, channels, saved scans and receipts without sending a set. You can also choose the **Keyframe** folder in iCloud Drive.
 2. On iPad, stop audio away from the performance. In **Mac setlists → Sounds**, choose a plug-in and scan it. **Make previews…** renders optional short clips. Get a fresh report after the scan.
-3. On Mac, choose **Sounds** and switch between **Keyframe voices**, **Mac instruments**, **iPad plug-ins** and **iPad channels**. Studio can retrieve a full catalog or a saved preview from iCloud Drive or a paired 1.2 iPad. Some plug-ins keep their preset browsers private.
-4. For acoustic guitar, choose **Guitar** and select the input reported by your iPad. Keyframe carries the dry guitar. Bloom runs on that input as an AUv3 effect and can play up to six assigned layers. **Set dry level on open** is optional. Check the input path and gain with the actual interface.
+3. On Mac, choose **+ Layer** to open **Sounds** and switch between **Keyframe voices**, **Mac instruments**, **iPad plug-ins** and **iPad channels**. Studio can retrieve a full catalog or a saved preview from iCloud Drive or a paired 1.2 iPad. Some plug-ins keep their preset browsers private.
+4. For acoustic guitar, open **Guitar setup** or **Guitar + Bloom** and select the input reported by your iPad. Keyframe carries the dry guitar. Bloom runs on that input as an AUv3 effect and can play up to six assigned layers. **Set dry level on open** is optional. Check the input path and gain with the actual interface.
 
 See [Guitar, patches and soundcheck](Guitar-and-sounds.md) for the iPad controls and CLI examples.
 

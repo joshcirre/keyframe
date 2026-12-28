@@ -2,6 +2,8 @@
 
 Open `Keyframe.xcodeproj` and choose the Keyframe scheme. The player targets iOS 18 or later. Use Xcode with the iOS 27.1 SDK or later for iPhone Duo hinge support. See the [current build and performance guide](../README.md) for setup and the Mac companion.
 
+Tap **Edit** in the player to arrange the set in [Board, Run sheet or Grid](../docs/Switchboard.md). Tap **Perform** to return to the stage controls.
+
 For guitar, Keyframe hosts the input, the Bloom AUv3 and the instruments. Start with the [acoustic setup](../docs/Guitar-and-sounds.md#start-a-guitar-session-without-a-mac) and the [Duo soundcheck](../docs/Guitar-and-sounds.md#soundcheck-with-iphone-duo). To try the controls without hardware, use the [isolated Duo rehearsal](../docs/UI-walkthrough.md#rehearse-a-guitar-set-on-iphone-duo).
 
 ---

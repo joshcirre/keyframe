@@ -6,7 +6,7 @@ launch_dir=$PWD
 cd "$(dirname "$0")"
 
 usage() {
-    echo 'Usage: Rehearse.command [stage|duo-guitar|empty|band|stress|offline|midi-unavailable|missing|mac-show|sync|remote-six] [--no-window]'
+    echo 'Usage: Rehearse.command [stage|switchboard|duo-guitar|empty|band|stress|offline|midi-unavailable|missing|mac-show|sync|remote-six] [--no-window]'
     echo 'For duo-guitar, set KEYFRAME_BLOOM_SIM_APP to an iPhone Simulator build of Bloom.app on first use.'
 }
 if [[ $# -eq 1 && $1 == --no-window ]]; then
@@ -14,7 +14,7 @@ if [[ $# -eq 1 && $1 == --no-window ]]; then
 fi
 scenario=${1:-stage}
 case "$scenario" in
-    stage|duo-guitar|empty|band|stress|offline|midi-unavailable|missing|mac-show|sync|remote-six) ;;
+    stage|switchboard|duo-guitar|empty|band|stress|offline|midi-unavailable|missing|mac-show|sync|remote-six) ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
 esac

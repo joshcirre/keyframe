@@ -436,6 +436,34 @@ enum Walkthrough {
             return ChannelConfiguration(name: name, instrument: sampler, effects: index == 0 && scenario != "insert" ? [delay] : [],
                                         volume: [0.82, 0.55, 0.36, 0.72][index % 4], isMuted: index == 2, midiSourceName: nil)
         }
+        if scenario == "switchboard" {
+            // Run the real Mac import with Apple samplers, independent of installed AUv3s.
+            var set = StudioDraft(name: "Sunday morning")
+            for (index, title) in songs.enumerated() {
+                var entry = StudioEntry(title: title)
+                entry.song.key = try? MusicalKey(["Eb", "Gm", "Bb"][index])
+                entry.song.bpm = [82, 112, 68][index]
+                entry.song.timeSignature = "4/4"
+                for (offset, part) in ["Intro", "Verse", "Chorus", "Ending"].enumerated() {
+                    entry.song.addSection(part)
+                    entry.song.sections?[offset].bars = [2, 4, 4, 2][offset]
+                    entry.song.sections?[offset].fadeSeconds = [0, 0, 1.5, 3][offset]
+                }
+                for (number, name) in names.enumerated() {
+                    _ = try? entry.song.addLayer(.existingChannel(name), in: 0)
+                    for offset in 0..<4 {
+                        let level = [0.82, 0.55, 0.36, 0.72][number]
+                        entry.song.setLevel(offset == 2 || number <= offset % 3 ? level : nil, for: name, in: offset)
+                    }
+                }
+                set.entries.append(entry)
+            }
+            var imported = SetlistConverter.convert(set.setlist, songs: set.entries.map(\.song),
+                template: Session(channels: channels), plugins: []).session
+            imported.activeSongId = imported.songs[2].id
+            store.currentSession = imported
+            return store
+        }
         if scenario == "mac-show" {
             // Two named channels share one instrument. The show can both
             // reuse a named sound and create an independent channel by AU ID.

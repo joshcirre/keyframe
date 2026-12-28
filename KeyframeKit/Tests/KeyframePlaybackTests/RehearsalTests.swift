@@ -46,6 +46,31 @@ final class RehearsalTests: XCTestCase {
         }
     }
 
+    func testListenWhilePreloadingTheNextPart() async throws {
+        let current = try cue(part: .pad, voice: .halo, bpm: 132)
+        let next = try cue(part: .bass, voice: .bass, bpm: 148)
+        let now = StudioPhrase(cue: current, layer: current.layers[0])
+        let later = StudioPhrase(cue: next, layer: next.layers[0])
+        // A utility preload and a foreground audition create independent graphs.
+        // Repeatedly start and tear down the samplers on both paths.
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for foreground in [false, true] {
+                group.addTask(priority: foreground ? .userInitiated : .utility) {
+                    let phrase = foreground ? now : later
+                    for _ in 0..<6 {
+                        let unit = try await InstrumentPatch.sampler(.init(voice: foreground ? .halo : .bass))
+                        let data = try SoundCheck.render(phrase, instrument: unit)
+                        XCTAssertEqual(data.count, 4 * phrase.frames)
+                        XCTAssertNil(unit.engine)
+                        XCTAssertNil(unit.auAudioUnit.musicalContextBlock)
+                        XCTAssertNil(unit.auAudioUnit.transportStateBlock)
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
+    }
+
     func testEightProgramsProduceStereoWithAudibleEnergy() async throws {
         for voice in SoundPatch.Voice.allCases {
             let role: BloomPart?

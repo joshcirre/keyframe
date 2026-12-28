@@ -24,6 +24,7 @@ On a Mac with Xcode and an iPad simulator runtime, open [Rehearse.command](../iO
 
 ```bash
 ./iOS/Rehearse.command                # Sunday morning, 12 pads and four channels
+./iOS/Rehearse.command switchboard    # Three songs, four parts each. Choose Play, then Edit.
 ./iOS/Rehearse.command empty          # Start with a blank player
 ./iOS/Rehearse.command band           # Scroll through 12 channels and 72 pads
 ./iOS/Rehearse.command stress         # Long titles and mixed scripts
@@ -321,6 +322,7 @@ In the **Debug** scheme for an iOS simulator, opt in with the launch environment
 | `stress`, `band` | Short and long strings, non-Latin text, missing titles, 219 BPM, or 12 channels with horizontal scrolling. |
 | `settings`, `offline`, `locked` | Example MIDI endpoints, missing saved equipment or a persisted orientation lock. |
 | `missing`, `slow`, `unreadable`, `insert`, `replace`, `stalled-editor` | Recovery from a failed or stalled effect, corrupt plugin state, a pending insertion, two overlapping instrument choices or a delayed editor. Empty replies after canceling or changing tabs stay dismissed. A fresh request shows the missing editor alert. |
+| `switchboard` | A Mac set imported locally. Browse a song, compare saved values in Grid and confirm that Apply updates the live mix. See [Switchboard](Switchboard.md). |
 | `mac-show` | The Mac command line's two-song package and an actual inventory scan of the simulator. Use the test below to provide the package. |
 | `sync`, `paired`, `delivery` | A received package, disposable display records and an import during a performance. |
 | `variants` | Two temporary effects from one maker share a name and subtype. Choose Add effect and search for Twin delays to compare the types. |

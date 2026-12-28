@@ -7,9 +7,13 @@ struct StudioInspector: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("Inspector", selection: $studio.pane) {
-                ForEach(StudioWorkspace.Pane.allCases, id: \.self) { pane in Text(pane.rawValue).tag(pane) }
-            }.pickerStyle(.segmented).labelsHidden().padding(.horizontal, 14).frame(height: 54)
+            HStack(spacing: 6) {
+                Picker("Inspector", selection: $studio.pane) {
+                    ForEach(StudioWorkspace.Pane.allCases, id: \.self) { pane in Text(pane.rawValue).tag(pane) }
+                }.pickerStyle(.segmented).labelsHidden()
+                StudioIcon("xmark", "Close inspector", colors) { studio.closeInspector() }
+                    .accessibilityIdentifier("studio.closeInspector")
+            }.padding(.horizontal, 10).frame(height: 54)
             Divider()
             switch studio.pane {
             case .sounds:

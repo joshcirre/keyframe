@@ -12,6 +12,7 @@ extension FocusedValues {
 struct StudioView: View {
     @Bindable var studio: StudioWorkspace
     @ObservedObject var theme: ThemeProvider = .shared
+    @AppStorage(SetupLayout.preference) private var layout: SetupLayout = .board
     @Environment(\.scenePhase) private var phase
     private var colors: ThemeColors { theme.colors }
 
@@ -69,21 +70,24 @@ struct StudioView: View {
                 if let draft = studio.draft {
                     GeometryReader { geo in
                         HStack(spacing: 0) {
-                            StudioOrder(studio: studio, colors: colors, draft: draft)
-                                .frame(width: min(290, max(222, geo.size.width * 0.209)))
-                                .background(colors.sectionBackground)
-                            Divider()
+                            if layout != .runSheet || studio.entry == nil {
+                                StudioOrder(studio: studio, colors: colors, draft: draft)
+                                    .frame(width: min(284, max(220, geo.size.width * 0.215)))
+                                    .background(colors.sectionBackground)
+                                Divider()
+                            }
                             if let entry = studio.entry {
-                                StudioSongView(studio: studio, colors: colors, entry: entry)
-                                    .id(entry.id)
+                                StudioSongView(studio: studio, colors: colors, entry: entry, layout: layout)
                                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                if studio.inspectorVisible {
+                                    Divider()
+                                    StudioInspector(studio: studio, colors: colors)
+                                        .frame(width: min(366, max(300, geo.size.width * 0.26)))
+                                        .background(colors.sectionBackground)
+                                }
                             } else {
                                 emptySet.frame(maxWidth: .infinity, maxHeight: .infinity)
                             }
-                            Divider()
-                            StudioInspector(studio: studio, colors: colors)
-                                .frame(width: min(366, max(294, geo.size.width * 0.26)))
-                                .background(colors.sectionBackground)
                         }
                     }
                 } else if studio.busy {
@@ -127,7 +131,7 @@ struct StudioView: View {
     private var bar: some View {
         HStack(spacing: 10) {
             KeyframeMark(height: 18, colors: colors)
-            Text("Studio").panelFont(.system(size: 17, weight: .bold))
+            Text("KEYFRAME").font(TEFonts.legend(17)).tracking(0.9).fixedSize()
             Divider().frame(height: 24).padding(.horizontal, 4)
             Menu {
                 Button("New setlist…") { studio.create() }
@@ -158,7 +162,15 @@ struct StudioView: View {
                 StudioIcon("doc.on.doc", "New arrangement from this setlist", colors) { studio.duplicate() }
             }
             Spacer(minLength: 0)
-            Button { studio.create() } label: { Label("New setlist", systemImage: "plus") }
+            if studio.draft != nil {
+                SetupLayoutPicker(selection: $layout, colors: colors).fixedSize()
+                Spacer(minLength: 0)
+            }
+            Button { studio.create() } label: {
+                if studio.draft == nil { Label("New setlist", systemImage: "plus") }
+                else { Image(systemName: "plus") }
+            }
+                .accessibilityLabel("New setlist").help("New setlist")
                 .buttonStyle(MacButtonStyle(colors)).accessibilityIdentifier("studio.new")
             Divider().frame(height: 24)
             StudioIcon("arrow.uturn.backward", "Undo last Studio edit", colors) { studio.undo() }
@@ -184,7 +196,7 @@ struct StudioView: View {
 
     private var footer: some View {
         // Use the existing status line for playback. Inserting a new row
-        // above the mix would move the headphones under the pointer.
+        // above the mix would move the solo controls under the pointer.
         let stage = studio.stage
         let transport = stage.listening || stage.message != nil || stage.chartProblem != nil
         return HStack(spacing: 12) {
@@ -213,7 +225,7 @@ struct StudioView: View {
                 StageStatus(studio: studio, colors: colors)
                     .foregroundStyle(colors.primaryText).layoutPriority(1)
             } else if let draft = studio.draft {
-                Text("\(draft.entries.count) songs · \(draft.cueCount) cues").monospacedDigit()
+                Text("\(draft.entries.count) songs · \(draft.cueCount) parts").monospacedDigit()
                 Text(studio.dirty ? "Unsaved changes" : studio.notice ?? draft.date ?? "")
                     .foregroundStyle(studio.dirty ? colors.accentInk : colors.secondaryText).lineLimit(1)
             }
@@ -319,7 +331,7 @@ private struct StudioOrder: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                StudioCaption("Running order", colors)
+                StudioCaption("Set order", colors)
                 Spacer(minLength: 0)
                 Button { studio.sheet = .newSong } label: { Label("Song", systemImage: "plus") }
                     .buttonStyle(MacButtonStyle(colors))
@@ -334,24 +346,27 @@ private struct StudioOrder: View {
                     let prompts = entry.tempo == nil || entry.soundingKey == nil
                     HStack(alignment: .top, spacing: 9) {
                         Text(String(format: "%02d", index + 1)).font(TEFonts.mono(12, weight: .semibold))
-                            .padding(.top, 1).foregroundStyle(active ? colors.accentText : colors.secondaryText)
+                            .padding(.top, 1).foregroundStyle(active ? colors.accentInk : colors.secondaryText)
                         VStack(alignment: .leading, spacing: 5) {
-                            Text(entry.title).panelFont(.system(size: 13, weight: .semibold)).lineLimit(2)
+                            Text(entry.title).panelFont(.system(size: 15, weight: .semibold)).lineLimit(2)
                                 .fixedSize(horizontal: false, vertical: true)
                             HStack(spacing: 7) {
                                 Text(entry.soundingKey?.name ?? "Key?")
                                 Text(entry.tempo.map { "\($0.formatted()) BPM" } ?? "BPM?")
-                                Text("\(count) \(count == 1 ? "cue" : "cues")")
+                                Text("\(count) \(count == 1 ? "part" : "parts")")
                             }.font(TEFonts.mono(11)).lineLimit(1)
-                                .foregroundStyle(active ? colors.accentText : (prompts ? colors.warning : colors.secondaryText))
+                                .foregroundStyle(prompts ? colors.warning : colors.secondaryText)
                         }
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 9).padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, minHeight: 51, alignment: .leading)
-                    .foregroundStyle(active ? colors.accentText : colors.primaryText)
-                    .background(active ? colors.accent : colors.sectionBackground,
+                    .frame(maxWidth: .infinity, minHeight: 62, alignment: .leading)
+                    .foregroundStyle(colors.primaryText)
+                    .background(active ? colors.controlBackground : colors.sectionBackground,
                                 in: .rect(cornerRadius: ThemeStyle.radius(7)))
+                    .overlay(alignment: .leading) {
+                        if active { Capsule().fill(colors.accentInk).frame(width: 3, height: 32) }
+                    }
                     .contentShape(Rectangle())
                     .help(entry.title)
                     .accessibilityIdentifier("studio.row.\(index)")
@@ -365,6 +380,20 @@ private struct StudioOrder: View {
             .scrollContentBackground(.hidden)
             .overlay {
                 if draft.entries.isEmpty { Text("No songs yet").foregroundStyle(colors.secondaryText) }
+            }
+            if studio.entry != nil {
+                Divider()
+                StudioUpNext(studio: studio, colors: colors)
+                Divider()
+                Button { studio.inspectGuitar() } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "guitars").font(.title3)
+                        Text(studio.isGuitar ? "Guitar + Bloom" : "Guitar setup").panelFont(.headline)
+                        Spacer()
+                        Image(systemName: "chevron.right").foregroundStyle(colors.secondaryText)
+                    }.padding(.horizontal, 16).frame(height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).accessibilityIdentifier("studio.guitar")
             }
             Divider()
             HStack(spacing: 2) {

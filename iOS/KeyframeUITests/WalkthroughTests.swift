@@ -113,6 +113,121 @@ final class WalkthroughTests: XCTestCase {
         XCTAssertTrue(app.buttons["performance.edit"].waitForExistence(timeout: 20))
     }
 
+    func testSwitchboardSharesSelectionAndDefersMixChangesUntilRecall() throws {
+        app.launchEnvironment["KEYFRAME_UI_APPEARANCE"] = "Dark"
+        try openPlayer("switchboard")
+        button("performance.edit").tap()
+        XCTAssertTrue(button("setup.board").isSelected)
+        XCTAssertTrue(button("preset.3").isSelected)
+        snap("setup-board")
+        try inspectAccessibility("Board")
+        button("setup.runSheet").tap()
+        XCTAssertTrue(button("setup.runSheet").isSelected)
+        XCTAssertTrue(button("preset.3").isSelected)
+        snap("setup-run")
+        try inspectAccessibility("Run sheet")
+        button("setup.grid").tap()
+        XCTAssertTrue(button("setup.grid").isSelected)
+        XCTAssertTrue(button("preset.3").isSelected)
+        snap("setup-grid")
+        try inspectAccessibility("Grid")
+        let cell = button("setup.cell.3.1")
+        let original = cell.value as? String
+        XCTAssertEqual(original, "82%")
+        cell.tap()
+        app.switches["mix.1.mute"].tap()
+        button("editor.cancel").tap()
+        XCTAssertEqual(cell.value as? String, original)
+        cell.tap()
+        app.switches["mix.1.mute"].tap()
+        button("editor.done").tap()
+        XCTAssertEqual(button("setup.cell.3.1").value as? String, "Off")
+        button("setup.board").tap()
+        XCTAssertFalse(button("preset.3").isSelected)
+        XCTAssertEqual(button("preset.3").value as? String, "Tap to apply")
+        button("edit.perform").tap()
+        XCTAssertEqual(button("channel.1.mute").value as? String, "Unmuted")
+        button("preset.3").tap()
+        XCTAssertEqual(button("channel.1.mute").value as? String, "Muted")
+        button("performance.edit").tap()
+        button("setup.grid").tap()
+        button("edit.perform").tap()
+        button("performance.edit").tap()
+        XCTAssertTrue(button("setup.grid").isSelected)
+    }
+
+    func testSwitchboardSavedFaderOnlyReachesTheStageOnApply() throws {
+        try openPlayer("switchboard")
+        let live = app.descendants(matching: .any)["channel.1.level"]
+        let original = try XCTUnwrap(live.value as? String)
+        XCTAssertEqual(original, "82%")
+        button("performance.edit").tap()
+        app.sliders["setup.level.1"].adjust(toNormalizedSliderPosition: 0.31)
+        let saved = try XCTUnwrap(button("setup.mix.1").value as? String)
+        XCTAssertNotEqual(saved, original)
+        XCTAssertEqual(button("preset.3").value as? String, "Tap to apply")
+        button("setup.grid").tap()
+        XCTAssertEqual(button("setup.cell.3.1").value as? String, saved)
+        button("edit.perform").tap()
+        XCTAssertEqual(live.value as? String, original)
+        button("performance.edit").tap()
+        button("setup.board").tap()
+        button("setup.recall").tap()
+        XCTAssertTrue(button("preset.3").isSelected)
+        button("edit.perform").tap()
+        XCTAssertEqual(live.value as? String, saved)
+    }
+
+    func testSwitchboardBrowsesSongsWithoutRecallingThem() throws {
+        try openPlayer("switchboard")
+        button("performance.edit").tap()
+        if app.buttons["setup.songs"].exists {
+            button("setup.songs").tap()
+            tap("All Things New")
+        } else {
+            button("setup.song.2").tap()
+        }
+        XCTAssertFalse(button("preset.5").isSelected)
+        button("setup.grid").tap()
+        button("setup.cell.6.1").tap()
+        button("editor.cancel").tap()
+        button("setup.board").tap()
+        XCTAssertFalse(button("preset.6").isSelected)
+        snap("setup-browse")
+        button("edit.perform").tap()
+        XCTAssertTrue(button("preset.3").isSelected)
+        button("performance.edit").tap()
+        button("setup.runSheet").tap()
+        button("preset.6").tap()
+        XCTAssertTrue(button("preset.6").isSelected)
+        button("setup.board").tap()
+        XCTAssertTrue(button("preset.6").isSelected)
+        button("edit.perform").tap()
+        XCTAssertTrue(button("preset.6").isSelected)
+    }
+
+    func testSwitchboardKeepsTheLastSongInView() throws {
+        try openPlayer("thousand")
+        button("performance.edit").tap()
+        for layout in ["board", "runSheet", "grid", "runSheet"] {
+            let tab = button("setup." + layout)
+            if !tab.isSelected { tab.tap() }
+            let selected = app.buttons["preset.1000"]
+            let visible = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                selected.exists && selected.isSelected && selected.isHittable
+            }, object: selected)
+            XCTAssertEqual(XCTWaiter.wait(for: [visible], timeout: 8), .completed, "Last part in \(layout)")
+        }
+        signal("preset")
+        let first = app.buttons["preset.1"]
+        let recalled = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            first.exists && first.isSelected && first.isHittable
+        }, object: first)
+        XCTAssertEqual(XCTWaiter.wait(for: [recalled], timeout: 8), .completed)
+        button("edit.perform").tap()
+        XCTAssertTrue(button("preset.1").isSelected)
+    }
+
     func testLiveControlsAndEditingAreSeparate() throws {
         landscape = true
         try openPlayer()
@@ -3657,5 +3772,41 @@ extension WalkthroughTests {
         button("editor.done").tap()
         button("edit.perform").tap()
         XCTAssertGreaterThan(try peak(), 0.01)
+    }
+}
+
+extension WalkthroughTests {
+    func testSwitchboardRestoresLayoutAndSavedMixAfterRelaunch() throws {
+        app.launchEnvironment["KEYFRAME_UI_LIBRARY"] = UUID().uuidString
+        try openPlayer("switchboard")
+        button("performance.edit").tap()
+        XCTAssertTrue(button("setup.board").isSelected)
+        button("setup.runSheet").tap()
+        button("preset.6").tap()
+        button("setup.grid").tap()
+        let cell = button("setup.cell.6.2")
+        XCTAssertEqual(cell.value as? String, "55%")
+        cell.tap()
+        app.switches["mix.2.mute"].tap()
+        button("editor.done").tap()
+        XCTAssertEqual(cell.value as? String, "Off")
+        button("preset.6").tap()
+        XCTAssertTrue(button("preset.6").isSelected)
+        button("edit.perform").tap()
+        XCTAssertEqual(button("channel.2.mute").value as? String, "Muted")
+        sendToBackground()
+        app.terminate()
+
+        // The second process has no test set to import. Read the saved document
+        // and the per-device layout preference from the previous launch.
+        try openPlayer("restore")
+        XCTAssertTrue(button("preset.6").isSelected)
+        XCTAssertEqual(button("channel.2.mute").value as? String, "Muted")
+        button("performance.edit").tap()
+        XCTAssertTrue(button("setup.grid").isSelected)
+        XCTAssertTrue(button("preset.6").isSelected)
+        XCTAssertEqual(button("setup.cell.6.2").value as? String, "Off")
+        button("setup.board").tap()
+        XCTAssertEqual(button("setup.mix.2").value as? String, "Off")
     }
 }

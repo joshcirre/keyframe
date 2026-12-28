@@ -387,32 +387,30 @@ struct PerformanceSongEditorView: View {
             get: {
                 song.channelStates.first { $0.channelId == channel.id }
             },
-            set: { newState in
-                if let newState = newState {
-                    if let index = song.channelStates.firstIndex(where: { $0.channelId == channel.id }) {
-                        song.channelStates[index] = newState
-                    } else {
-                        song.channelStates.append(newState)
-                    }
-                } else {
-                    song.channelStates.removeAll { $0.channelId == channel.id }
-                }
-            }
+            set: { song.setMixState($0, for: channel.id) }
         )
     }
 }
 
-private struct ChannelStateEditor: View {
+extension ChannelPresetState {
+    // A Mac import includes an empty state to let the dry guitar pass through.
+    var recallsSettings: Bool {
+        volume != nil || muted != nil || pan != nil || effectBypasses?.isEmpty == false
+    }
+}
+
+struct ChannelStateEditor: View {
     let channel: ChannelConfiguration
     let number: Int
     @Binding var state: ChannelPresetState?
-    @State private var expanded = false
+    @State var expanded = false
 
+    private var recallsSettings: Bool { state?.recallsSettings == true }
     private var volume: Float { state?.volume ?? channel.volume }
     private var muted: Bool { state?.muted ?? channel.isMuted }
     private var enabled: Binding<Bool> {
         Binding(
-            get: { state != nil },
+            get: { recallsSettings },
             set: { on in
                 state = on ? ChannelPresetState(
                     channelId: channel.id, volume: channel.volume, muted: channel.isMuted,
@@ -426,7 +424,7 @@ private struct ChannelStateEditor: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
-                if state == nil {
+                if !recallsSettings {
                     summary.accessibilityElement(children: .combine)
                 } else {
                     Button { expanded.toggle() } label: { summary }
@@ -440,7 +438,7 @@ private struct ChannelStateEditor: View {
                     .accessibilityIdentifier("mix.\(number).recall")
             }
 
-            if expanded && state != nil {
+            if expanded && recallsSettings {
                 Divider()
                 LabeledContent("Volume", value: "\(Int((volume * 100).rounded()))%")
                     .monospacedDigit()
@@ -467,7 +465,7 @@ private struct ChannelStateEditor: View {
                 .foregroundStyle(ThemeColors.setup.accentInk)
             VStack(alignment: .leading, spacing: 3) {
                 Text(channel.name).panelFont(.headline)
-                if state != nil {
+                if recallsSettings {
                     Text("\(Int((volume * 100).rounded()))%\(muted ? " · Muted" : "")")
                         .panelFont(.subheadline.monospacedDigit())
                         .foregroundStyle(muted ? ThemeColors.setup.error : ThemeColors.setup.detailText)
@@ -476,7 +474,7 @@ private struct ChannelStateEditor: View {
                 }
             }
             Spacer(minLength: 0)
-            if state != nil {
+            if recallsSettings {
                 Image(systemName: expanded ? "chevron.up" : "chevron.down")
                     .panelFont(.footnote.bold()).foregroundStyle(ThemeColors.setup.secondaryText)
             }

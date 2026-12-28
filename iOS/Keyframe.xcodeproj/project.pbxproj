@@ -15,6 +15,7 @@
 		3A27183E430ADD281E7392DB /* ScaleEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6020 /* ScaleEngine.swift */; };
 		499E264EE9A6CDCB1B7D6C70 /* PluginBrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6032 /* PluginBrowserView.swift */; };
 		4B17799A1D4A6258116E7701 /* PerformanceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6030 /* PerformanceView.swift */; };
+		C66F9F7454D649348A548070 /* PerformanceSetup.swift in Sources */ = {isa = PBXBuildFile; fileRef = 338ED33AE04D4169AC2D06A0 /* PerformanceSetup.swift */; };
 		0F59565DB1A24CE3B1DFBE99 /* BloomStageBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09CE8B780904672AE67050F /* BloomStageBar.swift */; };
 		4CB5ECE1B8EDA7FA3629298B /* BluetoothMIDIView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6035 /* BluetoothMIDIView.swift */; };
 		4FEFFB04BBB196B5D37EB43D /* AIPresetGeneratorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6072 /* AIPresetGeneratorView.swift */; };
@@ -38,6 +39,7 @@
 		0D23865FBA24E4AF6C273F31 /* EffectVariants.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F33 /* EffectVariants.swift */; };
 		0D23865FBA24E4AF6C273FA1 /* PluginLoadMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273FA3 /* PluginLoadMessage.swift */; };
 		0D23865FBA24E4AF6C273F91 /* ThemeParts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F93 /* ThemeParts.swift */; };
+		505B5BA5C1234C7B881D2258 /* Switchboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 185C3CC72BD7426695CEEADF /* Switchboard.swift */; };
 		0D23865FBA24E4AF6C273F71 /* ThemePicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F73 /* ThemePicker.swift */; };
 		0D23865FBA24E4AF6C273F61 /* ThemeLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F63 /* ThemeLibrary.swift */; };
 		0D23865FBA24E4AF6C273F51 /* InstrumentTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F53 /* InstrumentTheme.swift */; };
@@ -58,6 +60,7 @@
 		8A1B2C3D4E5F6025 /* Song.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6025 /* Song.swift */; };
 		8A1B2C3D4E5F6026 /* MIDIPreset.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6026 /* MIDIPreset.swift */; };
 		8A1B2C3D4E5F6030 /* PerformanceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6030 /* PerformanceView.swift */; };
+		8F62DF2CFABD4B128CF1F696 /* PerformanceSetup.swift in Sources */ = {isa = PBXBuildFile; fileRef = 338ED33AE04D4169AC2D06A0 /* PerformanceSetup.swift */; };
 		CD6A77EC5A8D4D04B890E825 /* BloomStageBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = F09CE8B780904672AE67050F /* BloomStageBar.swift */; };
 		8A1B2C3D4E5F6031 /* ChannelDetailView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6031 /* ChannelDetailView.swift */; };
 		8A1B2C3D4E5F6032 /* PluginBrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A1B2C3D4E5F6032 /* PluginBrowserView.swift */; };
@@ -69,6 +72,7 @@
 		0D23865FBA24E4AF6C273F32 /* EffectVariants.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F33 /* EffectVariants.swift */; };
 		0D23865FBA24E4AF6C273FA2 /* PluginLoadMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273FA3 /* PluginLoadMessage.swift */; };
 		0D23865FBA24E4AF6C273F92 /* ThemeParts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F93 /* ThemeParts.swift */; };
+		1F66A7AD6EC146DFABDEF793 /* Switchboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 185C3CC72BD7426695CEEADF /* Switchboard.swift */; };
 		0D23865FBA24E4AF6C273F72 /* ThemePicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F73 /* ThemePicker.swift */; };
 		0D23865FBA24E4AF6C273F62 /* ThemeLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F63 /* ThemeLibrary.swift */; };
 		0D23865FBA24E4AF6C273F52 /* InstrumentTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F53 /* InstrumentTheme.swift */; };
@@ -169,6 +173,7 @@
 		9A1B2C3D4E5F6025 /* Song.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Song.swift; sourceTree = "<group>"; };
 		9A1B2C3D4E5F6026 /* MIDIPreset.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MIDIPreset.swift; sourceTree = "<group>"; };
 		9A1B2C3D4E5F6030 /* PerformanceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerformanceView.swift; sourceTree = "<group>"; };
+		338ED33AE04D4169AC2D06A0 /* PerformanceSetup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PerformanceSetup.swift; sourceTree = "<group>"; };
 		F09CE8B780904672AE67050F /* BloomStageBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BloomStageBar.swift; sourceTree = "<group>"; };
 		9A1B2C3D4E5F6031 /* ChannelDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChannelDetailView.swift; sourceTree = "<group>"; };
 		9A1B2C3D4E5F6032 /* PluginBrowserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluginBrowserView.swift; sourceTree = "<group>"; };
@@ -180,6 +185,7 @@
 		0D23865FBA24E4AF6C273F33 /* EffectVariants.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = EffectVariants.swift; path = "../Shared/EffectVariants.swift"; sourceTree = SOURCE_ROOT; };
 		0D23865FBA24E4AF6C273FA3 /* PluginLoadMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PluginLoadMessage.swift; path = "../Shared/PluginLoadMessage.swift"; sourceTree = SOURCE_ROOT; };
 		0D23865FBA24E4AF6C273F93 /* ThemeParts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ThemeParts.swift; path = "../Shared/ThemeParts.swift"; sourceTree = SOURCE_ROOT; };
+		185C3CC72BD7426695CEEADF /* Switchboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Switchboard.swift; path = "../Shared/Switchboard.swift"; sourceTree = SOURCE_ROOT; };
 		0D23865FBA24E4AF6C273F73 /* ThemePicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ThemePicker.swift; path = "../Shared/ThemePicker.swift"; sourceTree = SOURCE_ROOT; };
 		0D23865FBA24E4AF6C273F63 /* ThemeLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ThemeLibrary.swift; path = "../Shared/ThemeLibrary.swift"; sourceTree = SOURCE_ROOT; };
 		0D23865FBA24E4AF6C273F53 /* InstrumentTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = InstrumentTheme.swift; path = "../Shared/InstrumentTheme.swift"; sourceTree = SOURCE_ROOT; };
@@ -317,6 +323,7 @@
 				9A1B2C3D4E5F6031 /* ChannelDetailView.swift */,
 				9A1B2C3D4E5F6036 /* ExternalMIDIMessageEditorView.swift */,
 				9A1B2C3D4E5F6030 /* PerformanceView.swift */,
+				338ED33AE04D4169AC2D06A0 /* PerformanceSetup.swift */,
 				F09CE8B780904672AE67050F /* BloomStageBar.swift */,
 				9A1B2C3D4E5F6034 /* PerformanceSettingsView.swift */,
 				9A1B2C3D4E5F6033 /* PerformanceSongEditorView.swift */,
@@ -361,6 +368,7 @@
 				0D23865FBA24E4AF6C273F33 /* EffectVariants.swift */,
 				0D23865FBA24E4AF6C273FA3 /* PluginLoadMessage.swift */,
 				0D23865FBA24E4AF6C273F93 /* ThemeParts.swift */,
+				185C3CC72BD7426695CEEADF /* Switchboard.swift */,
 				0D23865FBA24E4AF6C273F73 /* ThemePicker.swift */,
 				0D23865FBA24E4AF6C273F63 /* ThemeLibrary.swift */,
 				0D23865FBA24E4AF6C273F53 /* InstrumentTheme.swift */,
@@ -566,6 +574,7 @@
 				4B4655490000000000000006 /* Walkthrough.swift in Sources */,
 				4B4655490000000000000009 /* PerformanceDesign.swift in Sources */,
 				4B17799A1D4A6258116E7701 /* PerformanceView.swift in Sources */,
+				C66F9F7454D649348A548070 /* PerformanceSetup.swift in Sources */,
 				0F59565DB1A24CE3B1DFBE99 /* BloomStageBar.swift in Sources */,
 				393EFBEC99EED5CEBC582A4C /* ChannelDetailView.swift in Sources */,
 				499E264EE9A6CDCB1B7D6C70 /* PluginBrowserView.swift in Sources */,
@@ -577,6 +586,7 @@
 				0D23865FBA24E4AF6C273F31 /* EffectVariants.swift in Sources */,
 				0D23865FBA24E4AF6C273FA1 /* PluginLoadMessage.swift in Sources */,
 				0D23865FBA24E4AF6C273F91 /* ThemeParts.swift in Sources */,
+				505B5BA5C1234C7B881D2258 /* Switchboard.swift in Sources */,
 				0D23865FBA24E4AF6C273F71 /* ThemePicker.swift in Sources */,
 				0D23865FBA24E4AF6C273F61 /* ThemeLibrary.swift in Sources */,
 				0D23865FBA24E4AF6C273F51 /* InstrumentTheme.swift in Sources */,
@@ -635,6 +645,7 @@
 				4B4655490000000000000005 /* Walkthrough.swift in Sources */,
 				4B4655490000000000000008 /* PerformanceDesign.swift in Sources */,
 				8A1B2C3D4E5F6030 /* PerformanceView.swift in Sources */,
+				8F62DF2CFABD4B128CF1F696 /* PerformanceSetup.swift in Sources */,
 				CD6A77EC5A8D4D04B890E825 /* BloomStageBar.swift in Sources */,
 				8A1B2C3D4E5F6031 /* ChannelDetailView.swift in Sources */,
 				8A1B2C3D4E5F6032 /* PluginBrowserView.swift in Sources */,
@@ -646,6 +657,7 @@
 				0D23865FBA24E4AF6C273F32 /* EffectVariants.swift in Sources */,
 				0D23865FBA24E4AF6C273FA2 /* PluginLoadMessage.swift in Sources */,
 				0D23865FBA24E4AF6C273F92 /* ThemeParts.swift in Sources */,
+				1F66A7AD6EC146DFABDEF793 /* Switchboard.swift in Sources */,
 				0D23865FBA24E4AF6C273F72 /* ThemePicker.swift in Sources */,
 				0D23865FBA24E4AF6C273F62 /* ThemeLibrary.swift in Sources */,
 				0D23865FBA24E4AF6C273F52 /* InstrumentTheme.swift in Sources */,

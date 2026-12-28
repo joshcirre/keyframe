@@ -316,8 +316,17 @@ struct SetlistConverter {
             }
             preset.bloom = scene
         }
+        let occurrence = UUID()
+        let key = item.key ?? song.key
+        let flats = key?.name.contains(where: { "b♭".contains($0) }) == true || key?.name == "F"
+        func chart(_ section: SongSection?) -> PresetChart {
+            PresetChart(occurrence: occurrence, meter: song.timeSignature, bars: section?.bars,
+                        chords: section?.chords ?? [], originalRoot: song.key?.pitchClass,
+                        useFlats: flats, fade: section?.fadeSeconds)
+        }
         let sections = song.sections ?? []
         guard !sections.isEmpty else {
+            preset.chart = chart(nil)
             preset.channelStates = channelStates(for: song, channelIDs: channelIDs, levels: nil)
             return [preset]
         }
@@ -333,6 +342,7 @@ struct SetlistConverter {
                 transposeBaseNote: preset.transposeBaseNote,
                 bpm: preset.bpm
             )
+            copy.chart = chart(section)
             copy.bloom = preset.bloom
             copy.bloom?.fadeSeconds = section.fadeSeconds ?? 0
             copy.channelStates = channelStates(for: song, channelIDs: channelIDs, levels: levels)

@@ -42,6 +42,7 @@ final class StudioWorkspace {
     let stage: StudioStage
     var sheet: Sheet?
     var pane: Pane = .sounds
+    var inspectorVisible = false
     var bank: Bank = .voices
     var soundSearch = ""
     var soundKind: DeviceInventory.Kind? = .instrument
@@ -63,6 +64,17 @@ final class StudioWorkspace {
 
     var busy: Bool { pending != nil }
     var canEditSet: Bool { !busy && sheet == nil && !stage.presented }
+
+    func closeInspector() {
+        sounds.stop()
+        cancelReplacement()
+        inspectorVisible = false
+    }
+
+    func inspectGuitar() {
+        pane = .guitar
+        inspectorVisible = true
+    }
 
     func panic() {
         sounds.stop()
@@ -166,6 +178,7 @@ final class StudioWorkspace {
     func load(_ next: StudioDraft?, saved: Bool = false) {
         sounds.stop()
         stage.close()
+        inspectorVisible = false
         original = saved ? next : nil
         draft = next
         row = next?.entries.first?.id
@@ -416,6 +429,7 @@ final class StudioWorkspace {
     }
 
     func inspect(_ name: String) {
+        inspectorVisible = true
         replacement = nil
         layer = name
         pane = .layer
@@ -494,6 +508,7 @@ final class StudioWorkspace {
     }
 
     func browse(replacing name: String? = nil) {
+        inspectorVisible = true
         replacement = name
         pane = .sounds
     }

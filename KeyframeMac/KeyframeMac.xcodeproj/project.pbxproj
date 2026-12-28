@@ -18,6 +18,7 @@
 		0D23865FBA24E4AF6C273F31 /* EffectVariants.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F33 /* EffectVariants.swift */; };
 		0D23865FBA24E4AF6C273FA1 /* PluginLoadMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273FA3 /* PluginLoadMessage.swift */; };
 		0D23865FBA24E4AF6C273F91 /* ThemeParts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F93 /* ThemeParts.swift */; };
+		6137CC01D928455589F93699 /* Switchboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 824991CE64364D2E94BCF6F5 /* Switchboard.swift */; };
 		0D23865FBA24E4AF6C273F71 /* ThemePicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F73 /* ThemePicker.swift */; };
 		0D23865FBA24E4AF6C273F61 /* ThemeLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F63 /* ThemeLibrary.swift */; };
 		0D23865FBA24E4AF6C273F51 /* InstrumentTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F53 /* InstrumentTheme.swift */; };
@@ -52,6 +53,7 @@
 		C23E1F57215841E692D9E223 /* iPadSoundsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8791444F6B644104A348F4BB /* iPadSoundsView.swift */; };
 		DA60E9ED32114FC5ABD5633A /* StudioInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B4F1259882347C1A1BEDDA0 /* StudioInspector.swift */; };
 		83799E8358664540B2E1BE0C /* StudioSongView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 82246E5A980B4A9792988701 /* StudioSongView.swift */; };
+		C35E4C559D584D66B0013EB4 /* StudioArrangement.swift in Sources */ = {isa = PBXBuildFile; fileRef = C60A48BDC22A4C62AC6867F2 /* StudioArrangement.swift */; };
 		17473530A1B9496B94B3A485 /* StudioView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 191FD04CD8AE4209B74E7C8A /* StudioView.swift */; };
 		FB7F853AAE0F42F69F57D38E /* StudioDetails.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07FE461974D648039A7ECFBB /* StudioDetails.swift */; };
 		5763C2981AB144F58E9D702E /* StudioDelivery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D4164222B064858A18295B0 /* StudioDelivery.swift */; };
@@ -82,6 +84,7 @@
 		0D23865FBA24E4AF6C273F32 /* EffectVariants.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F33 /* EffectVariants.swift */; };
 		0D23865FBA24E4AF6C273FA2 /* PluginLoadMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273FA3 /* PluginLoadMessage.swift */; };
 		0D23865FBA24E4AF6C273F92 /* ThemeParts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F93 /* ThemeParts.swift */; };
+		C71EF09557BF453AB99DB51A /* Switchboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 824991CE64364D2E94BCF6F5 /* Switchboard.swift */; };
 		0D23865FBA24E4AF6C273F72 /* ThemePicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F73 /* ThemePicker.swift */; };
 		0D23865FBA24E4AF6C273F62 /* ThemeLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F63 /* ThemeLibrary.swift */; };
 		0D23865FBA24E4AF6C273F52 /* InstrumentTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D23865FBA24E4AF6C273F53 /* InstrumentTheme.swift */; };
@@ -105,6 +108,7 @@
 		F8E41314A00C4878A3C188A8 /* iPadSoundsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8791444F6B644104A348F4BB /* iPadSoundsView.swift */; };
 		9EF80C3798A8408DB99815C4 /* StudioInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B4F1259882347C1A1BEDDA0 /* StudioInspector.swift */; };
 		86F105467E0C4B12B5037345 /* StudioSongView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 82246E5A980B4A9792988701 /* StudioSongView.swift */; };
+		E4F243AC0B5D4613BDF4CA73 /* StudioArrangement.swift in Sources */ = {isa = PBXBuildFile; fileRef = C60A48BDC22A4C62AC6867F2 /* StudioArrangement.swift */; };
 		469EE43FAC95438394FFEB13 /* StudioView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 191FD04CD8AE4209B74E7C8A /* StudioView.swift */; };
 		D9892877E7B849FEA2EC63B8 /* StudioDetails.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07FE461974D648039A7ECFBB /* StudioDetails.swift */; };
 		15DC605276154F5E8C190474 /* StudioDelivery.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D4164222B064858A18295B0 /* StudioDelivery.swift */; };
@@ -155,6 +159,7 @@
 		0D23865FBA24E4AF6C273F33 /* EffectVariants.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = EffectVariants.swift; path = "../Shared/EffectVariants.swift"; sourceTree = SOURCE_ROOT; };
 		0D23865FBA24E4AF6C273FA3 /* PluginLoadMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PluginLoadMessage.swift; path = "../Shared/PluginLoadMessage.swift"; sourceTree = SOURCE_ROOT; };
 		0D23865FBA24E4AF6C273F93 /* ThemeParts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ThemeParts.swift; path = "../Shared/ThemeParts.swift"; sourceTree = SOURCE_ROOT; };
+		824991CE64364D2E94BCF6F5 /* Switchboard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = Switchboard.swift; path = "../Shared/Switchboard.swift"; sourceTree = SOURCE_ROOT; };
 		0D23865FBA24E4AF6C273F73 /* ThemePicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ThemePicker.swift; path = "../Shared/ThemePicker.swift"; sourceTree = SOURCE_ROOT; };
 		0D23865FBA24E4AF6C273F63 /* ThemeLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ThemeLibrary.swift; path = "../Shared/ThemeLibrary.swift"; sourceTree = SOURCE_ROOT; };
 		0D23865FBA24E4AF6C273F53 /* InstrumentTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = InstrumentTheme.swift; path = "../Shared/InstrumentTheme.swift"; sourceTree = SOURCE_ROOT; };
@@ -180,6 +185,7 @@
 		8791444F6B644104A348F4BB /* iPadSoundsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = iPadSoundsView.swift; sourceTree = "<group>"; };
 		8B4F1259882347C1A1BEDDA0 /* StudioInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioInspector.swift; sourceTree = "<group>"; };
 		82246E5A980B4A9792988701 /* StudioSongView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioSongView.swift; sourceTree = "<group>"; };
+		C60A48BDC22A4C62AC6867F2 /* StudioArrangement.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioArrangement.swift; sourceTree = "<group>"; };
 		191FD04CD8AE4209B74E7C8A /* StudioView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioView.swift; sourceTree = "<group>"; };
 		07FE461974D648039A7ECFBB /* StudioDetails.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioDetails.swift; sourceTree = "<group>"; };
 		1D4164222B064858A18295B0 /* StudioDelivery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StudioDelivery.swift; sourceTree = "<group>"; };
@@ -303,6 +309,7 @@
 				0D23865FBA24E4AF6C273F33 /* EffectVariants.swift */,
 				0D23865FBA24E4AF6C273FA3 /* PluginLoadMessage.swift */,
 				0D23865FBA24E4AF6C273F93 /* ThemeParts.swift */,
+				824991CE64364D2E94BCF6F5 /* Switchboard.swift */,
 				0D23865FBA24E4AF6C273F73 /* ThemePicker.swift */,
 				0D23865FBA24E4AF6C273F63 /* ThemeLibrary.swift */,
 				0D23865FBA24E4AF6C273F53 /* InstrumentTheme.swift */,
@@ -341,6 +348,7 @@
 				8791444F6B644104A348F4BB /* iPadSoundsView.swift */,
 				8B4F1259882347C1A1BEDDA0 /* StudioInspector.swift */,
 				82246E5A980B4A9792988701 /* StudioSongView.swift */,
+				C60A48BDC22A4C62AC6867F2 /* StudioArrangement.swift */,
 				191FD04CD8AE4209B74E7C8A /* StudioView.swift */,
 				07FE461974D648039A7ECFBB /* StudioDetails.swift */,
 				1D4164222B064858A18295B0 /* StudioDelivery.swift */,
@@ -502,6 +510,7 @@
 				0D23865FBA24E4AF6C273F31 /* EffectVariants.swift in Sources */,
 				0D23865FBA24E4AF6C273FA1 /* PluginLoadMessage.swift in Sources */,
 				0D23865FBA24E4AF6C273F91 /* ThemeParts.swift in Sources */,
+				6137CC01D928455589F93699 /* Switchboard.swift in Sources */,
 				0D23865FBA24E4AF6C273F71 /* ThemePicker.swift in Sources */,
 				0D23865FBA24E4AF6C273F61 /* ThemeLibrary.swift in Sources */,
 				0D23865FBA24E4AF6C273F51 /* InstrumentTheme.swift in Sources */,
@@ -523,6 +532,7 @@
 				C23E1F57215841E692D9E223 /* iPadSoundsView.swift in Sources */,
 				DA60E9ED32114FC5ABD5633A /* StudioInspector.swift in Sources */,
 				83799E8358664540B2E1BE0C /* StudioSongView.swift in Sources */,
+				C35E4C559D584D66B0013EB4 /* StudioArrangement.swift in Sources */,
 				17473530A1B9496B94B3A485 /* StudioView.swift in Sources */,
 				FB7F853AAE0F42F69F57D38E /* StudioDetails.swift in Sources */,
 				5763C2981AB144F58E9D702E /* StudioDelivery.swift in Sources */,
@@ -572,6 +582,7 @@
 				0D23865FBA24E4AF6C273F32 /* EffectVariants.swift in Sources */,
 				0D23865FBA24E4AF6C273FA2 /* PluginLoadMessage.swift in Sources */,
 				0D23865FBA24E4AF6C273F92 /* ThemeParts.swift in Sources */,
+				C71EF09557BF453AB99DB51A /* Switchboard.swift in Sources */,
 				0D23865FBA24E4AF6C273F72 /* ThemePicker.swift in Sources */,
 				0D23865FBA24E4AF6C273F62 /* ThemeLibrary.swift in Sources */,
 				0D23865FBA24E4AF6C273F52 /* InstrumentTheme.swift in Sources */,
@@ -593,6 +604,7 @@
 				F8E41314A00C4878A3C188A8 /* iPadSoundsView.swift in Sources */,
 				9EF80C3798A8408DB99815C4 /* StudioInspector.swift in Sources */,
 				86F105467E0C4B12B5037345 /* StudioSongView.swift in Sources */,
+				E4F243AC0B5D4613BDF4CA73 /* StudioArrangement.swift in Sources */,
 				469EE43FAC95438394FFEB13 /* StudioView.swift in Sources */,
 				D9892877E7B849FEA2EC63B8 /* StudioDetails.swift in Sources */,
 				15DC605276154F5E8C190474 /* StudioDelivery.swift in Sources */,

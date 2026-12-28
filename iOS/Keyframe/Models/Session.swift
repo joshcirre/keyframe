@@ -342,6 +342,22 @@ struct BloomScene: Codable, Equatable {
 
 // MARK: - Performance Song
 
+/// Optional display information from a Mac set. The occurrence belongs to the
+/// set position, so adjacent repeats of one song still get separate rows.
+struct PresetChart: Codable, Equatable {
+    let occurrence: UUID
+    let meter: String?
+    let bars: Int?
+    let chords: [KeyframeKit.Chord]
+    let originalRoot: Int?
+    let useFlats: Bool
+    let fade: Double?
+
+    func symbols(in root: Int) -> [String] {
+        chords.map { $0.shifted(by: root - (originalRoot ?? root), flats: useFlats) }
+    }
+}
+
 /// A song with scale settings and channel state presets
 struct PerformanceSong: Codable, Identifiable, Equatable {
     let id: UUID
@@ -360,6 +376,7 @@ struct PerformanceSong: Codable, Identifiable, Equatable {
     var bpm: Int?
     var channelStates: [ChannelPresetState]
     var bloom: BloomScene?
+    var chart: PresetChart?
     var order: Int  // For setlist ordering
 
     // MIDI trigger mapping (for selecting this song via MIDI)
@@ -478,7 +495,7 @@ extension PerformanceSong {
         case id, name, songName, rootNote, scaleType, filterMode
         case chordPadPerformanceMode, chordPadNoteCount, chordPadStrumIntervalMs, chordPadArpPattern, chordPadArpRate
         case transposeEnabled, transposeBaseNote
-        case bpm, channelStates, order, bloom
+        case bpm, channelStates, order, bloom, chart
         case triggerSourceName, triggerChannel, triggerNote
         case externalMIDIMessages
     }
@@ -501,6 +518,7 @@ extension PerformanceSong {
         transposeBaseNote = try container.decodeIfPresent(Int.self, forKey: .transposeBaseNote) ?? rootNote
         bpm = try container.decodeIfPresent(Int.self, forKey: .bpm)
         bloom = try container.decodeIfPresent(BloomScene.self, forKey: .bloom)
+        chart = try container.decodeIfPresent(PresetChart.self, forKey: .chart)
         channelStates = try container.decodeIfPresent([ChannelPresetState].self, forKey: .channelStates) ?? []
         order = try container.decodeIfPresent(Int.self, forKey: .order) ?? 0
         triggerSourceName = try container.decodeIfPresent(String.self, forKey: .triggerSourceName)
@@ -527,6 +545,7 @@ extension PerformanceSong {
         try container.encode(transposeBaseNote, forKey: .transposeBaseNote)
         try container.encodeIfPresent(bpm, forKey: .bpm)
         try container.encodeIfPresent(bloom, forKey: .bloom)
+        try container.encodeIfPresent(chart, forKey: .chart)
         try container.encode(channelStates, forKey: .channelStates)
         try container.encode(order, forKey: .order)
         try container.encodeIfPresent(triggerSourceName, forKey: .triggerSourceName)

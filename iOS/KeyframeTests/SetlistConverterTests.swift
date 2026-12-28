@@ -70,6 +70,78 @@ final class SetlistConverterTests: XCTestCase {
         XCTAssertNotEqual(session.id, template.id)
     }
 
+    func testSwitchboardKeepsChartsAndConsecutiveRepeatOccurrences() throws {
+        var part = section("Intro", nil)
+        part.chords = try [Chord("G"), Chord("D/F#")]
+        part.bars = 4
+        part.fadeSeconds = 1.5
+        var first = try song("One", sections: [part, section("Ending", nil)])
+        first.timeSignature = "3/4"
+        let repeatItem = SetlistItem(songID: first.id, key: try MusicalKey("A"))
+        let session = convert([first], items: [repeatItem, repeatItem]).session
+        let saved = try JSONDecoder().decode(Session.self, from: JSONEncoder().encode(session))
+        XCTAssertEqual(saved.songs, session.songs)
+        let chart = try XCTUnwrap(saved.songs[0].chart)
+        XCTAssertEqual(chart.meter, "3/4")
+        XCTAssertEqual(chart.bars, 4)
+        XCTAssertEqual(chart.fade, 1.5)
+        XCTAssertEqual(chart.symbols(in: saved.songs[0].rootNote), ["A", "E/G#"])
+        XCTAssertEqual(chart.occurrence, saved.songs[1].chart?.occurrence)
+        XCTAssertNotEqual(chart.occurrence, saved.songs[2].chart?.occurrence)
+        let index = SetupOrder(songs: saved.songs, focusedID: saved.songs[3].id, activeID: saved.activeSongId)
+        XCTAssertEqual(index.rows.map(\.indices), [0..<2, 2..<4])
+        XCTAssertEqual(index.focused, 3)
+        XCTAssertEqual(index.row, 1)
+        var variant = saved.songs[0]
+        variant.chart = nil
+        XCTAssertFalse(variant.needsRecall(after: saved.songs[0]))
+    }
+
+    func testSwitchboardSupportsOldSessionsAndUsesPedalOrder() throws {
+        let songs = [PerformanceSong(name: "Part A", songName: "Song"),
+                     PerformanceSong(name: "Part B", songName: "Song"),
+                     PerformanceSong(name: "Cue"), PerformanceSong(name: "End", songName: "Song")]
+        let data = try JSONEncoder().encode(songs)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("\"chart\""))
+        let saved = try JSONDecoder().decode([PerformanceSong].self, from: data)
+        XCTAssertTrue(saved.allSatisfy { $0.chart == nil })
+        let index = SetupOrder(songs: saved, focusedID: UUID(), activeID: saved[1].id)
+        XCTAssertEqual(index.rows.map(\.indices), [0..<2, 2..<3, 3..<4])
+        XCTAssertEqual(index.rows.map(\.title), ["Song", "Cue", "Song"])
+        XCTAssertEqual(index.focused, 1)
+        XCTAssertEqual(index.row, 0)
+        XCTAssertEqual(SetupOrder(songs: [], focusedID: UUID(), activeID: nil).rows, [])
+        XCTAssertNil(SetupOrder(songs: [], focusedID: nil, activeID: UUID()).focused)
+        XCTAssertEqual(SetupOrder(songs: saved, focusedID: nil, activeID: nil).focused, 0)
+    }
+
+    func testGridDistinguishesUnchangedSilentAndMutedChannels() throws {
+        let dry = ChannelPresetState(channelId: guitar.id)
+        var instrument = ChannelPresetState(channelId: keys.id, volume: 0.5, pan: 0.25, muted: false, effectBypasses: [true])
+        XCTAssertFalse(dry.recallsSettings)
+        XCTAssertTrue(instrument.recallsSettings)
+        XCTAssertTrue(ChannelPresetState(channelId: keys.id, pan: 0).recallsSettings)
+        XCTAssertTrue(ChannelPresetState(channelId: keys.id, muted: false).recallsSettings)
+        XCTAssertTrue(ChannelPresetState(channelId: keys.id, effectBypasses: [false]).recallsSettings)
+        var preset = PerformanceSong(name: "Verse", channelStates: [dry, instrument])
+        XCTAssertEqual(preset.mixValue(for: strings.id), .unchanged)
+        XCTAssertEqual(preset.mixValue(for: guitar.id), .unchanged)
+        XCTAssertEqual(preset.mixValue(for: keys.id), .level(0.5))
+        instrument.volume = 0
+        preset.setMixState(instrument, for: keys.id)
+        XCTAssertEqual(preset.mixValue(for: keys.id), .level(0))
+        instrument.muted = true
+        preset.setMixState(instrument, for: keys.id)
+        XCTAssertEqual(preset.mixValue(for: keys.id), .off)
+        XCTAssertEqual(preset.channelStates, [dry, instrument])
+        preset.setMixState(instrument, for: guitar.id)
+        XCTAssertEqual(preset.channelStates, [dry, instrument])
+        preset.setMixState(nil, for: keys.id)
+        XCTAssertEqual(preset.channelStates, [dry])
+        preset.setMixState(instrument, for: keys.id)
+        XCTAssertEqual(preset.channelStates, [dry, instrument])
+    }
+
     func testMissingSongIsReported() throws {
         let result = convert([try song()], items: [SetlistItem(songID: UUID())])
         XCTAssertEqual(result.session.songs, [])

@@ -39,6 +39,12 @@ public enum SoundCheck {
         return events
     }
 
+    // A cancelled preload can still be uninitializing its Audio Units when
+    // Listen starts the next offline graph. Core Audio can abort if those
+    // lifecycles overlap. Only protect the start and teardown of these
+    // short-lived graphs. Rendering and live audio never take this lock.
+    private static let offlineLifecycle = NSLock()
+
     /// Render a fresh instance and any local inserts at a fixed audition gain.
     /// Per-track normalization would erase the relative dynamics of the mix.
     public static func render(_ phrase: StudioPhrase, instrument: AVAudioUnit, effects: [AVAudioUnit] = []) throws -> Data {
@@ -67,19 +73,24 @@ public enum SoundCheck {
             }
         }
         defer {
-            graph.stop()
-            for unit in units.reversed() {
-                unit.auAudioUnit.musicalContextBlock = nil
-                unit.auAudioUnit.transportStateBlock = nil
-                graph.detach(unit)
+            offlineLifecycle.withLock {
+                graph.stop()
+                for unit in units.reversed() {
+                    unit.auAudioUnit.musicalContextBlock = nil
+                    unit.auAudioUnit.transportStateBlock = nil
+                    graph.detach(unit)
+                }
             }
         }
         for (i, unit) in units.enumerated() {
             let output = i + 1 < units.count ? units[i + 1] as AVAudioNode : graph.mainMixerNode
             graph.connect(unit, to: output, format: format)
         }
-        graph.prepare()
-        try graph.start()
+        try offlineLifecycle.withLock {
+            try Task.checkCancellation()
+            graph.prepare()
+            try graph.start()
+        }
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: block)!
         var pcm = [Int16](repeating: 0, count: 2 * phrase.frames)
         var frame = 0, event = 0
