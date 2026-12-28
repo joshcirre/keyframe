@@ -69,7 +69,7 @@ final class BloomOutput: @unchecked Sendable {
 
     /// Release exactly what the old route held, including a plugin that ignores CC123.
     @MainActor
-    func select(_ lanes: [BloomScene.Lane]) {
+    func select(_ lanes: [BloomScene.Lane], excluding disconnected: UUID? = nil) {
         for (index, port) in ports.enumerated() {
             let id = lanes.first { $0.slot == index + 1 }?.channelID
             let next = targets.firstIndex { $0.id == id } ?? -1
@@ -78,6 +78,9 @@ final class BloomOutput: @unchecked Sendable {
             if old >= 0 {
                 let low = port.low.exchange(0, ordering: .relaxed)
                 let high = port.high.exchange(0, ordering: .relaxed)
+                // The instrument process can disappear with notes held.
+                // Release the other destinations without calling the dead AU.
+                if targets[old].id == disconnected { continue }
                 for note: UInt8 in 0..<128 where (note < 64 ? low : high) & (1 << (note & 63)) != 0 {
                     send(old, 0x80, note, 0)
                 }
@@ -150,6 +153,22 @@ final class BloomRouter {
         setEnabled(false)
         source?.midiOutputEventBlock = nil
         discard()
+    }
+
+    /// Keep the current cue for Retry, but never ask a lost extension for
+    /// parameters, MIDI events or plug-in state during recovery.
+    func unitDisconnected(_ unit: AVAudioUnit, in channelID: UUID) {
+        if source === unit.auAudioUnit {
+            isEnabled = false
+            source = nil
+            parameters = [:]
+            output?.select([])
+            output = nil
+            targets = [:]
+        } else if targets[channelID] == ObjectIdentifier(unit) {
+            output?.select([], excluding: channelID)
+            setEnabled(false)
+        }
     }
 
     /// After a media services reset, even asking the old AU to stop is unsafe.

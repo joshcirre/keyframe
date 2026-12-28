@@ -42,8 +42,8 @@ struct PluginSlot: Identifiable {
     fileprivate(set) var isBypassed = false
     fileprivate(set) var audioUnit: AVAudioUnit?
 
-    /// Saved preset waiting to be applied once the plugin loads.
-    fileprivate var pendingState: Data?
+    /// Keep the last known preset for retry. An invalidated AU can no longer supply it.
+    fileprivate var savedState: Data?
     fileprivate(set) var patch: SoundPatch?
     /// The saved preset could not be read, so it must not be replaced by the live state.
     fileprivate(set) var keepsSavedState = false
@@ -60,7 +60,7 @@ struct PluginSlot: Identifiable {
         name = config.name
         componentDescription = config.audioComponentDescription
         isBypassed = config.isBypassed
-        pendingState = config.presetData
+        savedState = config.presetData
         patch = config.patch
     }
 
@@ -131,14 +131,22 @@ final class ChannelStrip: Identifiable {
         ([instrumentSlot].compactMap { $0 } + effectSlots).filter(\.keepsSavedState)
     }
 
-    /// Where live hardware input arrives for audio channels. AudioEngine connects the
-    /// hardware node to every channel's input mixer, so channels never touch it themselves.
+    /// AudioEngine connects the hardware to each strip in a single fan-out.
     @ObservationIgnored private(set) var inputMixer: AVAudioMixerNode?
+    @ObservationIgnored private var inputConverter: AVAudioUnitTimeEffect?
+    private(set) var inputJack: AudioInputJack?
+    private(set) var jackUnavailable = false {
+        didSet { updateInputGain() }
+    }
 
     /// Set by AudioEngine while live input would feed back. Kept apart from volume and mute,
     /// which belong to the performer and are saved.
     @ObservationIgnored var isInputSilenced = false {
-        didSet { inputMixer?.outputVolume = isInputSilenced ? 0 : 1 }
+        didSet { updateInputGain() }
+    }
+
+    private func updateInputGain() {
+        inputMixer?.outputVolume = isInputSilenced || jackUnavailable ? 0 : 1
     }
 
     @ObservationIgnored private let pluginLoader: PluginLoader
@@ -316,7 +324,8 @@ final class ChannelStrip: Identifiable {
         peakLevel = max(isMuted ? SignalMeter.floor : pending, peakLevel - 2.0)
     }
 
-    func resetMeter() {
+    func setMetering(_ enabled: Bool) {
+        meter.setObserving(enabled)
         _ = meter.takeDecibels()
         peakLevel = SignalMeter.floor
     }
@@ -326,6 +335,7 @@ final class ChannelStrip: Identifiable {
     /// Apply everything saved for this channel except its plugins.
     func apply(_ config: ChannelConfiguration) {
         applyRouting(config)
+        inputJack = config.inputJack
         volume = config.volume
         pan = config.pan
         isMuted = config.isMuted
@@ -410,7 +420,7 @@ final class ChannelStrip: Identifiable {
 
         switch result {
         case .success(let audioUnit):
-            let state = current.patch?.voice == nil ? deserializeAUState(current.pendingState) : nil
+            let state = current.patch?.voice == nil ? deserializeAUState(current.savedState) : nil
             if let patch = current.patch, patch.voice == nil, state == nil {
                 do { try PatchLoader.apply(patch, to: audioUnit.auAudioUnit) }
                 catch {
@@ -428,8 +438,7 @@ final class ChannelStrip: Identifiable {
             }
             updateSlot(id) {
                 $0.audioUnit = audioUnit
-                $0.keepsSavedState = current.pendingState != nil && state == nil
-                $0.pendingState = nil
+                $0.keepsSavedState = current.savedState != nil && state == nil
                 $0.status = .loaded
             }
             print("ChannelStrip \(index): Loaded '\(slot.name)'")
@@ -477,6 +486,23 @@ final class ChannelStrip: Identifiable {
         } else if let index = effectSlots.firstIndex(where: { $0.id == id }) {
             change(&effectSlots[index])
         }
+    }
+
+    /// A disconnected extension is already gone. Do not read its state or
+    /// clear its callbacks. Keep the slot, bypass and preset available to Retry.
+    func removeInvalidatedUnit(_ unit: AVAudioUnit) {
+        guard let slot = ([instrumentSlot].compactMap { $0 } + effectSlots)
+            .first(where: { $0.audioUnit === unit }) else { return }
+        updateSlot(slot.id) {
+            $0.audioUnit = nil
+            $0.status = .failed(.disconnected)
+            $0.keepsSavedState = false
+        }
+        effectParameterCache.removeAll()
+        if instrumentSlot?.id == slot.id { ccParamCache.removeAll() }
+        engine?.detach(unit)
+        if !hasCompleteAudioChain() { rebuildAudioChain() }
+        onChainRebuilt?()
     }
 
     /// Detach a slot's plugin from the graph.
@@ -560,8 +586,8 @@ final class ChannelStrip: Identifiable {
         if inputMixer == nil {
             let node = AVAudioMixerNode()
             engine.attach(node)
-            node.outputVolume = isInputSilenced ? 0 : 1
             inputMixer = node
+            updateInputGain()
         }
 
         midiSourceName = "__none__"
@@ -571,9 +597,63 @@ final class ChannelStrip: Identifiable {
         rebuildAudioChain()
     }
 
+    /// Only change the choice at soundcheck. The next graph start installs it.
+    func selectInputJack(_ jack: AudioInputJack?) {
+        inputJack = jack
+        jackUnavailable = false
+    }
+
+    /// Silence this strip immediately if the original interface disappears.
+    /// A replacement port can have the same format and a different microphone.
+    func checkInputPort(_ port: AudioRoutePort?) {
+        guard kind == .audioInput, let inputJack, !inputJack.isAvailable(on: port) else { return }
+        jackUnavailable = true
+    }
+
+    /// Called with rendering stopped. The standard converter copies a single
+    /// hardware jack to both sides before any insert, including Bloom.
+    func prepareInput(port: AudioRoutePort?, format: AVAudioFormat) -> AVAudioNode? {
+        guard let engine, let inputMixer else { return nil }
+        detachInputConverter()
+        guard let inputJack else {
+            jackUnavailable = false
+            return inputMixer
+        }
+        // Fail closed until we have verified the map. No fallback to the
+        // entire interface if the selected source or converter is missing.
+        jackUnavailable = true
+        guard inputJack.isAvailable(on: port), inputJack.number <= Int(format.channelCount),
+              let stereo = AVAudioFormat(standardFormatWithSampleRate: format.sampleRate, channels: 2)
+        else { return nil }
+        let description = AudioComponentDescription(componentType: kAudioUnitType_FormatConverter,
+            componentSubType: kAudioUnitSubType_AUConverter, componentManufacturer: kAudioUnitManufacturer_Apple,
+            componentFlags: 0, componentFlagsMask: 0)
+        let converter = AVAudioUnitTimeEffect(audioComponentDescription: description)
+        engine.attach(converter)
+        engine.connect(converter, to: inputMixer, format: stereo)
+        inputConverter = converter
+        return converter
+    }
+
+    /// Both bus formats must be set before the AU can validate a channel map.
+    func finishInputConnection() {
+        guard let inputConverter, let inputJack else { return }
+        let index = NSNumber(value: inputJack.number - 1)
+        let map = [index, index]
+        inputConverter.auAudioUnit.channelMap = map
+        jackUnavailable = inputConverter.auAudioUnit.channelMap != map
+    }
+
+    private func detachInputConverter() {
+        if let inputConverter { engine?.detach(inputConverter) }
+        inputConverter = nil
+    }
+
     /// Use an AUv3 instrument as this channel's audio source.
     func useInstrumentSource() {
         kind = .instrument
+        detachInputConverter()
+        jackUnavailable = false
         if let inputMixer {
             engine?.detach(inputMixer)
             self.inputMixer = nil
@@ -1111,8 +1191,9 @@ final class ChannelStrip: Identifiable {
             return
         }
         
-        instrument.auAudioUnit.requestViewController { viewController in
+        instrument.auAudioUnit.requestViewController { [weak self, weak instrument] viewController in
             DispatchQueue.main.async {
+                guard let instrument, self?.instrument === instrument else { return }
                 completion(viewController)
             }
         }
@@ -1125,8 +1206,9 @@ final class ChannelStrip: Identifiable {
             return
         }
         
-        effect.auAudioUnit.requestViewController { viewController in
+        effect.auAudioUnit.requestViewController { [weak self, weak effect] viewController in
             DispatchQueue.main.async {
+                guard let effect, self?.effects.contains(where: { $0 === effect }) == true else { return }
                 completion(viewController)
             }
         }
@@ -1220,6 +1302,7 @@ final class ChannelStrip: Identifiable {
         guard let slot = slot(id), let audioUnit = slot.audioUnit else { return }
         guard slot.patch?.voice == nil else { return }
         let data = slot.keepsSavedState ? nil : serializeAUState(audioUnit.auAudioUnit.fullState)
+        if let data, data != slot.savedState { updateSlot(id) { $0.savedState = data } }
 
         if config.instrument?.id == id {
             if let data { config.instrument?.presetData = data }
@@ -1235,8 +1318,11 @@ final class ChannelStrip: Identifiable {
     }
 
     /// The unreadable preset is safe elsewhere, so the current sound may be saved again.
-    func stopKeepingSavedState(ofSlot id: UUID) {
-        updateSlot(id) { $0.keepsSavedState = false }
+    func replaceSavedState(ofSlot id: UUID, with sound: Data) {
+        updateSlot(id) {
+            $0.keepsSavedState = false
+            $0.savedState = sound
+        }
     }
 
     // MARK: - Cleanup
@@ -1244,6 +1330,7 @@ final class ChannelStrip: Identifiable {
     /// Take this channel out of the graph for good. Loads still in flight are dropped.
     func cleanup() {
         guard let engine = engine else { return }
+        detachInputConverter()
 
         if meterTap {
             mixer.removeTap(onBus: 0)
@@ -1271,6 +1358,7 @@ final class ChannelStrip: Identifiable {
         instrumentSlot = nil
         instrumentInfo = nil
         inputMixer = nil
+        inputConverter = nil
         effectSlots.removeAll()
         effectInfos.removeAll()
         effectParameterCache.removeAll()

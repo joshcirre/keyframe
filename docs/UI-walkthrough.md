@@ -38,6 +38,28 @@ KEYFRAME_UI_THEME=tape ./iOS/Rehearse.command
 
 Add `--no-window` to launch the iPad sample without opening the Simulator window. Relaunching resets the sample show. It uses temporary files, simulated devices and an offline audio engine. No sound comes from the speakers. Keep real account keys and show files out of this practice app. To remove it, delete **Keyframe Rehearsal** in Xcode’s Devices and Simulators window. The other simulator libraries are separate.
 
+### Rehearse a guitar set on iPhone Duo
+
+Install the iPhone Duo runtime in Xcode. Build Bloom for an iPhone **simulator**, including its AUv3 extension. The rehearsal uses its own simulator named **Keyframe Duo Rehearsal**. To install Bloom there and open the sample, run this from the repository root.
+
+```bash
+KEYFRAME_BLOOM_SIM_APP="/absolute/path/to/Bloom.app" ./iOS/Rehearse.command duo-guitar
+```
+
+After the first install, run `./iOS/Rehearse.command duo-guitar`. Choose **Play**. This is a disposable 12-cue set with an acoustic input, pad, bass, pulse synth and steel. Leave Bloom off at first, choose **Chorus**, arm it, lock the mixer and use the simulator’s pose controls. Test the outer display in both orientations, book and tabletop positions, and the flat inner display. Check that the same cue stays selected, the mixer lock survives, and the level of the input stays at 74%. Try hiding the faders at each fold. **Panic** should turn Bloom off.
+
+The demo feeds a repeating G chord through the actual plug-in while the app is active. The meters respond, but the simulator neither opens the microphone nor plays through the speakers. Reopening the rehearsal app starts the guitar set over. Run the following checks with the KeyframeUITests scheme. The guitar tests require the installed Bloom AU. Use [the physical soundcheck](Guitar-and-sounds.md#soundcheck-with-iphone-duo) for timing, live monitoring and interface recovery.
+
+| Check | What to verify |
+| --- | --- |
+| `testAcousticSetupExplainsMissingBloomBeforeCreate` | When Bloom is unavailable, the reason and Check again appear before the key controls. Cancel leaves audio running. |
+| `testBuildAcousticRigWithoutMacAndReopenItDisarmed` | From a blank library, choose a key and tempo, cancel without changing audio, create the rig and relaunch. The cue and dry level return with accompaniment off. |
+| `testSaveAcousticSessionWithoutChangingTheOpenShow` | Save a separate acoustic session while playing another show. Check that the cue, output level and running engine stay unchanged. Stop audio, load the copy and verify that Bloom starts disarmed. |
+| `testBloomDisconnectClosesEditorAndKeepsTheLiveMix` | Simulate the Audio Unit invalidation notification with the editor open. Retry restores the insert, preserves the cue and waits for a deliberate arm. |
+| `testGuitarFootswitchesAndPanicKeepDryAudioLive` | A failed Bloom load, Retry, cue changes and both Panic controls leave the acoustic level alone. |
+| `testMonoJackOnlyChangesAtSoundcheckAndFeedsBothSides` | Selecting input 2 feeds both sides. Switching to a different interface with the same channel count silences the assigned channel. |
+| `testBufferCanOnlyBeAdjustedAtSoundcheck` | The short buffer preference can only change with audio stopped. |
+
 ### Try the Mac mixer
 
 Open [the Mac rehearsal](../KeyframeMac/Rehearse.command). It builds **Keyframe Rehearsal** with a separate identifier and a local sandbox. It leaves the normal Keyframe app and its recovery files alone. The sample loads four Apple samplers and a delay using manual rendering. The plugin list is fixed, and the app has no microphone or network entitlement. MIDI hardware and remote advertising stay off. The sample resets each time it launches. The File menu still works with files you select. Keep personal show files separate and use copies.
@@ -202,12 +224,14 @@ Repeat the **Keyframe** and **KeyframeMac** test commands with `-enableAddressSa
 
 ### An hour of offline audio
 
-This runs the four-sampler check with 3,600 preset changes. It renders exactly 172,800,000 stereo frames at 48 kHz. The render can run faster than the music. A physical rehearsal is still necessary to check sustained CPU load, heat, real audio buffers and the interface.
+Each of these two checks renders 172,800,000 stereo frames at 48 kHz. The four-sampler check makes 3,600 preset changes. The guitar check requires Bloom on the simulator. It uses a sustained test chord, six instrument channels, 600 section changes and a simulated interface swap. Check the test report for skipped cases. The render can run faster than playback. A physical rehearsal is still necessary to check sustained CPU load, heat, real audio buffers and the interface.
 
 ```bash
 xcodebuild -project iOS/Keyframe.xcodeproj -scheme Keyframe \
   -destination "platform=iOS Simulator,id=$SIM_ID" -parallel-testing-enabled NO \
   -only-testing:KeyframeTests/AudioRestoreTests/testHeldNotesAcrossAFullSetOfMixedRecalls \
+  -only-testing:KeyframeTests/AcousticTests/testBloomOnlyListensToTheSelectedJackAndSurvivesCueChanges \
+  -test-timeouts-enabled YES -default-test-execution-time-allowance 2400 \
   'OTHER_SWIFT_FLAGS=$(inherited) -DKEYFRAME_LONG_REHEARSAL' test
 ```
 

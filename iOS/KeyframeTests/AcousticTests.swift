@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 @testable import KeyframeKit
 import XCTest
@@ -48,7 +49,94 @@ extension AcousticTests {
           .init(id: SoundPatch.samplerID, name: "AUSampler", manufacturer: "Apple", kind: .instrument) ]
     }
 
-    private func show() throws -> Session {
+    func testAcousticCopiesAreIndependentAndRollBackOnWriteFailure() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SessionStore(directory: directory)
+        let cue = PerformanceSong(name: "Keep this cue", bpm: 111, triggerNote: 66)
+        let pickup = ChannelConfiguration(kind: .audioInput, name: "Mic", volume: 0.12)
+        store.loadSession(Session(name: "Acoustic", channels: [pickup], masterVolume: 0.5,
+                                  songs: [cue], activeSongId: cue.id))
+        store.flushPendingSave()
+        let original = store.currentSession
+        let rig = try store.makeAcousticSession(key: MusicalKey("Bb"), tempo: 92, plugins: instruments)
+        XCTAssertNotEqual(rig.id, original.id)
+        XCTAssertEqual(rig.name, "Acoustic (2)")
+        XCTAssertEqual(rig.masterVolume, 0.5)
+        XCTAssertEqual(rig.channels.first?.volume, 0.74)
+        XCTAssertFalse(rig.channels.contains { $0.id == pickup.id })
+        XCTAssertTrue(rig.songs.allSatisfy { $0.triggerNote == nil && $0.rootNote == 10 })
+        let blocked = directory.appending(path: "Sessions")
+        if FileManager.default.fileExists(atPath: blocked.path) { try FileManager.default.removeItem(at: blocked) }
+        try Data().write(to: blocked)
+        do {
+            try await store.importSession(rig)
+            XCTFail("Writing a named copy must fail when the destination is obstructed")
+        } catch {
+            XCTAssertTrue(store.savedSessions.isEmpty)
+            XCTAssertEqual(store.currentSession, original)
+        }
+        try FileManager.default.removeItem(at: blocked)
+        try await store.importSession(rig)
+        XCTAssertEqual(store.nextAcousticName, "Acoustic (3)")
+        let reopened = SessionStore(directory: directory)
+        XCTAssertEqual(reopened.savedSessions, [rig])
+        XCTAssertEqual(reopened.currentSession, original)
+        XCTAssertNil(reopened.recoveryMessage)
+    }
+
+    func testLocalAcousticSetupRequiresAnUntouchedSessionAndInstalledSounds() throws {
+        var blank = Session.defaultSession()
+        XCTAssertTrue(blank.isBlankForGuitar)
+        blank.masterVolume = 0.35
+        XCTAssertTrue(blank.isBlankForGuitar)
+        blank.songs[0].triggerNote = 64
+        XCTAssertFalse(blank.isBlankForGuitar)
+        blank = .defaultSession()
+        blank.songs[0].name = "Keep my cue"
+        XCTAssertFalse(blank.isBlankForGuitar)
+        blank = .defaultSession()
+        blank.channels = [ChannelConfiguration(kind: .audioInput)]
+        XCTAssertFalse(blank.isBlankForGuitar)
+        blank = .defaultSession()
+        blank.name = "Keep my session"
+        XCTAssertFalse(blank.isBlankForGuitar)
+
+        func build(_ plugins: [DeviceInventory.Plugin], tempo: Int = 102) throws -> Session {
+            try SetlistConverter.acousticSession(name: "Acoustic", titles: ["Acoustic"], key: MusicalKey("Dm"),
+                                                 tempo: tempo, master: 0.35, plugins: plugins)
+        }
+        XCTAssertThrowsError(try build(Array(instruments.dropFirst())))
+        XCTAssertThrowsError(try build(Array(instruments.dropLast())))
+        XCTAssertThrowsError(try build(instruments, tempo: 0))
+        let rig = try build(instruments)
+        XCTAssertFalse(rig.isBlankForGuitar)
+        XCTAssertEqual(rig.masterVolume, 0.35)
+        XCTAssertEqual(rig.channels.count, 5)
+        let input = try XCTUnwrap(rig.channels.first)
+        XCTAssertTrue(input.kind == .audioInput && !input.isMuted)
+        XCTAssertEqual(input.volume, 0.74)
+        XCTAssertEqual(input.effects.map(\.inventoryID), [GuitarSetup.bloomID])
+        XCTAssertEqual(rig.channels.dropFirst().compactMap(\.instrument?.patch?.voice), [.halo, .bass, .pulse, .steel])
+        XCTAssertEqual(rig.songs.map(\.name), ["Intro", "Verse", "Chorus", "Ending"])
+        XCTAssertEqual(rig.activeSong?.name, "Intro")
+        for (cue, parts) in zip(rig.songs, [[1], [1, 2], [1, 2, 3, 4], [1, 4]]) {
+            XCTAssertEqual(cue.rootNote, 2)
+            XCTAssertEqual(cue.scaleType, .minor)
+            XCTAssertEqual(cue.bpm, 102)
+            let scene = try XCTUnwrap(cue.bloom)
+            XCTAssertEqual(scene.inputID, input.id)
+            XCTAssertEqual(scene.lanes.first { $0.part == .synth }?.style, .eighths)
+            let live = Set(cue.channelStates.filter { $0.muted == false }.map(\.channelId))
+            XCTAssertEqual(scene.lanes.filter { live.contains($0.channelID) }.map(\.slot), parts)
+            let dry = try XCTUnwrap(cue.channelStates.first { $0.channelId == input.id })
+            XCTAssertNil(dry.volume)
+            XCTAssertNil(dry.muted)
+        }
+        XCTAssertEqual(try JSONDecoder().decode(Session.self, from: JSONEncoder().encode(rig)), rig)
+    }
+
+    private func show(jack: AudioInputJack? = nil) throws -> Session {
         let items: [(BloomPart, SoundPatch.Voice)] = [(.pad, .halo), (.strings, .strings), (.synth, .pulse),
                                                      (.steel, .steel), (.bass, .bass), (.pad, .felt)]
         let elements = items.enumerated().map { i, item in
@@ -61,7 +149,7 @@ extension AcousticTests {
         let two = LibrarySong(title: "Coda", key: try MusicalKey("D"), bpm: 75, elements: [elements[0]])
         let list = LibrarySetlist(name: "Test", guitar: GuitarSetup(channel: "Pickup", level: 0.74, dynamics: 45),
                                   items: [SetlistItem(songID: one.id), SetlistItem(songID: two.id)])
-        let original = Session(channels: [ChannelConfiguration(kind: .audioInput, name: "Pickup", isMuted: true)])
+        let original = Session(channels: [ChannelConfiguration(kind: .audioInput, name: "Pickup", isMuted: true, inputJack: jack)])
         let result = SetlistConverter.convert(list, songs: [one, two], template: original, plugins: instruments)
         XCTAssertEqual(result.problems, [])
         XCTAssertTrue(original.channels[0].effects.isEmpty)
@@ -123,22 +211,231 @@ extension AcousticTests {
     }
 
     /// Also runs on a clean simulator without a test-only plug-in bundled in the app.
-    func testInstalledBloomFromAudioToIndependentSamplerLayers() async throws {
-        let installed = DeviceInventory.Plugin.installed()
-        try XCTSkipUnless(installed.contains { $0.id == GuitarSetup.bloomID }, "Install the Bloom app on this test device.")
-        let s = try show()
+    func testRetryBloomKeepsTheLiveGuitarAndWaitsForAnExplicitArm() async throws {
+        try XCTSkipUnless(DeviceInventory.Plugin.installed().contains { $0.id == GuitarSetup.bloomID },
+                          "Install the Bloom app on this test device.")
+        let session = try show()
+        let graph = AVAudioEngine()
+        try graph.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 512)
+        let mono = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let input = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: 4096))
+        input.floatChannelData![0].update(repeating: 0.15, count: 4096)
+        XCTAssertTrue(graph.inputNode.setManualRenderingInputPCMFormat(mono) { frames in
+            input.frameLength = frames
+            return UnsafePointer(input.audioBufferList)
+        })
+        var firstInsert = true
+        let engine = AudioEngine(engine: graph, usesAudioSession: false) { description, complete in
+            if description.componentType == kAudioUnitType_Effect, firstInsert {
+                firstInsert = false
+                complete(nil, PluginLoadError.timedOut)
+            } else {
+                AVAudioUnit.instantiate(with: description, options: [], completionHandler: complete)
+            }
+        }
+        defer { engine.stop() }
+        await withCheckedContinuation { continuation in
+            engine.restorePlugins(from: session.channels) { continuation.resume() }
+        }
+        let cue = session.songs[1]
+        engine.recall(cue)
+        engine.start()
+        let guitar = try XCTUnwrap(engine.channelStrips.first)
+        let failed = try XCTUnwrap(guitar.failedSlots.first)
+        XCTAssertEqual(failed.id, cue.bloom?.effectID)
+        XCTAssertFalse(engine.canArmBloom)
+        XCTAssertNotNil(engine.bloom.issue)
+        guitar.volume = 0.53
+        let output = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512))
+        func dryLevel() throws -> Float {
+            for _ in 0..<24 { XCTAssertEqual(try graph.renderOffline(512, to: output), .success) }
+            return abs(output.floatChannelData![0][511])
+        }
+        let dry = try dryLevel()
+        XCTAssertGreaterThan(dry, 0.01)
+        await guitar.retryPlugin(id: failed.id)
+        XCTAssertTrue(guitar.failedSlots.isEmpty)
+        XCTAssertTrue(engine.channelStrips.first === guitar)
+        XCTAssertTrue(engine.isRunning)
+        XCTAssertEqual(guitar.volume, 0.53)
+        XCTAssertEqual(try dryLevel(), dry, accuracy: 0.001)
+        XCTAssertNil(engine.bloom.issue)
+        XCTAssertEqual(engine.bloom.scene?.effectID, failed.id)
+        XCTAssertTrue(engine.canArmBloom)
+        XCTAssertFalse(engine.bloom.isEnabled)
+        engine.bloom.setEnabled(true)
+        XCTAssertTrue(engine.bloom.isEnabled)
+        engine.bloom.panic()
+        XCTAssertFalse(engine.bloom.isEnabled)
+        XCTAssertEqual(try dryLevel(), dry, accuracy: 0.001)
+
+        // Simulate the extension disappearing after a successful load. The
+        // same slot can be retried without restarting the engine or the set.
+        engine.bloom.setEnabled(true)
+        let old = try XCTUnwrap(guitar.effects.first)
+        let lost = Notification.Name(kAudioComponentInstanceInvalidationNotification as String)
+        NotificationCenter.default.post(name: lost, object: old.auAudioUnit)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertTrue(engine.isRunning && graph.isRunning)
+        XCTAssertEqual(guitar.failedSlots.map(\.id), [failed.id])
+        XCTAssertFalse(engine.bloom.isEnabled)
+        XCTAssertFalse(engine.canArmBloom)
+        XCTAssertNil(engine.bloom.output)
+        XCTAssertEqual(try dryLevel(), dry, accuracy: 0.001)
+        await guitar.retryPlugin(id: failed.id)
+        XCTAssertTrue(guitar.failedSlots.isEmpty)
+        XCTAssertFalse(old === guitar.effects.first)
+        XCTAssertEqual(engine.bloom.scene?.effectID, failed.id)
+        XCTAssertTrue(engine.canArmBloom)
+        XCTAssertFalse(engine.bloom.isEnabled)
+        XCTAssertEqual(try dryLevel(), dry, accuracy: 0.001)
+
+        engine.bloom.setEnabled(true)
+        let layer = engine.channelStrips[1]
+        let instrument = try XCTUnwrap(layer.instrumentSlot)
+        NotificationCenter.default.post(name: lost, object: try XCTUnwrap(instrument.audioUnit?.auAudioUnit))
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertFalse(engine.bloom.isEnabled)
+        XCTAssertNotNil(engine.bloom.warning)
+        XCTAssertEqual(try dryLevel(), dry, accuracy: 0.001)
+        await layer.retryPlugin(id: instrument.id)
+        XCTAssertFalse(engine.bloom.isEnabled)
+        XCTAssertNil(engine.bloom.warning)
+        XCTAssertTrue(engine.canArmBloom)
+        XCTAssertTrue(engine.isRunning && graph.isRunning)
+    }
+
+    func testBloomOnlyListensToTheSelectedJackAndSurvivesCueChanges() async throws {
+        try XCTSkipUnless(DeviceInventory.Plugin.installed().contains { $0.id == GuitarSetup.bloomID },
+                          "Install the Bloom app on this test device.")
+        let jack = AudioInputJack(portID: "manual", number: 2)
+        let session = try show(jack: jack)
         let graph = AVAudioEngine()
         try graph.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 512)
         let input = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096))
-        // G triad, same chord repeated at decreasing sweep levels. No recorded audio.
-        let cycle = (0..<48000).map { frame -> Float in
-            let t = 2 * Double.pi * Double(frame) / 48000
-            var v = 0.0
-            for frequency in [196, 247, 294] {
-                for h in 1...4 { v += 0.038 / Double(h) * sin(t * Double(frequency * h)) }
+        let cycle = GuitarTestSignal.chord
+        var cursor = 0
+        var playingJack = 0
+        XCTAssertTrue(graph.inputNode.setManualRenderingInputPCMFormat(format) { count in
+            input.frameLength = count
+            let channels = input.floatChannelData!
+            channels[1 - playingJack].update(repeating: 0, count: Int(count))
+            var offset = 0
+            while offset < Int(count) {
+                let length = min(Int(count) - offset, cycle.count - cursor)
+                cycle.withUnsafeBufferPointer {
+                    channels[playingJack].advanced(by: offset).update(from: $0.baseAddress! + cursor, count: length)
+                }
+                offset += length
+                cursor = (cursor + length) % cycle.count
             }
-            return Float(v)
+            return UnsafePointer(input.audioBufferList)
+        })
+        let engine = AudioEngine(engine: graph, usesAudioSession: false)
+        defer { engine.stop() }
+        await withCheckedContinuation { continuation in
+            engine.restorePlugins(from: session.channels) { continuation.resume() }
         }
+        let pickup = try XCTUnwrap(engine.channelStrips.first)
+        XCTAssertEqual(pickup.inputJack, jack)
+        XCTAssertEqual(engine.channelStrips.count, 7)
+        XCTAssertTrue(engine.channelStrips.flatMap(\.failedSlots).isEmpty)
+        engine.recall(session.songs[1])
+        engine.start()
+        XCTAssertTrue(engine.canArmBloom)
+        let output = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512))
+        func render(_ blocks: Int) throws -> (left: Float, right: Float) {
+            var peaks: (Float, Float) = (0, 0)
+            for _ in 0..<blocks {
+                guard try graph.renderOffline(512, to: output) == .success, output.frameLength == 512 else {
+                    throw LibraryError("Incomplete guitar render.")
+                }
+                let data = output.floatChannelData!
+                var left: Float = 0, right: Float = 0
+                vDSP_maxmgv(data[0], 1, &left, 512)
+                vDSP_maxmgv(data[1], 1, &right, 512)
+                peaks = (max(peaks.0, left), max(peaks.1, right))
+            }
+            return peaks
+        }
+
+        // With all six layers armed, the other jack must neither pass through
+        // nor generate accompaniment. Move the very same signal to input 2.
+        engine.bloom.setEnabled(true)
+        try await Task.sleep(for: .milliseconds(200))
+        let isolated = try render(180)
+        XCTAssertLessThan(max(isolated.left, isolated.right), 0.0001)
+        XCTAssertTrue(engine.bloom.isEnabled)
+        engine.bloom.panic()
+        playingJack = 1
+        let dry = try render(40)
+        XCTAssertGreaterThan(dry.left, 0.01)
+        XCTAssertEqual(dry.right, dry.left, accuracy: 0.001)
+        pickup.isMuted = true
+        _ = try render(12)
+        engine.bloom.setEnabled(true)
+        try await Task.sleep(for: .milliseconds(200))
+        let onset = try render(128)
+        try await Task.sleep(for: .milliseconds(100))
+        let wet = try render(80)
+        XCTAssertGreaterThan(max(onset.left, wet.left), 0.001)
+        XCTAssertGreaterThan(max(onset.right, wet.right), 0.001)
+        pickup.isMuted = false
+
+        #if KEYFRAME_LONG_REHEARSAL
+        let changes = 600, seconds = 6
+        #else
+        let changes = 8, seconds = 1
+        #endif
+        let start = graph.manualRenderingSampleTime
+        var peak: Float = 0
+        for turn in 0..<changes {
+            engine.setMeterVisibility(levels: turn.isMultiple(of: 2), status: turn.isMultiple(of: 3))
+            engine.recall(session.songs[turn % 2])
+            let frames = 48_000 * seconds
+            let blocks = ((turn + 1) * frames / 512) - (turn * frames / 512)
+            let mix = try render(blocks)
+            peak = max(peak, mix.left, mix.right)
+            XCTAssertGreaterThan(min(mix.left, mix.right), 0.01)
+            XCTAssertTrue(engine.bloom.isEnabled)
+            XCTAssertEqual(pickup.inputJack, jack)
+            XCTAssertFalse(pickup.isMuted)
+            await Task.yield()
+        }
+        let frames = graph.manualRenderingSampleTime - start
+        XCTAssertEqual(frames, Int64(48_000 * changes * seconds))
+        XCTAssertLessThan(peak, 1)
+        print("Bloom rehearsal rendered \(frames) frames over \(changes) recalls, dry \(dry), wet \(wet), peak \(peak)")
+
+        // A two-channel fallback can have the same format and a different identity.
+        engine.updateInputPort(.init(id: "fallback", name: "Other mic", channelCount: 2))
+        engine.recall(session.songs[0])
+        XCTAssertEqual(engine.liveInputWarning, .jack)
+        XCTAssertFalse(engine.canArmBloom)
+        XCTAssertFalse(engine.bloom.isEnabled)
+        _ = try render(200)
+        let disconnected = try render(20)
+        XCTAssertLessThan(max(disconnected.left, disconnected.right), 0.0001)
+        engine.stop()
+        engine.start()
+        XCTAssertTrue(engine.canArmBloom)
+        XCTAssertFalse(engine.bloom.isEnabled)
+        let restored = try render(40)
+        XCTAssertEqual(restored.left, dry.left, accuracy: 0.001)
+        XCTAssertEqual(restored.right, dry.right, accuracy: 0.001)
+    }
+
+    /// Keep a G chord at the input even when listening to just one instrument.
+    /// Return a reader for the actual mixed output, independent of the stage meters.
+    private func playChord(through session: Session, cycle: [Float] = GuitarTestSignal.chord) async throws
+        -> (AudioEngine, (Int) throws -> Float) {
+        let graph = AVAudioEngine()
+        try graph.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 512)
+        let input = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4096))
         var cursor = 0
         XCTAssertTrue(graph.inputNode.setManualRenderingInputPCMFormat(format) { count in
             input.frameLength = count
@@ -152,26 +449,86 @@ extension AcousticTests {
         })
         let engine = AudioEngine(engine: graph, usesAudioSession: false)
         await withCheckedContinuation { continuation in
-            engine.restorePlugins(from: s.channels) { continuation.resume() }
+            engine.restorePlugins(from: session.channels) { continuation.resume() }
         }
-        defer { engine.stop() }
         XCTAssertTrue(engine.channelStrips.flatMap(\.failedSlots).isEmpty)
-        XCTAssertEqual(engine.channelStrips.map(\.name), s.channels.map(\.name))
-        engine.recall(s.songs[0])
+        XCTAssertEqual(engine.channelStrips.map(\.name), session.channels.map(\.name))
+        engine.recall(try XCTUnwrap(session.songs.first))
         XCTAssertNil(engine.bloom.issue)
-        let effect = try XCTUnwrap(engine.channelStrips[0].effects.first?.auAudioUnit)
-        let tree = try XCTUnwrap(effect.parameterTree)
+        let output = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512))
         engine.start()
         XCTAssertTrue(engine.isRunning)
-        let output = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512))
         func render(_ cycles: Int) throws -> Float {
             var peak: Float = 0
             for _ in 0..<cycles {
                 guard try graph.renderOffline(512, to: output) == .success else { throw LibraryError("Render failed.") }
-                for f in 0..<Int(output.frameLength) { peak = max(peak, abs(output.floatChannelData![0][f])) }
+                for channel in 0..<Int(output.format.channelCount) {
+                    var level: Float = 0
+                    vDSP_maxmgv(output.floatChannelData![channel], 1, &level, vDSP_Length(output.frameLength))
+                    peak = max(peak, level)
+                }
             }
             return peak
         }
+        return (engine, render)
+    }
+
+    func testLocalGuitarCuesSoundOnlyTheirIntendedParts() async throws {
+        let plugins = DeviceInventory.Plugin.guitarPlugins()
+        try XCTSkipUnless(plugins.contains { $0.id == GuitarSetup.bloomID }, "Install Bloom for the guitar soundcheck.")
+        let rig = try SetlistConverter.acousticSession(name: "Acoustic", titles: ["Acoustic"], key: MusicalKey("G"),
+                                                       tempo: GuitarTestSignal.rehearsalBPM, master: 1, plugins: plugins)
+        let (engine, render) = try await playChord(through: rig, cycle: GuitarTestSignal.strums)
+        defer { engine.stop() }
+        let pickup = try XCTUnwrap(engine.channelStrips.first)
+        let layers = Array(engine.channelStrips.dropFirst())
+        XCTAssertEqual(layers.count, 4)
+        let dry = try render(180)
+        XCTAssertGreaterThan(dry, 0.01)
+        pickup.isMuted = true
+        _ = try render(12)
+        XCTAssertLessThan(try render(24), 0.0001)
+        engine.bloom.setEnabled(true)
+        try await Task.sleep(for: .milliseconds(200))
+        _ = try render(120)
+        try await Task.sleep(for: .milliseconds(100))
+
+        let expected = [[1], [1, 2], [1, 2, 3, 4], [1, 4]]
+        XCTAssertEqual(rig.songs.count, expected.count)
+        for (cue, audible) in zip(rig.songs, expected) {
+            var peaks: [Float] = []
+            for (index, solo) in layers.enumerated() {
+                // Recall reinstates the mix. Leave the part under test exactly
+                // as the cue sets it, and silence every other possible source.
+                engine.recall(cue)
+                XCTAssertTrue(pickup.isMuted)
+                for other in layers where other !== solo { other.isMuted = true }
+                _ = try render(12)
+                let peak = try render(180)
+                peaks.append(peak)
+                let part = "\(cue.name) – \(solo.name)"
+                if audible.contains(index + 1) {
+                    XCTAssertGreaterThan(peak, 0.001, part)
+                } else {
+                    XCTAssertLessThan(peak, 0.0001, part)
+                }
+            }
+            print("Acoustic soundcheck \(cue.name) peaks for pad, bass, pulse and steel: \(peaks)")
+        }
+        engine.bloom.panic()
+        pickup.isMuted = false
+        _ = try render(160)
+        XCTAssertEqual(try render(180), dry, accuracy: 0.002)
+    }
+
+    func testInstalledBloomFromAudioToIndependentSamplerLayers() async throws {
+        let installed = DeviceInventory.Plugin.installed()
+        try XCTSkipUnless(installed.contains { $0.id == GuitarSetup.bloomID }, "Install the Bloom app on this test device.")
+        let s = try show()
+        let (engine, render) = try await playChord(through: s)
+        defer { engine.stop() }
+        let effect = try XCTUnwrap(engine.channelStrips[0].effects.first?.auAudioUnit)
+        let tree = try XCTUnwrap(effect.parameterTree)
         let dry = try render(32)
         XCTAssertGreaterThan(dry, 0.01)
         XCTAssertFalse(engine.bloom.isEnabled)
@@ -218,6 +575,23 @@ extension AcousticTests {
         XCTAssertEqual(toggle.value, 0)
         engine.silenceInputIfNeeded(inputs: [.usbAudio], outputs: [.usbAudio])
         XCTAssertTrue(engine.canArmBloom)
+        XCTAssertFalse(engine.bloom.isEnabled)
+        let port = try XCTUnwrap(engine.currentInput)
+        engine.bloom.setEnabled(true)
+        engine.updateInputPort(nil)
+        XCTAssertTrue(engine.isRunning)
+        XCTAssertFalse(engine.canArmBloom)
+        XCTAssertFalse(engine.bloom.isEnabled)
+        XCTAssertEqual(engine.liveInputWarning, .unavailable)
+        XCTAssertEqual(toggle.value, 0)
+        engine.updateInputPort(port)
+        XCTAssertTrue(engine.canArmBloom)
+        XCTAssertFalse(engine.bloom.isEnabled)
+        engine.bloom.setEnabled(true)
+        engine.updateInputPort(.init(id: "substitute", name: "New input", channelCount: port.channelCount))
+        XCTAssertFalse(engine.bloom.isEnabled)
+        XCTAssertEqual(toggle.value, 0)
+        engine.updateInputPort(port)
         XCTAssertFalse(engine.bloom.isEnabled)
         engine.bloom.setEnabled(true)
         engine.inputPermissionChanged(.denied)

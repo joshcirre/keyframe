@@ -1,6 +1,8 @@
 import XCTest
 import Network
 import CoreMIDI
+import AVFAudio
+import AudioToolbox
 import notify
 
 @MainActor
@@ -29,6 +31,21 @@ final class WalkthroughTests: XCTestCase {
         app.launchEnvironment["KEYFRAME_UI_SIGNAL"] = signalID
         app.launch()
         #endif
+    }
+
+    private func sendToBackground(file: StaticString = #filePath, line: UInt = #line) {
+        XCUIDevice.shared.press(.home)
+        if app.wait(for: .runningBackground, timeout: 4) || app.state == .runningBackgroundSuspended { return }
+        #if targetEnvironment(simulator)
+        // Home can target the inactive display on a folded simulator.
+        // A suspended Settings process can be reclaimed between a state
+        // query and activate(). Launch it fresh to force a real transition.
+        if app.state == .runningForeground {
+            XCUIApplication(bundleIdentifier: "com.apple.Preferences").launch()
+        }
+        #endif
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 8) || app.state == .runningBackgroundSuspended,
+                      "Keyframe did not enter the background (state \(app.state.rawValue))", file: file, line: line)
     }
 
     private func snap(_ name: String) {
@@ -365,6 +382,8 @@ final class WalkthroughTests: XCTestCase {
         XCTAssertTrue(name.waitForExistence(timeout: 3))
         focusField(name)
         name.typeText(" layer\n")
+        // Wait for the sheet to settle before XCTest computes the slider's track.
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
         let level = app.sliders["channel.volume"]
         level.adjust(toNormalizedSliderPosition: 0.3)
         let chosen = try XCTUnwrap(Int((level.value as? String ?? "").prefix { $0.isNumber }))
@@ -1041,8 +1060,7 @@ final class WalkthroughTests: XCTestCase {
 
         // Rehearse the same show without any further connection or package.
         // This launch reads the files created by the importer above.
-        XCUIDevice.shared.press(.home)
-        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 4) || app.state == .runningBackgroundSuspended)
+        sendToBackground()
         app.terminate()
         app.launchEnvironment.removeValue(forKey: "KEYFRAME_UI_PACKAGE")
         app.launchEnvironment["KEYFRAME_UI_PROBE"] = "keyboard"
@@ -1100,8 +1118,7 @@ final class WalkthroughTests: XCTestCase {
         let header = current.label
         XCTAssertTrue(header.contains("Verse 1") && header.contains("Free"), header)
 
-        XCUIDevice.shared.press(.home)
-        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 4) || app.state == .runningBackgroundSuspended)
+        sendToBackground()
         app.activate()
         XCTAssertEqual(current.label, header)
         XCTAssertFalse(app.buttons["channel.1.mute"].exists)
@@ -1500,8 +1517,7 @@ final class WalkthroughTests: XCTestCase {
         XCTAssertTrue(button("preset.2").isSelected)
         XCTAssertEqual(level.value as? String, savedLevel)
         XCTAssertEqual(mute.value as? String, "Muted")
-        XCUIDevice.shared.press(.home)
-        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5) || app.state == .runningBackgroundSuspended)
+        sendToBackground()
         app.terminate()
         try start("restore")
         let home = button("home.appearance")
@@ -2144,8 +2160,7 @@ final class WalkthroughTests: XCTestCase {
         let level = app.descendants(matching: .any)["channel.1.level"]
         let saved = try XCTUnwrap(level.value as? String)
 
-        XCUIDevice.shared.press(.home)
-        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 4) || app.state == .runningBackgroundSuspended)
+        sendToBackground()
         app.terminate()
         try openPlayer("restore")
         XCTAssertTrue(button("preset.2").isSelected)
@@ -2327,9 +2342,20 @@ final class WalkthroughTests: XCTestCase {
             Int((level.value as? String ?? "").prefix(while: { $0.isNumber }))
         }
         XCTAssertEqual(volume(), 82)
-        let original = split.frame.midX
-        drag(split, dx: -90, dy: 0)
-        XCTAssertLessThan(split.frame.midX, original - 50)
+        // The Duo's outer window can stay upright when XCTest rotates the
+        // device. Exercise the divider that is actually on screen.
+        let stacked = split.frame.width > split.frame.height
+        if stacked {
+            let original = split.frame.midY
+            drag(split, dx: 0, dy: -45)
+            XCTAssertLessThan(split.frame.midY, original - 25)
+            drag(split, dx: 0, dy: 45)
+            XCTAssertEqual(split.frame.midY, original, accuracy: 8)
+        } else {
+            let original = split.frame.midX
+            drag(split, dx: -90, dy: 0)
+            XCTAssertLessThan(split.frame.midX, original - 50)
+        }
         XCTAssertEqual(volume(), 82)
         drag(level, dx: 0, dy: level.frame.height * 0.2)
         let lowered = try XCTUnwrap(volume())
@@ -2373,19 +2399,19 @@ final class WalkthroughTests: XCTestCase {
         let first = all["channel.1.level"]
         let last = app.buttons["channel.12.mute"]
         XCTAssertTrue(first.isHittable)
-        let split = all["performance.split"]
         let window = app.windows.firstMatch
         let start = window.coordinate(withNormalizedOffset: .zero)
+        // Use the mixer bounds for both a side-by-side and a stacked bank.
+        let viewport = app.scrollViews.containing(.button, identifier: "channel.1.mute").firstMatch.frame
         // UIKit sometimes treats a hittability query for an offscreen button as
         // a test failure. Check the viewport first.
         func visible() -> Bool {
             let frame = last.frame
-            return !frame.isEmpty && frame.minX > split.frame.maxX && frame.maxX <= window.frame.maxX
+            return !frame.isEmpty && frame.minX >= viewport.minX && frame.maxX <= viewport.maxX
         }
         // A partial strip invites a bad touch beside the divider. Check
         // the actual controls at both edges of the scrolling bank.
         func checkVisibleStrips(file: StaticString = #filePath, line: UInt = #line) {
-            let viewport = app.scrollViews.containing(.button, identifier: "channel.1.mute").firstMatch.frame
             let leading = viewport.minX
             let trailing = viewport.maxX
             var count = 0
@@ -2401,9 +2427,9 @@ final class WalkthroughTests: XCTestCase {
         XCTAssertFalse(visible())
         checkVisibleStrips()
         let y = first.frame.midY
-        let startX = min(window.frame.maxX - 60, split.frame.maxX + 265)
+        let startX = min(viewport.maxX - 26, viewport.minX + 257)
         let from = start.withOffset(CGVector(dx: startX, dy: y))
-        let to = start.withOffset(CGVector(dx: split.frame.maxX + 12, dy: y + 3))
+        let to = start.withOffset(CGVector(dx: viewport.minX + 4, dy: y + 3))
         for _ in 0..<10 {
             if visible() { break }
             from.press(forDuration: 0.04, thenDragTo: to, withVelocity: .fast, thenHoldForDuration: 0)
@@ -2455,7 +2481,10 @@ final class WalkthroughTests: XCTestCase {
         XCTAssertTrue(first.waitForExistence(timeout: 4))
         XCTAssertEqual(first.label, "Move Intro in Open Skies")
         if !second.isHittable { first.swipeUp(velocity: .slow) }
-        first.press(forDuration: 0.8, thenDragTo: second)
+        // Give UIKit time to lift the drag preview and enter the next pad.
+        // On a narrow phone a quick drag can end during the lift animation.
+        first.press(forDuration: 1.1, thenDragTo: second, withVelocity: .slow, thenHoldForDuration: 0.6)
+        XCTAssertTrue(second.wait(for: \.label, toEqual: "Move Intro in Open Skies", timeout: 5))
         snap("reordering")
         button("edit.reorder").tap()
         XCTAssertTrue(button("preset.2").isSelected)
@@ -2524,8 +2553,9 @@ final class WalkthroughTests: XCTestCase {
                 let control = button("performance." + name)
                 let frame = control.frame
                 XCTAssertTrue(control.isHittable && window.contains(frame), "\(name) \(frame) exceeds \(window)")
-                XCTAssertGreaterThanOrEqual(frame.width, 44, name)
-                XCTAssertGreaterThanOrEqual(frame.height, 44, name)
+                // Converting a window frame after rotation can report 44 as 43.999999999999986.
+                XCTAssertGreaterThanOrEqual(frame.width, 44 - 0.000_001, name)
+                XCTAssertGreaterThanOrEqual(frame.height, 44 - 0.000_001, name)
                 XCTAssertFalse(seen.contains { $0.intersects(frame.insetBy(dx: 0.5, dy: 0.5)) }, name)
                 seen.append(frame)
             }
@@ -2788,11 +2818,17 @@ final class WalkthroughTests: XCTestCase {
         try openPlayer("large")
         snap("large")
         let last = app.buttons["preset.72"]
-        let point = app.coordinate(withNormalizedOffset: CGVector(dx: 0.28, dy: 0.78))
-        for _ in 0..<16 {
+        // On the outer display the mixer can sit below the cues even when
+        // XCTest requests landscape. Stay inside the actual cue bank.
+        let bank = app.scrollViews.containing(.button, identifier: "preset.3").firstMatch
+        XCTAssertTrue(bank.waitForExistence(timeout: 5))
+        let frame = bank.frame
+        let origin = app.coordinate(withNormalizedOffset: .zero)
+        let start = origin.withOffset(CGVector(dx: frame.midX, dy: frame.maxY - 18))
+        let end = origin.withOffset(CGVector(dx: frame.midX, dy: frame.minY + 18))
+        for _ in 0..<36 {
             if last.exists && last.isHittable { break }
-            point.press(forDuration: 0.01, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.28, dy: 0.24)),
-                        withVelocity: .fast, thenHoldForDuration: 0)
+            start.press(forDuration: 0.01, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
         }
         button("preset.72").tap()
         XCTAssertTrue(last.isSelected)
@@ -2906,8 +2942,7 @@ extension WalkthroughTests {
         button("performance.panic").tap()
         XCTAssertFalse(button("channel.1.mute").isEnabled)
         button("performance.lock").tap()
-        XCUIDevice.shared.press(.home)
-        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 4) || app.state == .runningBackgroundSuspended)
+        sendToBackground()
         app.terminate()
 
         openApp(cold: true)
@@ -2943,8 +2978,7 @@ extension WalkthroughTests {
         XCTAssertTrue(notice.waitForExistence(timeout: 5))
         XCTAssertEqual(level.value as? String, saved)
         snap("shipping-denied")
-        XCUIDevice.shared.press(.home)
-        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 4) || app.state == .runningBackgroundSuspended)
+        sendToBackground()
         app.terminate()
         app.launch()
         button("home.play").tap()
@@ -2973,8 +3007,7 @@ extension WalkthroughTests {
         button("editor.done").tap()
         button("edit.perform").tap()
         XCTAssertEqual(level.value as? String, saved)
-        XCUIDevice.shared.press(.home)
-        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 4) || app.state == .runningBackgroundSuspended)
+        sendToBackground()
         app.terminate()
         app.launch()
         XCTAssertEqual(button("home.appearance").value as? String, "Ice, Light")
@@ -3137,8 +3170,7 @@ extension WalkthroughTests {
         expect(activity, "label == %@", "0 MIDI inputs")
         XCTAssertEqual(MIDIGetNumberOfSources(), initialSources)
         XCTAssertEqual(MIDIGetNumberOfDestinations(), initialDestinations)
-        XCUIDevice.shared.press(.home)
-        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 4) || app.state == .runningBackgroundSuspended)
+        sendToBackground()
         app.terminate()
         app.launch()
         button("home.play").tap()
@@ -3316,5 +3348,314 @@ extension WalkthroughTests {
         button("editor.done").tap()
         XCTAssertTrue(button("sync.sounds").isHittable)
         XCTAssertFalse(app.buttons["performance.edit"].exists)
+    }
+}
+
+extension WalkthroughTests {
+    private func requireBloom() throws {
+        func code(_ text: String) -> OSType { text.utf8.reduce(0) { ($0 << 8) | UInt32($1) } }
+        let bloom = AudioComponentDescription(componentType: kAudioUnitType_Effect, componentSubType: code("blm1"),
+                                              componentManufacturer: code("Blom"), componentFlags: 0, componentFlagsMask: 0)
+        try XCTSkipIf(AVAudioUnitComponentManager.shared().components(matching: bloom).isEmpty,
+                      "Install Bloom on the simulator to test the live guitar rig.")
+        app.launchEnvironment["KEYFRAME_UI_PROBE"] = "guitar"
+    }
+
+    func testAcousticSetupExplainsMissingBloomBeforeCreate() throws {
+        app.launchEnvironment["KEYFRAME_UI_MISSING_BLOOM"] = "1"
+        try openPlayer("empty")
+        button("performance.edit").tap()
+        button("edit.acoustic").tap()
+        let retry = button("acoustic.retry")
+        XCTAssertTrue(retry.isHittable)
+        XCTAssertTrue(app.staticTexts["acoustic.error"].label.contains("Bloom"))
+        XCTAssertFalse(button("editor.done").isEnabled)
+        snap("AcousticMissing")
+        retry.tap()
+        XCTAssertTrue(button("acoustic.retry").isHittable)
+        XCTAssertFalse(button("editor.done").isEnabled)
+        button("editor.cancel").tap()
+        XCTAssertTrue(button("edit.acoustic").isEnabled)
+        XCTAssertEqual(button("edit.power").label, "Stop audio")
+    }
+
+    func testSaveAcousticSessionWithoutChangingTheOpenShow() throws {
+        try requireBloom()
+        app.launchEnvironment["KEYFRAME_UI_LIBRARY"] = UUID().uuidString
+        try openPlayer("probe")
+        let dry = try peak()
+        XCTAssertGreaterThan(dry, 0.01)
+        button("performance.edit").tap()
+        XCTAssertFalse(app.buttons["edit.acoustic"].exists)
+        button("edit.settings").tap()
+        settings("Session")
+        button("session.acoustic").tap()
+        let save = app.buttons.matching(NSPredicate(format: "identifier == 'editor.done' AND label == 'Save'")).firstMatch
+        XCTAssertTrue(save.wait(for: \.isEnabled, toEqual: true, timeout: 24))
+        button("acoustic.key.D").tap()
+        snap("SaveAcoustic")
+        save.tap()
+        XCTAssertTrue(app.staticTexts["session.acousticSaved"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Sound check"].exists)
+        snap("SeparateAcoustic")
+        button("editor.done").tap()
+        XCTAssertEqual(button("edit.power").label, "Stop audio")
+        button("edit.perform").tap()
+        XCTAssertTrue(button("preset.1").isSelected)
+        XCTAssertEqual(try peak(), dry, accuracy: 0.002)
+        XCTAssertFalse(app.buttons["bloom.arm"].exists)
+        button("performance.edit").tap()
+        button("edit.power").tap()
+        button("edit.settings").tap()
+        settings("Session")
+        button("session.load").tap()
+        button("session.load.Acoustic").tap()
+        XCTAssertTrue(app.buttons["edit.channel.1"].waitForExistence(timeout: 60))
+        XCTAssertEqual(button("edit.power").label, "Start audio")
+        button("audio.resume").tap()
+        button("edit.perform").tap()
+        XCTAssertEqual(button("bloom.arm").value as? String, "Off, guitar only")
+        XCTAssertTrue(button("preset.1").label.contains("D Major"))
+        XCTAssertGreaterThan(try peak(), 0.01)
+    }
+
+    func testBuildAcousticRigWithoutMacAndReopenItDisarmed() throws {
+        try requireBloom()
+        app.launchEnvironment["KEYFRAME_UI_LIBRARY"] = UUID().uuidString
+        try openPlayer("empty")
+        button("performance.edit").tap()
+        button("edit.acoustic").tap()
+        let create = button("editor.done")
+        XCTAssertTrue(create.wait(for: \.isEnabled, toEqual: true, timeout: 30))
+        XCTAssertTrue(button("acoustic.key.G").isSelected)
+        button("acoustic.key.D").tap()
+        button("acoustic.scale.Minor").tap()
+        button("acoustic.bpm.up").tap()
+        XCTAssertTrue(button("acoustic.key.D").isSelected)
+        XCTAssertTrue(button("acoustic.scale.Minor").isSelected)
+        snap("AcousticSetup")
+        button("editor.cancel").tap()
+        XCTAssertEqual(button("edit.power").label, "Stop audio")
+        button("edit.acoustic").tap()
+        XCTAssertTrue(create.wait(for: \.isEnabled, toEqual: true, timeout: 30))
+        button("acoustic.key.D").tap()
+        button("acoustic.scale.Minor").tap()
+        button("acoustic.bpm.up").tap()
+        create.tap()
+        XCTAssertTrue(app.buttons["edit.channel.1"].waitForExistence(timeout: 60))
+        XCTAssertTrue(app.buttons["edit.channel.1"].isHittable)
+        XCTAssertFalse(app.buttons["edit.acoustic"].exists)
+        XCTAssertEqual(button("edit.power").label, "Start audio")
+        snap("AcousticReady")
+        button("audio.resume").tap()
+        button("edit.perform").tap()
+        let arm = button("bloom.arm")
+        XCTAssertTrue(arm.isEnabled)
+        XCTAssertEqual(arm.value as? String, "Off, guitar only")
+        let level = app.descendants(matching: .any)["channel.1.level"]
+        XCTAssertEqual(level.value as? String, "74%")
+        let dry = try peak()
+        XCTAssertGreaterThan(dry, 0.01)
+        let chorus = button("preset.3")
+        chorus.tap()
+        XCTAssertTrue(chorus.isSelected)
+        XCTAssertTrue(chorus.label.contains("D Minor"), chorus.label)
+        XCTAssertTrue(chorus.label.contains("87"), chorus.label)
+        XCTAssertEqual(level.value as? String, "74%")
+        arm.tap()
+        expect(arm, "value == %@", "On")
+        snap("AcousticPlaying")
+        sendToBackground()
+        app.terminate()
+        try openPlayer("restore")
+        XCTAssertTrue(chorus.isSelected)
+        XCTAssertEqual(arm.value as? String, "Off, guitar only")
+        XCTAssertEqual(try peak(), dry, accuracy: 0.002)
+        snap("AcousticRestored")
+    }
+
+    func testBloomDisconnectClosesEditorAndKeepsTheLiveMix() throws {
+        try requireBloom()
+        try start("duo-guitar")
+        button("home.play").tap()
+        XCTAssertTrue(app.buttons["bloom.arm"].waitForExistence(timeout: 60))
+        button("bloom.next").tap()
+        let cue = app.buttons["preset.2"]
+        XCTAssertTrue(cue.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        let dry = try peak()
+        XCTAssertGreaterThan(dry, 0.01)
+        let arm = button("bloom.arm")
+        arm.tap()
+        expect(arm, "value == %@", "On")
+        button("channel.1.edit").tap()
+        let editor = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'effect.editor.'")).firstMatch
+        XCTAssertTrue(editor.waitForExistence(timeout: 8))
+        if !editor.isHittable { app.swipeUp() }
+        editor.tap()
+        let done = app.buttons.matching(NSPredicate(format: "identifier == 'editor.done' AND label == 'Done'")).firstMatch
+        XCTAssertTrue(done.waitForExistence(timeout: 20))
+        snap("BloomEditorLive")
+        if ProcessInfo.processInfo.environment["KEYFRAME_UI_EXPECT_BLOOM_EXIT"] == "1" {
+            // An external simulator rehearsal can end the extension process here.
+            print("Keyframe is ready for the Bloom extension to exit.")
+        } else {
+            signal("bloom-disconnected")
+        }
+        XCTAssertTrue(done.waitForNonExistence(timeout: 45))
+        XCTAssertTrue(app.buttons["plugin.retry"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["plugin.retry"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        snap("BloomDisconnected")
+        button("editor.done").tap()
+        XCTAssertTrue(cue.isSelected)
+        XCTAssertEqual(try peak(), dry, accuracy: 0.002)
+        let retry = button("bloom.retry")
+        XCTAssertTrue(retry.isHittable)
+        snap("BloomStageRecovery")
+        retry.tap()
+        XCTAssertTrue(arm.waitForExistence(timeout: 40))
+        XCTAssertEqual(arm.value as? String, "Off, guitar only")
+        XCTAssertEqual(try peak(), dry, accuracy: 0.002)
+        XCTAssertTrue(cue.isSelected)
+        arm.tap()
+        expect(arm, "value == %@", "On")
+        button("performance.panic").tap()
+        XCTAssertEqual(try peak(), dry, accuracy: 0.002)
+        snap("BloomResumed")
+    }
+
+    /// A real Bloom AU, four independent sampler strips, and a simulated MIDI foot controller.
+    func testGuitarFootswitchesAndPanicKeepDryAudioLive() throws {
+        try requireBloom()
+        app.launchEnvironment["KEYFRAME_UI_RETRY_BLOOM"] = "1"
+        try start("duo-guitar")
+        button("home.play").tap()
+        XCTAssertTrue(app.buttons["performance.edit"].waitForExistence(timeout: 60))
+        XCTAssertTrue(button("bloom.retry").isEnabled)
+        let level = app.descendants(matching: .any)["channel.1.level"]
+        let initial = try XCTUnwrap(level.value as? String)
+        let dry = try peak()
+        XCTAssertGreaterThan(dry, 0.01)
+        button("performance.mixer").tap()
+        XCTAssertFalse(level.exists)
+        snap("GuitarRetryWithoutMixer")
+        button("bloom.retry").tap()
+        let arm = app.buttons["bloom.arm"]
+        XCTAssertTrue(arm.waitForExistence(timeout: 40))
+        XCTAssertTrue(arm.isEnabled)
+        XCTAssertEqual(arm.value as? String, "Off, guitar only")
+        XCTAssertEqual(try peak(), dry, accuracy: 0.002)
+        button("performance.mixer").tap()
+        XCTAssertEqual(level.value as? String, initial)
+        button("performance.lock").tap()
+        XCTAssertEqual(level.value as? String, initial + ", locked")
+        XCTAssertFalse(app.buttons["channel.1.mute"].isEnabled)
+        button("bloom.next").tap()
+        XCTAssertTrue(app.buttons["preset.2"].wait(for: \.isSelected, toEqual: true, timeout: 6))
+        signal("next")
+        XCTAssertTrue(app.buttons["preset.3"].wait(for: \.isSelected, toEqual: true, timeout: 6))
+        let cue = app.buttons["preset.3"]
+        let actionable = app.buttons["performance.panic"]
+        for orientation: UIDeviceOrientation in [.landscapeLeft, .portrait] {
+            XCUIDevice.shared.orientation = orientation
+            XCTAssertTrue(cue.wait(for: \.isHittable, toEqual: true, timeout: 8))
+            XCTAssertTrue(cue.isSelected)
+            XCTAssertTrue(actionable.isHittable)
+            XCTAssertTrue(arm.isHittable)
+            XCTAssertGreaterThanOrEqual(arm.frame.height, 44)
+            XCTAssertEqual(level.value as? String, initial + ", locked")
+        }
+        signal("bloom")
+        expect(arm, "value == %@", "On")
+        XCTAssertGreaterThan(try peak(), 0.01)
+        button("performance.mixer").tap()
+        XCTAssertFalse(level.exists)
+        signal("previous")
+        XCTAssertTrue(app.buttons["preset.2"].wait(for: \.isSelected, toEqual: true, timeout: 6))
+        XCTAssertEqual(arm.value as? String, "On")
+        XCTAssertGreaterThan(try peak(), 0.01)
+        signal("panic")
+        expect(arm, "value == %@", "Off, guitar only")
+        button("performance.mixer").tap()
+        XCTAssertEqual(level.value as? String, initial + ", locked")
+        XCTAssertFalse(app.buttons["channel.1.mute"].isEnabled)
+        XCTAssertEqual(try peak(), dry, accuracy: 0.002)
+        arm.tap()
+        expect(arm, "value == %@", "On")
+        button("performance.panic").tap()
+        expect(arm, "value == %@", "Off, guitar only")
+        XCTAssertEqual(try peak(), dry, accuracy: 0.002)
+        snap("GuitarOnlyAfterPanic")
+    }
+
+    func testMonoJackOnlyChangesAtSoundcheckAndFeedsBothSides() throws {
+        app.launchEnvironment["KEYFRAME_UI_PROBE"] = "stereo"
+        try openPlayer("probe")
+        func peaks() throws -> [Float] {
+            let measure = button("probe.render")
+            measure.tap()
+            let value = try XCTUnwrap(measure.value as? String)
+            let pair = value.split(separator: ",").compactMap { Float($0) }
+            return try XCTUnwrap(pair.count == 2 ? pair : nil, "Expected two peaks, got \(value)")
+        }
+        let stereo = try peaks()
+        XCTAssertGreaterThan(stereo[0], 0.1)
+        XCTAssertEqual(stereo[1], stereo[0] / 4, accuracy: 0.002)
+        button("channel.1.edit").tap()
+        let jack = button("picker.Input jack")
+        XCTAssertFalse(jack.isEnabled)
+        XCTAssertEqual(jack.value as? String, "Full input")
+        button("editor.done").tap()
+        button("performance.edit").tap()
+        button("edit.power").tap()
+        button("edit.channel.1").tap()
+        XCTAssertTrue(button("picker.Input jack").isEnabled)
+        button("picker.Input jack").tap()
+        snap("JackSelection")
+        button("option.Input 2 · Mono").tap()
+        XCTAssertEqual(button("picker.Input jack").value as? String, "Input 2 · Mono")
+        snap("MonoInput")
+        button("editor.done").tap()
+        button("audio.resume").tap()
+        button("edit.perform").tap()
+        for value in try peaks() { XCTAssertEqual(value, stereo[1], accuracy: 0.002) }
+        signal("fallback-mic")
+        let warning = app.descendants(matching: .any)["audio.jack"]
+        XCTAssertTrue(warning.waitForExistence(timeout: 5))
+        for value in try peaks() { XCTAssertLessThan(value, 0.0001) }
+        XCTAssertEqual(button("channel.1.mute").value as? String, "Unmuted")
+        snap("JackOffline")
+        button("performance.edit").tap()
+        button("edit.power").tap()
+        button("audio.resume").tap()
+        button("edit.perform").tap()
+        XCTAssertTrue(warning.waitForNonExistence(timeout: 5))
+        for value in try peaks() { XCTAssertEqual(value, stereo[1], accuracy: 0.002) }
+    }
+
+    func testBufferCanOnlyBeAdjustedAtSoundcheck() throws {
+        try openSettings("probe")
+        settings("Audio")
+        let control = app.switches["audio.shortBuffer"]
+        XCTAssertTrue(control.waitForExistence(timeout: 5))
+        XCTAssertFalse(control.isEnabled)
+        XCTAssertEqual(control.value as? String, "0")
+        button("editor.done").tap()
+        button("edit.power").tap()
+        button("edit.settings").tap()
+        settings("Audio")
+        XCTAssertTrue(control.isEnabled)
+        if !control.isHittable { app.swipeUp() }
+        control.tap()
+        XCTAssertEqual(control.value as? String, "1")
+        snap("ShortBuffer")
+        button("editor.done").tap()
+        button("audio.resume").tap()
+        button("edit.settings").tap()
+        settings("Audio")
+        XCTAssertFalse(control.isEnabled)
+        XCTAssertEqual(control.value as? String, "1")
+        button("editor.done").tap()
+        button("edit.perform").tap()
+        XCTAssertGreaterThan(try peak(), 0.01)
     }
 }

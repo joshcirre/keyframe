@@ -72,7 +72,8 @@ final class SetlistReceiverTests: XCTestCase {
             .init(id: GuitarSetup.bloomID, name: "Bloom", manufacturer: "Bloom", kind: .effect),
             .init(id: SoundPatch.samplerID, name: "AUSampler", manufacturer: "Apple", kind: .instrument)
         ]
-        store.currentSession.channels = [ChannelConfiguration(kind: .audioInput, name: "Pickup", isMuted: true)]
+        let jack = AudioInputJack(portID: "stage-interface", number: 2)
+        store.currentSession.channels = [ChannelConfiguration(kind: .audioInput, name: "Pickup", isMuted: true, inputJack: jack)]
         let active = store.currentSession
         try await receiver.receive(sent, over: .cloud) { units }
         XCTAssertEqual(store.currentSession, active)
@@ -80,6 +81,7 @@ final class SetlistReceiverTests: XCTestCase {
         XCTAssertEqual(session.songs.count, 2)
         XCTAssertEqual(session.channels.first?.effects.map(\.inventoryID), [GuitarSetup.bloomID])
         XCTAssertEqual(session.channels.first?.volume, 0.81)
+        XCTAssertEqual(session.channels.first?.inputJack, jack)
         // Bloom assigns the pad and bass to their preferred lanes even with two layers.
         XCTAssertEqual(session.channels.dropFirst().compactMap(\.bloomSlot), [1, 5])
         XCTAssertTrue(session.songs.allSatisfy { $0.channelStates[0].volume == nil && $0.channelStates[0].muted == nil })
@@ -235,8 +237,8 @@ final class SetlistReceiverTests: XCTestCase {
         var found = await problems([plugin])
         XCTAssertEqual(found, [])
 
-        // Removed from the iPad
-        await assertProblem("not on this iPad", [])
+        // Removed from the receiving device
+        await assertProblem("not on this device", [])
         let imported = store.savedSessions[0]
         store.savedSessions[0].channels[1].midiSourceName = "__none__"
         await assertProblem("gets no notes", [plugin])

@@ -133,6 +133,18 @@ enum ChannelKind: String, Codable, CaseIterable, Equatable {
     }
 }
 
+/// A physical input is one-based, like the number printed on the interface.
+/// Keep its identity so an unplug can't turn a different mic into the guitar.
+struct AudioInputJack: Codable, Hashable {
+    let portID: String
+    let number: Int
+
+    func isAvailable(on port: AudioRoutePort?) -> Bool {
+        guard let port else { return false }
+        return !portID.isEmpty && portID == port.id && number > 0 && number <= port.channelCount
+    }
+}
+
 /// Configuration for a single channel in the session
 struct ChannelConfiguration: Identifiable, Equatable {
     let id: UUID
@@ -156,6 +168,8 @@ struct ChannelConfiguration: Identifiable, Equatable {
     /// Preferred hardware input for audio channels. nil = current/default session input.
     var audioInputPortUID: String?
     var audioInputDisplayName: String?
+    /// nil preserves the original full input, including stereo sources.
+    var inputJack: AudioInputJack?
 
     /// Preferred output pair for this channel. 0 = main output pair.
     var audioOutputPairIndex: Int
@@ -186,6 +200,7 @@ struct ChannelConfiguration: Identifiable, Equatable {
         octaveTranspose: Int = 0,
         audioInputPortUID: String? = nil,
         audioInputDisplayName: String? = nil,
+        inputJack: AudioInputJack? = nil,
         audioOutputPairIndex: Int = 0,
         controlSourceName: String? = nil,
         controlChannel: Int? = nil,
@@ -209,6 +224,7 @@ struct ChannelConfiguration: Identifiable, Equatable {
         self.octaveTranspose = octaveTranspose
         self.audioInputPortUID = audioInputPortUID
         self.audioInputDisplayName = audioInputDisplayName
+        self.inputJack = inputJack
         self.audioOutputPairIndex = audioOutputPairIndex
         self.controlSourceName = controlSourceName
         self.controlChannel = controlChannel
@@ -225,7 +241,7 @@ extension ChannelConfiguration: Codable {
         case id, kind, name, instrument, effects, volume, pan, isMuted
         case midiChannel, midiSourceName, scaleFilterEnabled, bloomSlot
         case isChordPadTarget, isSingleNoteTarget, octaveTranspose
-        case audioInputPortUID, audioInputDisplayName, audioOutputPairIndex
+        case audioInputPortUID, audioInputDisplayName, inputJack, audioOutputPairIndex
         case controlSourceName, controlChannel, controlCC, controlNote
         case ccParameterMappings
     }
@@ -251,6 +267,7 @@ extension ChannelConfiguration: Codable {
         octaveTranspose = try container.decodeIfPresent(Int.self, forKey: .octaveTranspose) ?? 0
         audioInputPortUID = try container.decodeIfPresent(String.self, forKey: .audioInputPortUID)
         audioInputDisplayName = try container.decodeIfPresent(String.self, forKey: .audioInputDisplayName)
+        inputJack = try container.decodeIfPresent(AudioInputJack.self, forKey: .inputJack)
         audioOutputPairIndex = try container.decodeIfPresent(Int.self, forKey: .audioOutputPairIndex) ?? 0
         controlSourceName = try container.decodeIfPresent(String.self, forKey: .controlSourceName)
         controlChannel = try container.decodeIfPresent(Int.self, forKey: .controlChannel)
@@ -522,6 +539,14 @@ extension PerformanceSong {
 // MARK: - Default Session
 
 extension Session {
+    /// Only the untouched starting preset can be replaced by the local rig.
+    /// A session with no channels can still contain carefully prepared MIDI cues.
+    var isBlankForGuitar: Bool {
+        guard name == "Untitled", channels.isEmpty, controlBindings?.isEmpty != false,
+              songs.count == 1, let song = activeSong else { return false }
+        return song == PerformanceSong(id: song.id, name: "DEFAULT", bpm: 120)
+    }
+
     /// Create a default empty session
     static func defaultSession() -> Session {
         let songs = [
@@ -761,7 +786,7 @@ final class SessionStore {
         } else {
             currentSession.channels[channel].instrument?.presetData = sound
         }
-        strip.stopKeepingSavedState(ofSlot: id)
+        strip.replaceSavedState(ofSlot: id, with: sound)
         saveCurrentSession()
     }
 

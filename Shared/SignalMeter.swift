@@ -17,9 +17,19 @@ final class SignalMeter: Sendable {
     private let magnitude = OSAllocatedUnfairLock(initialState: Float.zero)
     #else
     private let magnitude = Atomic<UInt32>(0)
+    // Mixer taps stay connected across display changes. Skip the per-channel
+    // peak scans while the stage is hidden without touching the audio graph.
+    private let observing = Atomic<Bool>(true)
+
+    func setObserving(_ enabled: Bool) {
+        observing.store(enabled, ordering: .relaxed)
+    }
     #endif
 
     func observe(_ buffer: AVAudioPCMBuffer) {
+        #if !os(macOS)
+        guard observing.load(ordering: .relaxed) else { return }
+        #endif
         guard buffer.frameLength > 0, let samples = buffer.floatChannelData else { return }
         let channels = Int(buffer.format.channelCount)
         guard channels > 0 else { return }

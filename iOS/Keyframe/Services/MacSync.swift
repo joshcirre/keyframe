@@ -290,6 +290,25 @@ extension ChannelConfiguration {
 }
 
 extension DeviceInventory.Plugin {
+    /// Look up just these two components on each attempt. A player might have
+    /// hundreds of other registrations or have just installed Bloom.
+    static func guitarPlugins() -> [Self] {
+        return [GuitarSetup.bloomID, SoundPatch.samplerID].compactMap { id in
+            #if DEBUG && targetEnvironment(simulator)
+            if Walkthrough.enabled, id == GuitarSetup.bloomID,
+               ProcessInfo.processInfo.environment["KEYFRAME_UI_MISSING_BLOOM"] == "1" { return nil }
+            #endif
+            guard let codes = Codes(id: id) else { return nil }
+            let description = AudioComponentDescription(
+                componentType: codes.type, componentSubType: codes.subtype, componentManufacturer: codes.manufacturer,
+                componentFlags: 0, componentFlagsMask: 0
+            )
+            guard let component = AVAudioUnitComponentManager.shared().components(matching: description).first else { return nil }
+            return Self(id: id, name: component.name, manufacturer: component.manufacturerName,
+                        kind: codes.type == kAudioUnitType_MusicDevice ? .instrument : .effect)
+        }
+    }
+
     /// Slow, so not for the main thread.
     static func installed() -> [Self] {
         let kinds: [(OSType, DeviceInventory.Kind)] = [

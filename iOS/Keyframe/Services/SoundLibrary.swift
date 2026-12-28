@@ -89,7 +89,7 @@ final class SoundLibrary {
         await open()
         guard request.device == device, let unit = installed.first(where: { $0.id == request.plugin }),
               let item = report(unit) else {
-            throw LibraryError("Open Mac setlists → Sounds on the iPad and scan this plug-in.")
+            throw LibraryError("Open Mac setlists → Sounds on your iPhone or iPad and scan this plug-in.")
         }
         let local = localClips
         return try await queue.run {
@@ -156,7 +156,7 @@ final class SoundLibrary {
             if let cloud {
                 do { try await sync.publish(to: cloud) }
                 catch { result += " iCloud sync failed. \(error.localizedDescription)" }
-            } else { result += " Saved on this iPad. Get a report in Studio to browse nearby." }
+            } else { result += " Saved on this device. Get a report in Studio to browse nearby." }
             status = result
         }
     }
@@ -276,7 +276,7 @@ final class SoundLibrary {
                 let remote = await MacSync.shared.cloudFolder()?.previewURL(device: device, id: clip.id)
                 let data = try await queue.run {
                     if FileManager.default.fileExists(atPath: local.path) { return try Data(contentsOf: local) }
-                    guard let remote else { throw LibraryError("Make this preview on the iPad or reconnect iCloud Drive.") }
+                    guard let remote else { throw LibraryError("Make this preview on your iPhone or iPad or reconnect iCloud Drive.") }
                     return try Data(contentsOf: remote)
                 }
                 guard !Task.isCancelled, !AudioEngine.shared.isRunning else { return }
@@ -313,16 +313,16 @@ extension SoundLibrary {
         func permitted() throws {
             try Task.checkCancellation()
             guard checksAllowed, request.device == device, checkSession == session, canRender() else {
-                throw StudioProbe.Unavailable("On the paired iPad, stop audio and allow Mac sound checks in Mac setlists → Sounds.")
+                throw StudioProbe.Unavailable("On the paired device, stop audio and allow Mac sound checks in Mac setlists → Sounds.")
             }
         }
         try permitted()
         guard worker == nil, checking == nil, playing == nil else {
-            throw StudioProbe.Unavailable("The iPad is finishing another sound. Try again in a moment.")
+            throw StudioProbe.Unavailable("The paired device is finishing another sound. Try again in a moment.")
         }
         checking = "Preparing sound…"
         defer { rendering = nil; checking = nil }
-        // A closed or busy iPad must not even start a component scan. Take
+        // A closed or busy device must not even start a component scan. Take
         // the permission snapshot before the first suspension, then recheck
         // it if the player closes and reopens Sounds while scanning.
         let installed = await lookup()
@@ -333,7 +333,7 @@ extension SoundLibrary {
             try permitted()
             guard let plugin = installed.first(where: { $0.id == id && $0.kind == kind }),
                   version == nil || version == plugin.version else {
-                throw LibraryError("This sound has changed. Refresh the iPad report on your Mac.")
+                throw LibraryError("This sound has changed. Refresh the device report on your Mac.")
             }
             checking = plugin.name
             if let patch, patch.voice != nil, kind == .instrument, id == SoundPatch.samplerID {
@@ -343,7 +343,7 @@ extension SoundLibrary {
             try permitted()
             if let state {
                 guard let dictionary = try? PropertyListSerialization.propertyList(from: state, format: nil) as? [String: Any] else {
-                    throw LibraryError("The iPad couldn’t reopen the saved state for \(plugin.name).")
+                    throw LibraryError("The paired device couldn’t reopen the saved state for \(plugin.name).")
                 }
                 unit.auAudioUnit.fullState = dictionary
             } else if let patch {
@@ -364,7 +364,7 @@ extension SoundLibrary {
             }
             let report = try await queue.run { channel.studioReport }
             guard report.soundRevision == revision else {
-                throw LibraryError("This channel has changed. Refresh the iPad report on your Mac.")
+                throw LibraryError("This channel has changed. Refresh the device report on your Mac.")
             }
             instrument = try await load(source.inventoryID, kind: .instrument, patch: source.patch, state: source.presetData)
             for effect in channel.effects where !effect.isBypassed {

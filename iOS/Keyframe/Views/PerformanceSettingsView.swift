@@ -53,6 +53,8 @@ struct PerformanceSettingsView: View {
     @State private var showingChordMap = false
     @State private var showingBluetoothMIDI = false
     @State private var showingSessionList = false
+    @State private var showingAcousticSetup = false
+    @State private var createdAcousticSession: String?
     @State private var toast: Notice?
     @State private var pendingConfirmation: UUID?
     @State private var selectedAxis = 1
@@ -128,6 +130,12 @@ struct PerformanceSettingsView: View {
                 showingSessionList = false
                 loadSession(session)
             }
+        }
+        .sheet(isPresented: $showingAcousticSetup) {
+            AcousticSetupView(destination: .savedSessions { name in
+                createdAcousticSession = name
+                UIAccessibility.post(notification: .announcement, argument: "Saved \(name)")
+            })
         }
         .sheet(isPresented: $showingChordMap) { ChordMapView().presentationSizing(.page) }
         .sheet(isPresented: $showingBluetoothMIDI) { BluetoothMIDIView() }
@@ -267,6 +275,16 @@ struct PerformanceSettingsView: View {
                 .buttonStyle(PanelButtonStyle())
                 .accessibilityIdentifier("session.load")
             }
+            Button { showingAcousticSetup = true } label: {
+                Label("New acoustic session", systemImage: "guitars")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(PanelButtonStyle())
+            .accessibilityIdentifier("session.acoustic")
+            if let name = createdAcousticSession, sessionStore.savedSessions.contains(where: { $0.name == name }) {
+                EditorHelp("Saved “\(name)”. Your open session is unchanged. Save your edits and stop audio before loading it.")
+                    .accessibilityIdentifier("session.acousticSaved")
+            }
         }
         .editorPanel()
 
@@ -307,6 +325,7 @@ struct PerformanceSettingsView: View {
 
     // MARK: - Audio and MIDI
 
+    @ViewBuilder
     private var audioSection: some View {
         VStack(alignment: .leading, spacing: 16) {
             PanelTitle("Audio engine")
@@ -328,6 +347,12 @@ struct PerformanceSettingsView: View {
                 LabeledContent("Input", value: audioEngine.currentInputName)
             }
             LabeledContent("Output", value: audioEngine.currentOutputName)
+            if audioEngine.isRunning, let io = audioEngine.ioFormat {
+                LabeledContent("Sample rate", value: "\(io.sampleRate.formatted(.number.precision(.fractionLength(0)))) Hz")
+                let duration = (io.bufferDuration * 1_000).formatted(.number.precision(.fractionLength(1)))
+                LabeledContent("I/O buffer", value: "\(io.frames) frames · \(duration) ms")
+                    .accessibilityIdentifier("audio.buffer")
+            }
             Divider()
             LabeledContent("Master volume", value: "\(Int((audioEngine.masterVolume * 100).rounded()))%")
                 .monospacedDigit()
@@ -335,6 +360,22 @@ struct PerformanceSettingsView: View {
                 .accessibilityIdentifier("audio.master")
         }
         .editorPanel()
+        if audioEngine.channelStrips.contains(where: { $0.kind == .audioInput }) {
+            VStack(alignment: .leading, spacing: 12) {
+                PanelTitle("Input monitoring")
+                TEToggle(label: "Short buffer", isOn: Binding(
+                    get: { audioEngine.inputBuffer == .short },
+                    set: { audioEngine.setInputBuffer($0 ? .short : .standard) }
+                ))
+                .disabled(!audioEngine.canChangeInputSetup)
+                .accessibilityIdentifier("audio.shortBuffer")
+                EditorHelp("Requests 5 ms instead of 10 ms. Your interface sets the actual buffer. Turn this off if you hear clicks or dropouts.")
+                if !audioEngine.canChangeInputSetup {
+                    EditorHelp("Use the power button in Edit to stop audio before changing this.")
+                }
+            }
+            .editorPanel()
+        }
     }
 
     @ViewBuilder

@@ -102,6 +102,68 @@ final class AudioRestoreTests: XCTestCase {
         XCTAssertTrue(strip.effects[0].auAudioUnit.shouldBypassEffect)
     }
 
+    func testInvalidationKeepsTheLastSavedSoundAndIgnoresStaleUnits() async throws {
+        var channel = ChannelConfiguration(kind: .audioInput, effects: [
+            .effect(kAudioUnitSubType_Delay, presetData: try await delayState(wetDryMix: 21), isBypassed: true),
+            .effect(kAudioUnitSubType_Reverb2)
+        ])
+        let engine = makeEngine()
+        defer { engine.stop() }
+        await restore([channel], on: engine)
+        let strip = try XCTUnwrap(engine.channelStrips.first)
+        let old = try XCTUnwrap(strip.effectSlots.first?.audioUnit)
+        let neighbor = try XCTUnwrap(strip.effectSlots.last?.audioUnit)
+        let mix = try XCTUnwrap(old.auAudioUnit.parameterTree?.parameter(withAddress: AUParameterAddress(kDelayParam_WetDryMix)))
+        mix.value = 47
+        strip.captureState(into: &channel)
+        let saved = channel.effects[0]
+        mix.value = 66
+        let lost = Notification.Name(kAudioComponentInstanceInvalidationNotification as String)
+        NotificationCenter.default.post(name: lost, object: old.auAudioUnit)
+        NotificationCenter.default.post(name: lost, object: old.auAudioUnit)
+        await nextTurn()
+        XCTAssertEqual(strip.failedSlots.map(\.id), [saved.id])
+        XCTAssertTrue(strip.effects.first === neighbor)
+        XCTAssertTrue(strip.hasCompleteAudioChain())
+        XCTAssertFalse(graph.attachedNodes.contains(old))
+        strip.captureState(into: &channel)
+        XCTAssertEqual(channel.effects[0], saved)
+        await strip.retryPlugin(id: saved.id)
+        let replacement = try XCTUnwrap(strip.effectSlots.first?.audioUnit)
+        XCTAssertFalse(replacement === old)
+        XCTAssertTrue(replacement.auAudioUnit.shouldBypassEffect)
+        XCTAssertEqual(try wetDryMix(of: replacement), 47, accuracy: 0.01)
+        NotificationCenter.default.post(name: lost, object: old.auAudioUnit, userInfo: [
+            "audioUnit": NSValue(pointer: UnsafeRawPointer(replacement.audioUnit))
+        ])
+        await nextTurn()
+        XCTAssertTrue(strip.failedSlots.isEmpty)
+        XCTAssertTrue(strip.effectSlots.first?.audioUnit === replacement)
+        XCTAssertTrue(strip.effectSlots.last?.audioUnit === neighbor)
+    }
+
+    func testInstrumentInvalidationByPointerIsScopedToOneInstance() async throws {
+        let engine = makeEngine()
+        defer { engine.stop() }
+        let channels = [ChannelConfiguration(instrument: .sampler), ChannelConfiguration(instrument: .sampler)]
+        await restore(channels, on: engine)
+        let first = engine.channelStrips[0], second = engine.channelStrips[1]
+        let old = try XCTUnwrap(first.instrument)
+        let neighbor = try XCTUnwrap(second.instrument)
+        let lost = Notification.Name(kAudioComponentInstanceInvalidationNotification as String)
+        NotificationCenter.default.post(name: lost, object: nil, userInfo: [
+            "audioUnit": NSValue(pointer: UnsafeRawPointer(old.audioUnit))
+        ])
+        await nextTurn()
+        XCTAssertNil(first.instrument)
+        XCTAssertEqual(first.failedSlots.first?.id, channels[0].instrument?.id)
+        XCTAssertTrue(second.instrument === neighbor)
+        await first.retryPlugin(id: try XCTUnwrap(channels[0].instrument?.id))
+        XCTAssertNotNil(first.instrument)
+        XCTAssertTrue(first.hasCompleteAudioChain())
+        XCTAssertTrue(second.instrument === neighbor)
+    }
+
     // MARK: - Unreadable Presets
 
     func testUnreadablePresetIsKeptUntilTheCurrentSoundIsAccepted() async throws {
@@ -452,6 +514,95 @@ final class AudioRestoreTests: XCTestCase {
         engine.start()
         defer { engine.stop() }
         XCTAssertLessThan(try render(cycles: 4).peak, 0.0001)
+    }
+
+    func testGuitarInputJackFeedsBothSidesAndKeepsTheOtherSourceOut() async throws {
+        let signal = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4_096))
+        signal.floatChannelData![0].update(repeating: 0.12, count: 4_096)
+        signal.floatChannelData![1].update(repeating: 0.38, count: 4_096)
+        XCTAssertTrue(graph.inputNode.setManualRenderingInputPCMFormat(format) { frames in
+            signal.frameLength = frames
+            return UnsafePointer(signal.audioBufferList)
+        })
+        let engine = makeEngine()
+        defer { engine.stop() }
+        let guitar = ChannelConfiguration(kind: .audioInput, name: "Acoustic")
+        await restore([guitar], on: engine)
+        let strip = try XCTUnwrap(engine.channel(id: guitar.id))
+        let first = AudioInputJack(portID: "manual", number: 1)
+        let second = AudioInputJack(portID: "manual", number: 2)
+        func check(_ left: Float, _ right: Float, line: UInt = #line) throws {
+            _ = try render(cycles: 12)
+            let heard = try render(cycles: 3)
+            XCTAssertEqual(heard.left, left, accuracy: 0.001, line: line)
+            XCTAssertEqual(heard.right, right, accuracy: 0.001, line: line)
+        }
+        engine.start()
+        XCTAssertFalse(engine.selectInputJack(first, on: strip))
+        try check(0.12, 0.38)
+        engine.stop()
+        XCTAssertFalse(engine.selectInputJack(.init(portID: "wrong", number: 2), on: strip))
+        XCTAssertFalse(engine.selectInputJack(.init(portID: "manual", number: 3), on: strip))
+        XCTAssertTrue(engine.selectInputJack(second, on: strip))
+        engine.start()
+        try check(0.38, 0.38)
+        XCTAssertFalse(engine.selectInputJack(nil, on: strip))
+        engine.stop()
+        XCTAssertTrue(engine.selectInputJack(first, on: strip))
+        engine.start()
+        try check(0.12, 0.12)
+        engine.updateInputPort(.init(id: "fallback", name: "Other mic", channelCount: 2))
+        try check(0, 0)
+        XCTAssertEqual(engine.liveInputWarning, .jack)
+        XCTAssertFalse(strip.isMuted)
+        engine.stop()
+        engine.start()
+        XCTAssertNil(engine.liveInputWarning)
+        try check(0.12, 0.12)
+        engine.stop()
+        XCTAssertTrue(engine.selectInputJack(nil, on: strip))
+        engine.start()
+        try check(0.12, 0.38)
+    }
+
+    func testSeparateJacksSurviveSessionRestoreAndMissingInputsStaySilent() async throws {
+        let layout = try XCTUnwrap(AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 4))
+        let input = AVAudioFormat(standardFormatWithSampleRate: 48_000, channelLayout: layout)
+        let signal = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: input, frameCapacity: 4_096))
+        for channel in 0..<4 {
+            signal.floatChannelData![channel].update(repeating: Float(channel + 1) * 0.1, count: 4_096)
+        }
+        XCTAssertTrue(graph.inputNode.setManualRenderingInputPCMFormat(input) { frames in
+            signal.frameLength = frames
+            return UnsafePointer(signal.audioBufferList)
+        })
+        let engine = makeEngine()
+        defer { engine.stop() }
+        let configs = [1, 3, 8].map { number in
+            ChannelConfiguration(kind: .audioInput, inputJack: AudioInputJack(portID: "manual", number: number))
+        }
+        let saved = try JSONEncoder().encode(configs)
+        let reopened = try JSONDecoder().decode([ChannelConfiguration].self, from: saved)
+        XCTAssertEqual(reopened, configs)
+        await restore(reopened, on: engine)
+        engine.start()
+        let stale = engine.channelStrips[0]
+        XCTAssertTrue(engine.channelStrips[2].jackUnavailable)
+        XCTAssertEqual(engine.liveInputWarning, .jack)
+        _ = try render(cycles: 12)
+        XCTAssertEqual(try render(cycles: 2).peak, 0.4, accuracy: 0.001)
+        engine.removeChannel(at: 0)
+        _ = try render(cycles: 12)
+        XCTAssertEqual(try render(cycles: 2).peak, 0.3, accuracy: 0.001)
+        engine.channelStrips[0].isMuted = true
+        _ = try render(cycles: 12)
+        XCTAssertLessThan(try render(cycles: 2).peak, 0.0001)
+        engine.stop()
+        await restore([configs[2]], on: engine)
+        XCTAssertFalse(engine.selectInputJack(nil, on: stale))
+        engine.start()
+        XCTAssertTrue(engine.isRunning)
+        XCTAssertLessThan(try render(cycles: 12).peak, 0.0001)
     }
 
     func testTwoInputChannelsBothReceiveTheHardwareInput() async throws {
@@ -1117,6 +1268,76 @@ final class AudioRestoreTests: XCTestCase {
     }
 
     // MARK: - CPU Meter
+
+    func testAudioFormatReportsTheNegotiatedBufferAndRejectsUnavailableFormats() throws {
+        for (rate, frames) in [(44_100.0, 128), (48_000, 256), (96_000, 512)] {
+            let duration = Double(frames) / rate
+            let io = try XCTUnwrap(AudioIOFormat(sampleRate: rate, bufferDuration: duration))
+            XCTAssertEqual(io.frames, frames)
+            XCTAssertEqual(io.sampleRate, rate)
+            XCTAssertEqual(io.bufferDuration, duration)
+        }
+        for invalid: Double in [0, -1, .nan, .infinity] {
+            XCTAssertNil(AudioIOFormat(sampleRate: invalid, bufferDuration: 0.01))
+            XCTAssertNil(AudioIOFormat(sampleRate: 48_000, bufferDuration: invalid))
+        }
+    }
+
+    func testShortBufferOnlyChangesWhenStoppedAndStaysOnThisDevice() async throws {
+        let engine = AudioEngine(engine: graph, usesAudioSession: false, bufferDefaults: defaults)
+        XCTAssertEqual(engine.inputBuffer, .standard)
+        XCTAssertEqual(engine.inputBuffer.duration(allowsInput: true), 0.010)
+        try feedInput(0.5)
+        await restore([ChannelConfiguration(kind: .audioInput)], on: engine)
+        engine.start()
+        defer { engine.stop() }
+        XCTAssertFalse(engine.canChangeInputSetup)
+        engine.setInputBuffer(.short)
+        XCTAssertEqual(engine.inputBuffer, .standard)
+        XCTAssertNil(defaults.object(forKey: InputBuffer.preferenceKey))
+        XCTAssertGreaterThan(try render(cycles: 24).peak, 0.01)
+        engine.stop()
+        XCTAssertTrue(engine.canChangeInputSetup)
+        engine.setInputBuffer(.short)
+        XCTAssertFalse(engine.isRunning)
+        XCTAssertEqual(engine.inputBuffer.duration(allowsInput: false), 0.010)
+        XCTAssertEqual(engine.inputBuffer.duration(allowsInput: true), 0.005)
+        engine.start()
+        XCTAssertGreaterThan(try render(cycles: 24).peak, 0.01)
+        let reopened = AudioEngine(usesAudioSession: false, bufferDefaults: defaults)
+        XCTAssertEqual(reopened.inputBuffer, .short)
+        XCTAssertEqual(AudioEngine(usesAudioSession: false).inputBuffer, .standard)
+        defaults.set(-5, forKey: InputBuffer.preferenceKey)
+        XCTAssertEqual(AudioEngine(usesAudioSession: false, bufferDefaults: defaults).inputBuffer, .standard)
+    }
+
+    func testHidingMetersDoesNotTouchLiveAudioOrRecallTheMix() async throws {
+        try feedInput(0.5)
+        let engine = makeEngine()
+        await restore([ChannelConfiguration(kind: .audioInput, volume: 0.74)], on: engine)
+        engine.setMeterVisibility(levels: true, status: true)
+        engine.start()
+        defer { engine.stop() }
+        let strip = try XCTUnwrap(engine.channelStrips.first)
+        // Let the system mixer's initial gain ramp settle before measuring the baseline.
+        _ = try render(cycles: 8)
+        let initial = try render(cycles: 24).peak
+        XCTAssertGreaterThan(initial, 0.01)
+        XCTAssertTrue(engine.isMetering)
+        for (levels, status) in [(false, true), (false, false), (true, true)] {
+            engine.setMeterVisibility(levels: levels, status: status)
+            XCTAssertEqual(engine.isMetering, levels)
+            XCTAssertTrue(engine.isRunning)
+            XCTAssertTrue(engine.channelStrips.first === strip)
+            XCTAssertEqual(strip.volume, 0.74)
+            let after = try render(cycles: 24)
+            XCTAssertEqual(after.peak, initial, accuracy: 0.001)
+            XCTAssertLessThan(after.largestStep, 0.001)
+        }
+        XCTAssertNil(engine.ioFormat, "An offline graph must not display the host's hardware format")
+        engine.stop()
+        XCTAssertFalse(engine.isMetering)
+    }
 
     func testCPUMeterReleasesThreadPorts() {
         let engine = makeEngine()

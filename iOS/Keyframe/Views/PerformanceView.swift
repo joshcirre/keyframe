@@ -38,10 +38,11 @@ struct PerformanceView: View {
     @State private var editingPreset: PerformanceSong?
     @State private var isChannelsLocked = false
     @State private var showingAIGenerator = false
+    @State private var showingAcousticSetup = false
     @State private var midiPluginPresentation: MIDIPluginPresentation?
     @State private var midiEditorRequest: UUID?
     @State private var wasIdleTimerDisabled = false
-    @AppStorage("performModeSplitRatio") private var splitRatio: Double = 0.6  // Presets take 60% by default
+    @AppStorage("performModeSplitRatio") private var savedSplitRatio: Double?
     @AppStorage("isPresetsOnlyMode") private var isPresetsOnlyMode = false  // Hide faders, show only presets
 
     private var isFreeModeEnabled: Bool { coordinator.isFreeModeEnabled }
@@ -55,22 +56,27 @@ struct PerformanceView: View {
                     audioEngine.skipRemainingPlugins()
                 }
             } else {
-                VStack(spacing: 0) {
-                    if viewMode == .perform {
-                        performanceToolbar
-                        if audioEngine.bloom.scene != nil { BloomStageBar() }
-                        performanceSurface
-                    } else {
-                        editHeader
-                        editModeContent
+                GeometryReader { geometry in
+                    let book = StageDivision(geometry).flatMap { $0.stacked ? nil : $0 }
+                    VStack(spacing: 0) {
+                        if viewMode == .perform {
+                            performanceToolbar(book: book)
+                            if audioEngine.bloom.scene != nil { BloomStageBar(book: book) }
+                            performanceSurface
+                        } else {
+                            editHeader
+                            editModeContent
+                        }
+                        EngineStoppedBanner(audioEngine: audioEngine)
+                        PerformanceStatusBar(audioEngine: audioEngine, midiEngine: midiEngine, remoteHost: remoteHost,
+                                             book: book)
+                        #if DEBUG && targetEnvironment(simulator)
+                        if Walkthrough.keyboardProbe || Walkthrough.scenario == "probe" ||
+                            ProcessInfo.processInfo.environment["KEYFRAME_UI_PROBE"] == "guitar" {
+                            Walkthrough.OutputProbe(stereo: ProcessInfo.processInfo.environment["KEYFRAME_UI_PROBE"] == "stereo")
+                        }
+                        #endif
                     }
-                    EngineStoppedBanner(audioEngine: audioEngine)
-                    PerformanceStatusBar(audioEngine: audioEngine, midiEngine: midiEngine, remoteHost: remoteHost)
-                    #if DEBUG && targetEnvironment(simulator)
-                    if Walkthrough.keyboardProbe || Walkthrough.scenario == "probe" {
-                        Walkthrough.OutputProbe()
-                    }
-                    #endif
                 }
             }
         }
@@ -81,10 +87,11 @@ struct PerformanceView: View {
             Text("Remote controllers will disconnect. Your session stays open and the audio engine keeps its current state.")
         }
         .onAppear {
-            // The iPad must not lock while someone plays without touching it
+            // The screen must stay awake when playing hands-free.
             wasIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
             UIApplication.shared.isIdleTimerDisabled = true
             setupEngines()
+            updateMeterVisibility()
         }
         .alert("Session Recovery", isPresented: Binding(
             // A parent alert dismisses the presented Settings sheet. Save failures
@@ -97,12 +104,16 @@ struct PerformanceView: View {
             Text(sessionStore.recoveryMessage ?? "")
         }
         .onDisappear {
+            audioEngine.setMeterVisibility(levels: false, status: false)
             UIApplication.shared.isIdleTimerDisabled = wasIdleTimerDisabled
             remoteHost.stopAdvertising()
             midiEditorRequest = nil
             midiEngine.onPluginVisibilityRequested = nil
         }
+        .onChange(of: viewMode) { updateMeterVisibility() }
+        .onChange(of: isPresetsOnlyMode) { updateMeterVisibility() }
         .onChange(of: scenePhase) { _, phase in
+            updateMeterVisibility()
             switch phase {
             case .background:
                 coordinator.saveForBackground()
@@ -150,6 +161,15 @@ struct PerformanceView: View {
             AIPresetGeneratorView()
                 .presentationSizing(.page)
         }
+        .sheet(isPresented: $showingAcousticSetup) {
+            AcousticSetupView(destination: .emptySession(sessionStore.currentSession.id))
+                .presentationSizing(.page)
+        }
+        .onChange(of: midiPluginPresentation?.channel.loadedSlotIDs) { _, loaded in
+            if let sheet = midiPluginPresentation, loaded?.contains(sheet.pluginId) == false {
+                midiPluginPresentation = nil
+            }
+        }
         .sheet(item: $midiPluginPresentation, onDismiss: {
             sessionStore.syncPluginStateFromAudioEngine()
             sessionStore.saveCurrentSession()
@@ -163,7 +183,38 @@ struct PerformanceView: View {
     
     // MARK: - Perform
 
-    private var performanceToolbar: some View {
+    private func updateMeterVisibility() {
+        let visible = scenePhase == .active
+        audioEngine.setMeterVisibility(levels: visible && (viewMode == .edit || !isPresetsOnlyMode), status: visible)
+    }
+
+    private func performanceToolbar(book: StageDivision?) -> some View {
+        Group {
+            if let book {
+                HStack(spacing: book.gap) {
+                    HStack(spacing: 8) {
+                        SessionHeader(store: sessionStore, freeKey: isFreeModeEnabled ? freeModeKeyDisplay : nil)
+                        if isFreeModeEnabled { keyControls }
+                    }
+                    .frame(width: book.start - 12)
+                    ViewThatFits(in: .horizontal) {
+                        compactActions.dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                        compactActions.dynamicTypeSize(...DynamicTypeSize.large)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+                .dynamicTypeSize(...DynamicTypeSize.xxLarge)
+            } else {
+                standardToolbar
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(ThemeColors.stage.sectionBackground)
+        .overlay(alignment: .bottom) { ThemeColors.stage.border.frame(height: 1) }
+    }
+
+    private var standardToolbar: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: 16) {
                 SessionHeader(store: sessionStore, freeKey: isFreeModeEnabled ? freeModeKeyDisplay : nil)
@@ -201,10 +252,6 @@ struct PerformanceView: View {
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(ThemeColors.stage.sectionBackground)
-        .overlay(alignment: .bottom) { ThemeColors.stage.border.frame(height: 1) }
     }
 
     // All five actions need a visible label and a full tap target on narrow stages.
@@ -301,17 +348,31 @@ struct PerformanceView: View {
     private var performanceSurface: some View {
         GeometryReader { geometry in
             let size = geometry.size
-            let stacked = size.width < 1_100 && size.height > size.width
+            let division = StageDivision(geometry)
+            let guitar = audioEngine.bloom.scene != nil
+            let stacked = division?.stacked ?? PerformanceSplit.stacks(size: size, guitar: guitar)
             let available = max(1, (stacked ? size.height : size.width) - 44)
             let limits = PerformanceSplit.limits(available: available, stacked: stacked)
-            let length = available * min(max(splitRatio, limits.lowerBound), limits.upperBound)
+            let fallback = PerformanceSplit.defaultRatio(available: available, stacked: stacked,
+                                                          guitarChannels: guitar ? audioEngine.channelStrips.count : 0)
+            let ratio = savedSplitRatio ?? fallback
+            let length = division?.start ?? (available * min(max(ratio, limits.lowerBound), limits.upperBound))
             if isPresetsOnlyMode {
                 presetGrid
             } else {
                 let layout = stacked ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
                 layout {
                     presetGrid.frame(width: stacked ? nil : length, height: stacked ? length : nil)
-                    DraggableDivider(splitRatio: $splitRatio, stacked: stacked, available: available, limits: limits)
+                    if let division {
+                        // A hardware fold takes the place of the handle. Never save it as a user drag.
+                        Color.clear
+                            .frame(width: stacked ? nil : division.gap, height: stacked ? division.gap : nil)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                    } else {
+                        DraggableDivider(splitRatio: Binding(get: { ratio }, set: { savedSplitRatio = $0 }),
+                                         stacked: stacked, available: available, limits: limits)
+                    }
                     if audioEngine.channelStrips.isEmpty {
                         noChannels
                     } else {
@@ -327,9 +388,8 @@ struct PerformanceView: View {
             let compact = geometry.size.height < 350
             let spacing = PerformanceSplit.stripSpacing(height: geometry.size.height)
             let count = max(1, audioEngine.channelStrips.count)
-            // A four-channel show fits on a 375pt phone with 55pt of usable fader.
-            // Keep more generous sizing for banks that will scroll either way.
-            let minimum: CGFloat = compact && count <= 4 ? 82 : 98
+            let minimum = MixerStripLayout.stageMinimum(width: geometry.size.width, count: count, compact: compact,
+                                                         guitar: audioEngine.bloom.scene != nil)
             let strips = MixerStripLayout(available: geometry.size.width, count: count, minimum: minimum, maximum: 216)
             ScrollView(.horizontal) {
                 HStack(spacing: 8) {
@@ -341,7 +401,7 @@ struct PerformanceView: View {
                             audioInput: config?.kind == .audioInput,
                             notice: config?.inputNotice(audio: audioEngine, midi: midiEngine),
                             bankSize: count > strips.visible ? count : nil,
-                            compact: compact, spacing: spacing, isLocked: isChannelsLocked
+                            compact: compact, narrow: strips.width < 82, spacing: spacing, isLocked: isChannelsLocked
                         ) { selectedChannel = sessionStore.currentSession.channels.first { $0.id == channel.id } }
                         .frame(width: strips.width)
                     }
@@ -456,6 +516,11 @@ struct PerformanceView: View {
         }
     }
 
+    private struct EditedSet: Equatable {
+        let id: UUID
+        let cueCount: Int
+    }
+
     private var editModeContent: some View {
         GeometryReader { proxy in
             if proxy.size.width >= 620 && proxy.size.height < 425 {
@@ -484,8 +549,11 @@ struct PerformanceView: View {
             }
         }
         .scrollBounceBehavior(.basedOnSize)
-        .onChange(of: sessionStore.currentSession.songs.count) { old, count in
-            if count > old { editPosition.scrollTo(edge: .bottom) }
+        .onChange(of: EditedSet(id: sessionStore.currentSession.id, cueCount: sessionStore.currentSession.songs.count)) { previous, next in
+            // An entire new session opens at the input and channel controls.
+            // Only follow an appended cue within the same session.
+            if previous.id != next.id { editPosition.scrollTo(edge: .top) }
+            else if next.cueCount > previous.cueCount { editPosition.scrollTo(edge: .bottom) }
         }
     }
 
@@ -545,11 +613,19 @@ struct PerformanceView: View {
             }
             .buttonStyle(PanelButtonStyle())
             if audioEngine.channelStrips.isEmpty {
-                Text("Add an instrument for your keyboard or an audio input for a live source.")
-                    .panelFont(.subheadline)
-                    .foregroundStyle(ThemeColors.setup.secondaryText)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .editorPanel()
+                VStack(alignment: .leading, spacing: 12) {
+                    EditorHelp("Add an instrument for your keyboard or an audio input for a live source.")
+                    if sessionStore.currentSession.isBlankForGuitar {
+                        Button { showingAcousticSetup = true } label: {
+                            Label("Set up acoustic guitar", systemImage: "guitars")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(PanelButtonStyle())
+                        .accessibilityIdentifier("edit.acoustic")
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .editorPanel()
             } else {
                 ScrollViewReader { scroll in
                     ScrollView(.horizontal) {
@@ -694,6 +770,7 @@ struct PerformChannelStrip: View {
     let notice: ChannelConfiguration.InputNotice?
     let bankSize: Int?
     let compact: Bool
+    let narrow: Bool
     let spacing: CGFloat
     let isLocked: Bool
     let onEdit: () -> Void
@@ -703,8 +780,8 @@ struct PerformChannelStrip: View {
     // A reconnect changes the text, never the fader's travel. Reuse the icon
     // line, or the second reserved line of the name in a compact strip.
     @ViewBuilder private var identity: some View {
-        let issue = notice
-        if !compact {
+        let issue = narrow && notice == .guitar ? nil : notice
+        if !compact && !narrow {
             HStack(spacing: 3) {
                 if let issue {
                     Image(systemName: issue.isWarning ? "exclamationmark.triangle.fill" : "square.grid.2x2.fill")
@@ -735,9 +812,9 @@ struct PerformChannelStrip: View {
         Text(name)
             .lineLimit(2, reservesSpace: true)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .opacity(compact && issue != nil ? 0 : 1)
+            .opacity((compact || narrow) && issue != nil ? 0 : 1)
             .overlay(alignment: .leading) {
-                if compact, let issue {
+                if compact || narrow, let issue {
                     VStack(alignment: .leading, spacing: 0) {
                         Text(name)
                         Text(issue.shortLabel).foregroundStyle(issue.isWarning ? ThemeColors.stage.warning : accent)
@@ -745,7 +822,7 @@ struct PerformChannelStrip: View {
                     .lineLimit(1)
                 }
             }
-            .panelFont((compact ? Font.footnote : .subheadline).weight(.semibold))
+            .panelFont((compact || narrow ? Font.footnote : .subheadline).weight(.semibold))
             .allowsTightening(true)
             .minimumScaleFactor(0.82)
             .dynamicTypeSize(...DynamicTypeSize.xxLarge)
@@ -773,7 +850,7 @@ struct PerformChannelStrip: View {
                 .dynamicTypeSize(...(compact ? DynamicTypeSize.xLarge : .xxLarge))
                 .disabled(isLocked)
 
-            HStack(spacing: 6) {
+            HStack(spacing: narrow ? 4 : 6) {
                 VerticalFader(value: $channel.volume, label: "\(name) volume",
                               accent: audioInput ? ThemeColors.stage.inputFill : ThemeColors.stage.railFill,
                               isLocked: isLocked)
@@ -791,7 +868,7 @@ struct PerformChannelStrip: View {
             }
             .accessibilityIdentifier("channel.\(number).mute")
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, narrow ? 4 : 8)
         .padding(.vertical, spacing)
         .stagePanel()
     }
@@ -1231,6 +1308,7 @@ private struct SessionPresetGrid: View {
             songs: presets.songs,
             titles: PresetTitles(presets.songs.lazy.map(\.songName)),
             activeSongId: presets.activeSongId,
+            guitar: presets.activeSong?.bloom != nil,
             needsRecall: presets.activeSong?.needsRecall(after: coordinator.lastRecalledSong) ?? false,
             isFreeModeEnabled: coordinator.isFreeModeEnabled,
             freeModeRootNote: coordinator.freeModeRootNote,
@@ -1250,6 +1328,7 @@ private struct SongGridView: View {
     let songs: [PerformanceSong]
     let titles: PresetTitles
     let activeSongId: UUID?
+    let guitar: Bool
     let needsRecall: Bool
     let isFreeModeEnabled: Bool
     let freeModeRootNote: Int
@@ -1296,7 +1375,7 @@ private struct SongGridView: View {
         } else if songs.isEmpty {
             ContentUnavailableView("No presets", systemImage: "square.grid.2x2", description: Text("Choose Edit, then New to set up your first preset."))
         } else {
-            PerformanceGrid(items: songs, active: activeSongId) { index, song in
+            PerformanceGrid(items: songs, active: activeSongId, guitar: guitar) { index, song in
                 button(song, index: index)
             }
         }
@@ -1394,33 +1473,61 @@ private struct SongGridView: View {
 struct PerformanceGrid<Item: Identifiable, Content: View>: View {
     let items: [Item]
     let active: Item.ID?
+    var guitar = false
     @ViewBuilder let content: (Int, Item) -> Content
 
     var body: some View {
         GeometryReader { proxy in
-            let metrics = PresetGridMetrics(count: items.count, size: proxy.size)
+            // In pads-only mode the whole surface spans the hinge. Each bank
+            // scrolls on its own side, retaining the setlist's cue numbers.
+            if let fold = StageDivision(proxy) {
+                let middle = (items.count + 1) / 2
+                let layout = fold.stacked ? AnyLayout(VStackLayout(spacing: fold.gap)) : AnyLayout(HStackLayout(spacing: fold.gap))
+                layout {
+                    bank(items[..<middle])
+                        .frame(width: fold.stacked ? nil : fold.start, height: fold.stacked ? fold.start : nil)
+                    bank(items[middle...])
+                }
+            } else {
+                bank(items[...])
+            }
+        }
+    }
+
+    private func bank(_ cues: ArraySlice<Item>) -> some View {
+        GeometryReader { proxy in
+            let metrics = PresetGridMetrics(count: cues.count, size: proxy.size, guitar: guitar)
+            let margin = guitar ? metrics.inset : 0
             ScrollViewReader { scroll in
                 ScrollView {
                     LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 1), spacing: metrics.gap), count: metrics.columns),
                               spacing: metrics.gap) {
-                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
-                            content(index, item).frame(height: metrics.cellHeight)
+                        ForEach(Array(cues.enumerated()), id: \.element.id) { index, item in
+                            content(cues.startIndex + index, item).frame(height: metrics.cellHeight)
                         }
                     }
-                    .padding(metrics.inset)
+                    .padding(.horizontal, metrics.inset)
+                    .padding(.vertical, metrics.inset - margin)
                     .background(LiveScrollTouches())
-                    .frame(minHeight: proxy.size.height)
+                    .frame(minHeight: max(0, proxy.size.height - margin * 2))
                 }
+                .padding(.vertical, margin)
                 .scrollBounceBehavior(.basedOnSize)
                 .onChange(of: active, initial: true) { _, id in
-                    if let id { scroll.scrollTo(id) }
+                    if let id, cues.contains(where: { $0.id == id }) { scroll.scrollTo(id) }
                 }
                 // A change of shape can clip the selected row even when the
                 // number of rows and columns stays the same.
                 .onChange(of: proxy.size) {
-                    if let active { scroll.scrollTo(active, anchor: .center) }
+                    if let active, cues.contains(where: { $0.id == active }) {
+                        scroll.scrollTo(active, anchor: guitar ? .top : .center)
+                    }
                 }
             }
+            // A new column count can move a cue to an entirely different
+            // row. Reveal it in the new grid instead of restoring the old
+            // scroll offset when the phone unfolds.
+            .id(guitar ? metrics.columns : 0)
         }
     }
 }
@@ -1447,6 +1554,7 @@ struct PresetPad: View {
     var body: some View {
         GeometryReader { proxy in
             let small = proxy.size.width < 180 || proxy.size.height < 124
+            let short = proxy.size.height < 96
             // A long song can borrow space around the section name. Keep the
             // pad and its key and tempo fixed when the active indicator moves.
             let contextLines = proxy.size.height >= (small ? 104 : 140) ? 3 : 2
@@ -1459,7 +1567,7 @@ struct PresetPad: View {
                     if let context = title.secondary {
                         Text(context)
                             .panelFont(.system(size: small ? 12 : 14, weight: .medium))
-                            .lineLimit(contextLines)
+                            .lineLimit(short ? 1 : contextLines)
                             .allowsTightening(true)
                             .minimumScaleFactor(0.92)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1482,7 +1590,7 @@ struct PresetPad: View {
                 Text(title.primary)
                     .font(TEFonts.display(editing ? 21 : max(18, min(44, size)), weight: .bold))
                     .tracking(-0.4)
-                    .lineLimit(2)
+                    .lineLimit(short ? 1 : 2)
                     .minimumScaleFactor(0.7)
                     .multilineTextAlignment(.leading)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -1493,7 +1601,8 @@ struct PresetPad: View {
                 .layoutPriority(1)
             }
             .foregroundStyle(ink)
-            .padding(small ? 10 : 14)
+            .padding(.horizontal, small ? 10 : 14)
+            .padding(.vertical, short ? 5 : (small ? 10 : 14))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(isActive ? palette.selectedPad : palette.idlePad, in: .rect(cornerRadius: ThemeStyle.radius(12)))
             .overlay {
@@ -1567,6 +1676,7 @@ private struct PerformanceStatusBar: View {
     var audioEngine: AudioEngine
     var midiEngine: MIDIEngine
     var remoteHost: KeyframeRemoteHost
+    let book: StageDivision?
 
     private var failedPluginCount: Int {
         audioEngine.channelStrips.reduce(0) { $0 + $1.failedSlots.count }
@@ -1574,6 +1684,20 @@ private struct PerformanceStatusBar: View {
 
     var body: some View {
         ViewThatFits(in: .horizontal) {
+            if let book {
+                HStack(spacing: book.gap) {
+                    HStack(spacing: 12) {
+                        audioStatus
+                        SetlistNotice()
+                    }
+                    .frame(width: book.start - 16)
+                    HStack(spacing: 12) {
+                        otherStatus
+                        Spacer(minLength: 0)
+                        load
+                    }
+                }
+            }
             HStack(spacing: 18) {
                 audioStatus
                 otherStatus
@@ -1684,6 +1808,20 @@ private struct MIDIInputStatus: View {
 }
 
 enum PerformanceSplit {
+    static func stacks(size: CGSize, guitar: Bool) -> Bool {
+        if guitar, size.width < 740, size.height >= 400, size.height >= size.width * 0.8 { return true }
+        return size.width < 1_100 && size.height > size.width
+    }
+
+    /// Give a new guitar rig enough space for the whole bank where possible.
+    /// A saved user adjustment always wins when the divider is available.
+    static func defaultRatio(available: CGFloat, stacked: Bool, guitarChannels: Int) -> Double {
+        guard !stacked, available > 0, (2...7).contains(guitarChannels) else { return 0.6 }
+        let bank = 8 + CGFloat(guitarChannels) * 72
+        guard bank <= available * 0.7 else { return 0.6 }
+        return min(0.6, 1 - (bank + 1) / available)
+    }
+
     /// A compact strip can have four 44-point controls including Retry and
     /// a 16-point readout. Reduce its four gaps and inner/outer padding first.
     static func stripSpacing(height: CGFloat) -> CGFloat {

@@ -41,11 +41,11 @@ From the repository root, run `swift run --package-path KeyframeKit keyframe hel
 3. Run `sync-ipad` when ready to send **all** setlists. It uses available iCloud Drive and nearby connections. For nearby sync, keep Keyframe open on the iPad.
 4. On the iPad, check the delivery under **Mac setlists**. Save any live changes before choosing **Open**. Receiving a setlist leaves the current performance alone. A receipt confirms delivery, but the sound still needs a rehearsal with the intended devices.
 
-## Acoustic guitar and iPad sounds
+## Acoustic guitar and mobile sounds
 
-Keyframe can host Bloom as an AUv3 on your guitar input and use its MIDI output to play up to six parts per song. You can also recall a patch from a keyboard without using Bloom. On the iPad, open **Mac setlists → Sounds** to inspect plug-ins or make short previews while audio is stopped. On the Mac, use Studio’s **Sounds** pane to hear previews and apply a patch directly to the selected cue. The separate **Setlist → iPad Sounds…** browser still supports copying an element for the CLI.
+Keyframe can host Bloom as an AUv3 on your guitar input and use its MIDI output to play up to six parts per song. If your pickup uses one jack on a stereo interface, [choose that jack](docs/Guitar-and-sounds.md#choose-one-input-for-an-acoustic-pickup) to center the guitar before effects. You can also recall a patch from a keyboard without using Bloom. On your iPhone or iPad, open **Mac setlists → Sounds** to inspect plug-ins or make short previews while audio is stopped. On the Mac, use Studio’s **Sounds** pane to hear previews and apply a patch directly to the selected cue. The separate **Setlist → iPad Sounds…** browser still supports copying an element for the CLI.
 
-See [Guitar, patches and soundcheck](docs/Guitar-and-sounds.md) for setup, a working KeyframeKit example and the stage controls.
+To [start without a Mac](docs/Guitar-and-sounds.md#start-a-guitar-session-without-a-mac), choose **Play → Edit → Settings → Session → New acoustic session**. This saves a separate set without changing the one you’re playing. A fresh install also offers **Set up acoustic guitar** in Edit. For iPhone Duo, use an iPhone-compatible Bloom build and follow the [Duo soundcheck](docs/Guitar-and-sounds.md#soundcheck-with-iphone-duo). The [offline rehearsal](docs/UI-walkthrough.md#rehearse-a-guitar-set-on-iphone-duo) uses a disposable set.
 
 ## Mac sessions
 

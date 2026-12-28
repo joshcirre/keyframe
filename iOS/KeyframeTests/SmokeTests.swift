@@ -319,6 +319,62 @@ final class PerformanceLayoutTests: XCTestCase {
         }
         XCTAssertEqual(PerformanceSplit.limits(available: 0, stacked: true), 0.5...0.5)
     }
+
+    func testStageSplitUsesTheLocalFoldIncludingItsMargins() throws {
+        let book = CGSize(width: 867, height: 493)
+        let vertical = CGRect(x: 455.5, y: -110, width: 40, height: 669)
+        let split = try XCTUnwrap(StageDivision(size: book, frame: vertical))
+        XCTAssertFalse(split.stacked)
+        XCTAssertEqual(split.start, 455.5)
+        XCTAssertEqual(split.gap, 40)
+        XCTAssertEqual(split.end, 371.5)
+
+        let tall = CGSize(width: 669, height: 622)
+        let horizontal = CGRect(x: 0, y: 211.5, width: 669, height: 40)
+        let table = try XCTUnwrap(StageDivision(size: tall, frame: horizontal))
+        XCTAssertTrue(table.stacked)
+        XCTAssertEqual(table.start, 211.5)
+        XCTAssertEqual(table.end, 370.5)
+        // A stale region from a different orientation can't move controls offscreen.
+        XCTAssertNil(StageDivision(size: book, frame: horizontal))
+        XCTAssertNil(StageDivision(size: tall, frame: vertical))
+        XCTAssertNil(StageDivision(size: tall, frame: .zero))
+        XCTAssertNil(StageDivision(size: book, frame: vertical.offsetBy(dx: 500, dy: 0)))
+    }
+
+    func testGuitarStageFitsTheDryInputAndFourParts() {
+        for size in [CGSize(width: 382, height: 431), CGSize(width: 669, height: 622)] {
+            XCTAssertTrue(PerformanceSplit.stacks(size: size, guitar: true))
+        }
+        XCTAssertFalse(PerformanceSplit.stacks(size: CGSize(width: 867, height: 493), guitar: true))
+        let ratio = PerformanceSplit.defaultRatio(available: 823, stacked: false, guitarChannels: 5)
+        let widths: [CGFloat] = [382, 371.5, CGFloat(823 * (1 - ratio)), 669]
+        for width in widths {
+            let minimum = MixerStripLayout.stageMinimum(width: width, count: 5, compact: true, guitar: true)
+            let bank = MixerStripLayout(available: width, count: 5, minimum: minimum, maximum: 216)
+            XCTAssertEqual(bank.visible, 5)
+            XCTAssertGreaterThanOrEqual(bank.width - 2 * 4 - 4 - 6, 44)
+            XCTAssertEqual((bank.width + 8) * 5 + 8, width, accuracy: 0.01)
+        }
+        XCTAssertEqual(MixerStripLayout.stageMinimum(width: 350, count: 5, compact: true, guitar: true), 98)
+        XCTAssertEqual(MixerStripLayout.stageMinimum(width: 382, count: 5, compact: true, guitar: false), 98)
+        XCTAssertEqual(PerformanceSplit.defaultRatio(available: 823, stacked: false, guitarChannels: 0), 0.6)
+    }
+
+    func testShortGuitarBanksUseCompleteRowsOfPads() {
+        for size in [CGSize(width: 382, height: 153), CGSize(width: 669, height: 211.5),
+                     CGSize(width: 181, height: 219), CGSize(width: 455.5, height: 493),
+                     CGSize(width: 669, height: 346.8)] {
+            let grid = PresetGridMetrics(count: 12, size: size, guitar: true)
+            let available = size.height - grid.inset * 2 + grid.gap
+            let rows = available / (grid.cellHeight + grid.gap)
+            XCTAssertGreaterThanOrEqual(grid.columns, size.width < 200 ? 1 : 2)
+            XCTAssertGreaterThanOrEqual(grid.cellHeight, 66)
+            XCTAssertGreaterThanOrEqual(rows, 2)
+            XCTAssertEqual(rows, rows.rounded(), accuracy: 0.001)
+            if size.height > 300 { XCTAssertGreaterThanOrEqual(Int(rows.rounded()) * grid.columns, 12) }
+        }
+    }
 }
 
 final class ChordMapEditingTests: XCTestCase {

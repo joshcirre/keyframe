@@ -176,7 +176,7 @@ final class SetlistConverterTests: XCTestCase {
         let result = convert([song, song], template: template)
 
         XCTAssertEqual(result.session.channels, template.channels)
-        let expected = ["not on this iPad", "not an instrument", "2 channels have that name", "did not have", "no plugin or channel"]
+        let expected = ["not on this device", "not an instrument", "2 channels have that name", "did not have", "no plugin or channel"]
         XCTAssertEqual(result.problems.count, expected.count, "\(result.problems)")
         for (problem, text) in zip(result.problems, expected) {
             XCTAssertTrue(problem.contains(text) && problem.contains("Way Maker"), problem)

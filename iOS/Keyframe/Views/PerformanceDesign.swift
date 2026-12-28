@@ -288,13 +288,15 @@ extension View {
 
 /// These affect live inputs only. Keep the player, channel and settings in agreement.
 enum LiveInputWarning {
-    case permission, pending, feedback
+    case permission, pending, feedback, jack, unavailable
 
     var stageLabel: String {
         switch self {
         case .permission: "Mic access off · Check Settings"
         case .pending: "Waiting for mic access"
         case .feedback: "Input muted · Use headphones"
+        case .jack: "Input jack offline"
+        case .unavailable: "No audio input"
         }
     }
 
@@ -303,6 +305,8 @@ enum LiveInputWarning {
         case .permission: "Microphone access is off. In Settings, open Privacy & Security → Microphone and turn on Keyframe."
         case .pending: "Allow microphone access to play live inputs. Instruments can still play."
         case .feedback: "Audio input muted to prevent feedback. Connect headphones or an audio interface."
+        case .jack: "A saved input jack is unavailable. Its channel is silent. Reconnect the interface or stop audio in Edit and choose another jack."
+        case .unavailable: "No audio input is connected. Check the interface and the input route before playing."
         }
     }
 
@@ -311,6 +315,8 @@ enum LiveInputWarning {
         case .permission: "audio.permission"
         case .pending: "audio.request"
         case .feedback: "audio.feedback"
+        case .jack: "audio.jack"
+        case .unavailable: "audio.noInput"
         }
     }
 }
@@ -320,7 +326,9 @@ extension AudioEngine {
         guard channelStrips.contains(where: { $0.kind == .audioInput }) else { return nil }
         if inputPermission == .denied { return .permission }
         if inputPermission != .granted { return .pending }
-        return isInputSilenced ? .feedback : nil
+        if isInputSilenced { return .feedback }
+        if channelStrips.contains(where: { $0.kind == .audioInput && $0.jackUnavailable }) { return .jack }
+        return isRunning && !hasLiveInput ? .unavailable : nil
     }
 }
 
@@ -443,11 +451,52 @@ struct PresetTitles {
     }
 }
 
+/// A system division is in the local view's coordinates. Its frame already
+/// includes the touch margins. Ignore stale geometry during a rotation.
+struct StageDivision: Equatable {
+    let stacked: Bool
+    let start: CGFloat
+    let gap: CGFloat
+    let end: CGFloat
+
+    init?(size: CGSize, frame: CGRect) {
+        let horizontal = frame.width > frame.height
+        let span = horizontal ? size.height : size.width
+        let first = horizontal ? frame.minY : frame.minX
+        let last = horizontal ? frame.maxY : frame.maxX
+        let crosses = horizontal
+            ? frame.minX <= 1 && frame.maxX >= size.width - 1
+            : frame.minY <= 1 && frame.maxY >= size.height - 1
+        guard crosses, first >= 44, last - first > 0, span - last >= 44 else { return nil }
+        stacked = horizontal
+        start = first
+        gap = last - first
+        end = span - last
+    }
+
+    init?(_ geometry: GeometryProxy) {
+        #if compiler(>=6.4.1)
+        if #available(iOS 27.1, *), let region = geometry.reservedRegions(kind: .division).first {
+            self.init(size: geometry.size, frame: region.frame)
+            return
+        }
+        #endif
+        return nil
+    }
+}
+
 /// Both mixers have eight points between strips and at each edge.
 /// Use the available width for whole controls at both ends of a wide bank.
 struct MixerStripLayout {
     let visible: Int
     let width: CGFloat
+
+    /// A guitar and up to six parts. Use narrower strips only when that
+    /// makes the entire band reachable. Larger banks keep scrolling by strip.
+    static func stageMinimum(width: CGFloat, count: Int, compact: Bool, guitar: Bool) -> CGFloat {
+        if guitar, (2...7).contains(count), width >= 8 + CGFloat(count) * (64 + 8) { return 64 }
+        return compact && count <= 4 ? 82 : 98
+    }
 
     init(available: CGFloat, count: Int, minimum: CGFloat, maximum: CGFloat) {
         let capacity = max(1, Int((available - 8) / (minimum + 8)))
@@ -464,13 +513,13 @@ struct PresetGridMetrics {
     let gap: CGFloat
     let inset: CGFloat
 
-    init(count: Int, size: CGSize) {
+    init(count: Int, size: CGSize, guitar: Bool = false) {
         let small = size.width < 400 || size.height < 300
         let gap: CGFloat = small ? 6 : 10
-        let inset: CGFloat = small ? 8 : 14
+        let inset: CGFloat = small ? (guitar ? 7 : 8) : 14
         let width = max(1, size.width - 2 * inset)
         let height = max(1, size.height - 2 * inset)
-        let minWidth: CGFloat = small ? 134 : 155
+        let minWidth: CGFloat = small || (guitar && count > 6) ? 134 : 155
         let minHeight: CGFloat = small ? 96 : 108
         let items = max(1, count)
         let maxColumns = min(items, max(1, Int((width + gap) / (minWidth + gap))))
@@ -490,7 +539,15 @@ struct PresetGridMetrics {
         // Recover the final row when a few points per pad avoid scrolling.
         let fitted = (height + gap) / CGFloat(rows) - gap
         let floor = fitted >= 100 ? min(minHeight, 100) : minHeight
-        self.cellHeight = max(floor, min(230, fitted))
+        // Fit whole rows next to the live guitar controls. Only short banks
+        // use the condensed, single-line version of the pad.
+        if guitar, rows >= 2 {
+            let minimum: CGFloat = size.height < 300 ? 66 : 96
+            let visible = min(rows, max(1, Int((height + gap) / (minimum + gap))))
+            self.cellHeight = max(minimum, min(230, (height + gap) / CGFloat(visible) - gap))
+        } else {
+            self.cellHeight = max(floor, min(230, fitted))
+        }
         self.gap = gap
         self.inset = inset
     }
@@ -866,6 +923,7 @@ extension ChannelConfiguration {
     func inputNotice(audio: AudioEngine, midi: MIDIEngine) -> InputNotice? {
         if kind == .audioInput {
             if audio.inputPermission == .denied { return .micDenied }
+            if audio.channel(id: id)?.jackUnavailable == true { return .audioOffline }
             return inputIsOffline(audio: audio, midi: midi) ? .audioOffline : nil
         }
         guard instrument != nil else { return .missingInstrument }

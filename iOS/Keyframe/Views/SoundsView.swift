@@ -82,7 +82,7 @@ struct SoundsView: View {
             Button("Cancel", role: .cancel) {}
             Button("Make previews") { catalog.start(audibleUnits, previews: true, sync: sync) }
         } message: {
-            Text("Keyframe will play test notes through \(audibleUnits.count) plug-in\(audibleUnits.count == 1 ? "" : "s") offline. Effects use the same felt keys phrase. Each clip uses about 75 KB in iCloud Drive or on this iPad when iCloud is off. Paired Macs can request saved previews. Large libraries may take a while. Keep this page open. Your microphone is never recorded.")
+            Text("Keyframe will play test notes through \(audibleUnits.count) plug-in\(audibleUnits.count == 1 ? "" : "s") offline. Effects use the same felt keys phrase. Each clip uses about 75 KB in iCloud Drive or on this device when iCloud is off. Paired Macs can request saved previews. Large libraries may take a while. Keep this page open. Your microphone is never recorded.")
         }
         .alert("Stop live audio?", isPresented: $stopAudio) {
             Button("Cancel", role: .cancel) {}
@@ -127,7 +127,7 @@ struct SoundsView: View {
                 } else if catalog.checksAllowed {
                     EditorHelp("Paired Macs can play test chords through copies of your instruments and inserts while this page is open. Only the rendered audio is returned. Your microphone stays off.")
                 } else {
-                    EditorHelp("Let a paired Mac try sounds on this iPad until you leave this page. Your microphone stays off.")
+                    EditorHelp("Let a paired Mac try sounds on this device until you leave this page. Your microphone stays off.")
                 }
             }
             if !catalog.checksAllowed && catalog.checking == nil {

@@ -1,6 +1,32 @@
 #if KEYFRAME_TESTS || (DEBUG && targetEnvironment(simulator))
 import AVFoundation
 
+enum GuitarTestSignal {
+    // One second of a sustained G triad with four harmonics. No recorded audio.
+    static let chord: [Float] = (0..<48_000).map { frame -> Float in
+        let t = 2 * Double.pi * Double(frame) / 48000
+        var v = 0.0
+        for frequency in [196, 247, 294] {
+            for h in 1...4 { v += 0.038 / Double(h) * sin(t * Double(frequency * h)) }
+        }
+        return Float(v)
+    }
+
+    // Bloom intentionally lets the pulse stop if the player stops strumming.
+    // Give the interactive rig a fresh attack every two beats. Keep the
+    // sustained chord above for the jack isolation and long render tests.
+    static let rehearsalBPM = 86
+    static let strums: [Float] = {
+        let frames = Int((48_000.0 * 120 / Double(rehearsalBPM)).rounded())
+        return (0..<frames).map { frame in
+            let attack = min(1, Float(frame) / 144)
+            let release = min(1, Float(frames - 1 - frame) / 960)
+            let decay = exp(-Float(frame) / 24_000)
+            return chord[frame % chord.count] * attack * decay * release
+        }
+    }()
+}
+
 /// An effect with no state to save.
 final class StatelessUnit: AUAudioUnit {
     private var inputs: AUAudioUnitBusArray!
@@ -33,8 +59,14 @@ import SwiftUI
 enum Walkthrough {
     // Reopening the rehearsal app from its Home Screen icon must still start
     // in an isolated session, even after the launch environment has gone away.
-    nonisolated static let scenario = ProcessInfo.processInfo.environment["KEYFRAME_UI_SCENARIO"]
-        ?? (Bundle.main.bundleIdentifier == "com.keyframe.qa.rehearsal" ? "stage" : nil)
+    nonisolated static let scenario: String? = {
+        if let requested = ProcessInfo.processInfo.environment["KEYFRAME_UI_SCENARIO"] { return requested }
+        switch Bundle.main.bundleIdentifier {
+        case "com.keyframe.qa.rehearsal": return "stage"
+        case "com.keyframe.qa.rehearsal.guitar": return "duo-guitar"
+        default: return nil
+        }
+    }()
     nonisolated static var enabled: Bool { scenario != nil }
 
     static let keyboardProbe = scenario == "keys" || scenario == "mac-show" ||
@@ -120,6 +152,36 @@ enum Walkthrough {
 
     static func useTestControllers(_ midi: MIDIEngine) {
         midi.updateSourceNames([1: "Stage keys", 2: "Foot controller"])
+        if scenario == "duo-guitar" {
+            func footswitch(_ event: String, cc: Int) {
+                onSignal(event) {
+                    midi.receive([.init(status: 0xB2, data1: UInt8(cc), data2: 127),
+                                  .init(status: 0xB2, data1: UInt8(cc), data2: 0)], from: 2)
+                }
+            }
+            for (index, action) in MIDIEngine.GuitarAction.allCases.enumerated() {
+                let number = 80 + index
+                let input = ControlMIDIInput(messageType: .controlChange, number: number, channel: 3, sourceName: "Foot controller")
+                precondition(midi.mapGuitarAction(action, input: input) == nil)
+                footswitch(action.rawValue, cc: number)
+            }
+            midi.panicCC = 83
+            midi.panicCCChannel = 3
+            midi.panicCCSourceName = "Foot controller"
+            footswitch("panic", cc: 83)
+            onSignal("bloom-disconnected") {
+                let engine = AudioEngine.shared
+                guard let scene = engine.bloom.scene,
+                      let guitar = engine.channel(id: scene.inputID),
+                      let unit = guitar.effectSlots.first(where: { $0.id == scene.effectID })?.audioUnit
+                else { return }
+                NotificationCenter.default.post(
+                    name: Notification.Name(kAudioComponentInstanceInvalidationNotification as String),
+                    object: unit.auAudioUnit
+                )
+            }
+            return
+        }
         if keyboardProbe {
             onSignal("keys-on") { midi.receive([.init(status: 0x90, data1: 60, data2: 110)], from: 1) }
             onSignal("keys-up") { midi.receive([.init(status: 0x80, data1: 60, data2: 0)], from: 1) }
@@ -180,21 +242,41 @@ enum Walkthrough {
         let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
         try! graph.enableManualRenderingMode(.offline, format: format, maximumFrameCount: 512)
         if keyboardProbe { probeGraph = graph }
-        if scenario == "probe" || scenario == "routes" {
+        let guitarProbe = ProcessInfo.processInfo.environment["KEYFRAME_UI_PROBE"] == "guitar"
+        if scenario == "probe" || scenario == "routes" || scenario == "duo-guitar" || guitarProbe {
             // AVAudioInputNode can request more frames than the 512-frame render block.
             // Supply the same 4k reserve as the offline audio tests. No hardware is opened.
-            let mono = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1)!
-            let signal = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: 4_096)!
-            for frame in 0..<4_096 {
-                signal.floatChannelData![0][frame] = 0.4 * sin(2 * Float.pi * Float(frame) / 128)
+            let separateJacks = ProcessInfo.processInfo.environment["KEYFRAME_UI_PROBE"] == "stereo"
+            let input = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: separateJacks ? 2 : 1)!
+            let signal = AVAudioPCMBuffer(pcmFormat: input, frameCapacity: 4_096)!
+            let cycle = scenario == "duo-guitar" && !guitarProbe && !separateJacks ? GuitarTestSignal.strums : []
+            var cursor = 0
+            if cycle.isEmpty {
+                for frame in 0..<4_096 {
+                    signal.floatChannelData![0][frame] = 0.4 * sin(2 * Float.pi * Float(frame) / 128)
+                    if separateJacks { signal.floatChannelData![1][frame] = 0.25 * signal.floatChannelData![0][frame] }
+                }
             }
-            let installed = graph.inputNode.setManualRenderingInputPCMFormat(mono) { frames in
+            let installed = graph.inputNode.setManualRenderingInputPCMFormat(input) { frames in
                 guard frames <= signal.frameCapacity else { return nil }
                 signal.frameLength = frames
+                if !cycle.isEmpty {
+                    let samples = signal.floatChannelData![0]
+                    for frame in 0..<Int(frames) {
+                        samples[frame] = cycle[cursor]
+                        cursor = cursor + 1 == cycle.count ? 0 : cursor + 1
+                    }
+                }
                 return UnsafePointer(signal.audioBufferList)
             }
             precondition(installed)
             probeGraph = graph
+            if !cycle.isEmpty { rehearseGuitar(on: graph) }
+            if separateJacks {
+                onSignal("fallback-mic") {
+                    AudioEngine.shared.updateInputPort(.init(id: "other", name: "Other microphone", channelCount: 2))
+                }
+            }
             onSignal("speaker") {
                 AudioEngine.shared.silenceInputIfNeeded(inputs: [.builtInMic], outputs: [.builtInSpeaker])
             }
@@ -208,6 +290,18 @@ enum Walkthrough {
             return AudioEngine(engine: graph, usesAudioSession: false, pluginLoadTimeout: 30) { description, complete in
                 if description.componentSubType == kAudioUnitSubType_MIDISynth {
                     onSignal("finish-synth") { complete(nil, nil) }
+                } else {
+                    AVAudioUnit.instantiate(with: description, options: [], completionHandler: complete)
+                }
+            }
+        }
+        if scenario == "duo-guitar", ProcessInfo.processInfo.environment["KEYFRAME_UI_RETRY_BLOOM"] == "1" {
+            // Fail one load deterministically, then use the actual extension when the player retries.
+            var firstInsert = true
+            return AudioEngine(engine: graph, usesAudioSession: false, pluginLoadTimeout: 30) { description, complete in
+                if description.componentType == kAudioUnitType_Effect && firstInsert {
+                    firstInsert = false
+                    complete(nil, PluginLoadError.timedOut)
                 } else {
                     AVAudioUnit.instantiate(with: description, options: [], completionHandler: complete)
                 }
@@ -236,7 +330,10 @@ enum Walkthrough {
                 }
             }
         }
-        return AudioEngine(engine: graph, usesAudioSession: false)
+        // Cold launching a separate AU process can take longer on Simulator
+        // when several devices are running. Keep production timeouts intact.
+        return AudioEngine(engine: graph, usesAudioSession: false,
+                           pluginLoadTimeout: scenario == "duo-guitar" || guitarProbe ? 30 : 10)
     }
 
     static func library() -> SessionStore {
@@ -258,6 +355,18 @@ enum Walkthrough {
             onSignal("storage-ready") { try! FileManager.default.removeItem(at: obstruction) }
         }
         guard !["empty", "restore", "recovery"].contains(scenario) else { return store }
+        if scenario == "duo-guitar" {
+            do {
+                store.currentSession = try SetlistConverter.acousticSession(
+                    name: "Acoustic rehearsal", titles: ["Morning Light", "Mountain Road", "The Long Way Home"],
+                    key: MusicalKey("G"), tempo: GuitarTestSignal.rehearsalBPM, master: 1,
+                    plugins: DeviceInventory.Plugin.guitarPlugins()
+                )
+            } catch {
+                store.recoveryMessage = error.localizedDescription
+            }
+            return store
+        }
         if scenario == "probe" {
             let channel = ChannelConfiguration(kind: .audioInput, name: "Line check")
             let songs = ["Full", "Half", "Muted"].enumerated().map { index, title in
@@ -359,6 +468,25 @@ enum Walkthrough {
     }
 
     private static weak var probeGraph: AVAudioEngine?
+
+    /// In the interactive simulator demo, keep Bloom and the meters receiving
+    /// frames while the player switches displays. Never open an output device.
+    /// Automated output probes advance the graph themselves.
+    private static func rehearseGuitar(on graph: AVAudioEngine) {
+        Task { @MainActor [weak graph] in
+            guard let format = graph?.manualRenderingFormat,
+                  let block = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 512) else { return }
+            let interval = Duration.seconds(2_048 / format.sampleRate)
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: interval) } catch { return }
+                guard let graph else { return }
+                guard graph.isRunning, UIApplication.shared.applicationState == .active else { continue }
+                for _ in 0..<4 {
+                    guard (try? graph.renderOffline(512, to: block)) == .success else { break }
+                }
+            }
+        }
+    }
 
     /// XCUITest asks the same running graph for output after each interaction.
     /// Return the peak from the final block, after the mixer's gain ramp has settled.

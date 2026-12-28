@@ -87,13 +87,58 @@ struct SetlistConverter {
         if !problems.contains(problem) { problems.append(problem) }
     }
 
+    static func checkGuitarPlugins(_ plugins: [DeviceInventory.Plugin]) throws {
+        guard plugins.contains(where: { $0.id == GuitarSetup.bloomID && $0.kind == .effect }) else {
+            throw LibraryError("Bloom is missing. Install a version of Bloom for this device, then check again.")
+        }
+        guard plugins.contains(where: { $0.id == SoundPatch.samplerID && $0.kind == .instrument }) else {
+            throw LibraryError("Apple’s sampler is unavailable. Check the installed instruments and try again.")
+        }
+    }
+
+    /// Use the same library, routing and mix rules as a guitar set delivered
+    /// by Studio. Starting locally requires only Bloom and Apple's sampler.
+    static func acousticSession(name: String, titles: [String], key: MusicalKey, tempo: Int,
+                                master: Float, plugins: [DeviceInventory.Plugin]) throws -> Session {
+        try checkGuitarPlugins(plugins)
+        guard !titles.isEmpty, (40...240).contains(tempo) else {
+            throw LibraryError("Choose a song and a tempo from 40 to 240 BPM.")
+        }
+        let voices: [(BloomPart, SoundPatch.Voice)] = [
+            (.pad, .halo), (.bass, .bass), (.synth, .pulse), (.steel, .steel)
+        ]
+        let entries = try titles.map { title in
+            var entry = StudioEntry(title: title)
+            entry.song.key = key
+            entry.song.bpm = Double(tempo)
+            for cue in ["Intro", "Verse", "Chorus", "Ending"] { entry.song.addSection(cue) }
+            for (index, voice) in voices.enumerated() {
+                var layer = Element.instrument(SoundPatch.samplerID, name: voice.1.name, patch: SoundPatch(voice: voice.1))
+                layer.setPart(voice.0)
+                layer.bloomSlot = index + 1
+                layer.bloomStyle = voice.0 == .synth ? .eighths : .simple
+                try entry.song.addLayer(layer, in: 2, level: 0.5)
+            }
+            entry.song.setLevel(0.5, for: SoundPatch.Voice.halo.name, in: 0)
+            for voice in [SoundPatch.Voice.halo, .bass] { entry.song.setLevel(0.5, for: voice.name, in: 1) }
+            for voice in [SoundPatch.Voice.halo, .steel] { entry.song.setLevel(0.5, for: voice.name, in: 3) }
+            return entry
+        }
+        var draft = StudioDraft(name: name, entries: entries)
+        draft.guitar = GuitarSetup(level: 0.74)
+        let result = convert(draft.setlist, songs: entries.map(\.song),
+                             template: Session(masterVolume: master), plugins: plugins)
+        if let issue = result.problems.first { throw LibraryError(issue) }
+        return result.session
+    }
+
     // MARK: - Channels
 
     /// Work on the imported copy only. Never double the dry signal, discard
     /// the player's effects, or switch to another input on a naming mismatch.
     private mutating func prepareGuitar(_ setup: GuitarSetup) {
         guard let plugin = plugins.first(where: { $0.id == GuitarSetup.bloomID && $0.kind == .effect }) else {
-            report("Install Bloom on the iPad, then open Keyframe to get the guitar setup.")
+            report("Install Bloom on this device, then reopen the guitar set in Keyframe.")
             return
         }
         let inputs = channels.indices.filter { channels[$0].kind == .audioInput }
@@ -189,7 +234,7 @@ struct SetlistConverter {
                 return channel.id
             }
             report(matches.isEmpty
-                ? "\(label) uses the channel \"\(name)\", which this iPad did not have."
+                ? "\(label) uses the channel \"\(name)\", which this device did not have."
                 : "\(label) uses the channel \"\(name)\", but \(matches.count) channels have that name.")
         }
 
@@ -198,7 +243,7 @@ struct SetlistConverter {
             return nil
         }
         let plugin = plugins.first { $0.id == id }
-        if plugin == nil { report("\(label) needs the plugin \(id), which is not on this iPad.") }
+        if plugin == nil { report("\(label) needs the plugin \(id), which is not on this device.") }
 
         let hosts = template.channels.filter {
             $0.kind == .instrument && $0.instrument?.inventoryID == id && $0.bloomSlot == slot &&
@@ -336,7 +381,7 @@ extension SetlistConverter {
         let scenes = session.songs.compactMap(\.bloom)
         let bloomChannels = Set(scenes.flatMap { $0.lanes.map(\.channelID) })
         if !scenes.isEmpty {
-            if !installed.contains(GuitarSetup.bloomID) { problems.append("Bloom is missing from the iPad.") }
+            if !installed.contains(GuitarSetup.bloomID) { problems.append("Bloom is missing from this device.") }
             if scenes.contains(where: { scene in
                 !session.channels.contains { channel in
                     channel.id == scene.inputID && channel.kind == .audioInput &&
@@ -347,7 +392,7 @@ extension SetlistConverter {
         for channel in session.channels where channel.kind == .instrument && heard.contains(where: { $0.channelIDs.contains(channel.id) }) {
             if let instrument = channel.instrument {
                 if !installed.contains(instrument.inventoryID) {
-                    problems.append("The channel \"\(channel.name)\" needs \(instrument.name), which is not on this iPad.")
+                    problems.append("The channel \"\(channel.name)\" needs \(instrument.name), which is not on this device.")
                 }
             } else {
                 problems.append("The channel \"\(channel.name)\" has no instrument.")
@@ -386,6 +431,20 @@ extension PluginConfiguration {
     /// What a Mac calls this plugin.
     var inventoryID: String {
         DeviceInventory.Plugin.Codes(type: componentType, subtype: componentSubType, manufacturer: componentManufacturer).id
+    }
+}
+
+extension SessionStore {
+    var nextAcousticName: String {
+        "Acoustic".unique(among: savedSessions.map(\.name) + [currentSession.name])
+    }
+
+    /// Build independently of the current channels, MIDI mappings and plug-in
+    /// state. Only the master level carries across to the new rig.
+    func makeAcousticSession(key: MusicalKey, tempo: Int, plugins: [DeviceInventory.Plugin]) throws -> Session {
+        let name = nextAcousticName
+        return try SetlistConverter.acousticSession(name: name, titles: [name], key: key, tempo: tempo,
+                                                   master: currentSession.masterVolume, plugins: plugins)
     }
 }
 

@@ -15,58 +15,40 @@ struct ModeSelectionView: View {
 
     var body: some View {
         GeometryReader { proxy in
-            let wide = proxy.size.width >= 850 && proxy.size.height > 440 && !typeSize.isAccessibilitySize
-            let short = proxy.size.height < 470
-            ScrollView {
-                let layout = wide ? AnyLayout(HStackLayout(spacing: 56)) : AnyLayout(VStackLayout(spacing: short ? 16 : 36))
+            if let fold = StageDivision(proxy) {
+                // Play and both setup buttons stay together on the lower or trailing display.
+                let layout = fold.stacked ? AnyLayout(VStackLayout(spacing: fold.gap)) : AnyLayout(HStackLayout(spacing: fold.gap))
                 layout {
-                    VStack(alignment: wide ? .leading : .center, spacing: 12) {
-                        if short || typeSize.isAccessibilitySize {
-                            ViewThatFits(in: .horizontal) {
-                                HStack(spacing: 18) {
-                                    KeyframeWordmark()
-                                    appearanceButton
-                                }
-                                VStack(spacing: 10) {
-                                    KeyframeWordmark()
-                                    appearanceButton
-                                }
-                            }
-                        } else {
-                            KeyframeWordmark()
-                            Text("Version \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.1")")
-                                .panelFont(.footnote.monospacedDigit())
-                                .foregroundStyle(ThemeColors.stage.secondaryText)
-                            appearanceButton
-                        }
+                    ScrollView {
+                        branding(wide: false, short: fold.stacked && fold.start < 240)
+                            .padding(16)
+                            .frame(maxWidth: .infinity, minHeight: fold.stacked ? fold.start : proxy.size.height)
                     }
-                    .frame(maxWidth: wide ? 260 : .infinity, alignment: wide ? .leading : .center)
-
-                    VStack(spacing: short ? 8 : 12) {
-                        ModeButton(icon: "play.fill", title: "Play", subtitle: sessionStore.currentSession.name,
-                                   primary: true, compact: short) {
-                            showingLocalMode = true
-                        }
-                        .accessibilityIdentifier("home.play")
-                        ModeButton(icon: "laptopcomputer.and.ipad", title: "Mac setlists", subtitle: macSyncSubtitle,
-                                   compact: short) {
-                            showingMacSync = true
-                        }
-                        .accessibilityIdentifier("home.sync")
-                        ModeButton(icon: "slider.vertical.3", title: "Remote control",
-                                   subtitle: "Control Keyframe on another device", compact: short) {
-                            showingRemoteMode = true
-                        }
-                        .accessibilityIdentifier("home.remote")
+                    .frame(width: fold.stacked ? nil : fold.start, height: fold.stacked ? fold.start : nil)
+                    ScrollView {
+                        let height = fold.stacked ? fold.end : proxy.size.height
+                        modes(short: height < 374)
+                            .padding(16)
+                            .frame(maxWidth: .infinity, minHeight: height)
                     }
-                    .frame(maxWidth: typeSize.isAccessibilitySize ? 760 : 480)
                 }
-                .padding(.horizontal, wide ? 40 : 20)
-                .padding(.vertical, short ? 12 : 32)
-                .frame(maxWidth: 960)
-                .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+                .scrollBounceBehavior(.basedOnSize)
+            } else {
+                let wide = proxy.size.width >= 850 && proxy.size.height > 440 && !typeSize.isAccessibilitySize
+                let short = proxy.size.height < 470
+                ScrollView {
+                    let layout = wide ? AnyLayout(HStackLayout(spacing: 56)) : AnyLayout(VStackLayout(spacing: short ? 16 : 36))
+                    layout {
+                        branding(wide: wide, short: short)
+                        modes(short: short)
+                    }
+                    .padding(.horizontal, wide ? 40 : 20)
+                    .padding(.vertical, short ? 12 : 32)
+                    .frame(maxWidth: 960)
+                    .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+                }
+                .scrollBounceBehavior(.basedOnSize)
             }
-            .scrollBounceBehavior(.basedOnSize)
         }
         .background(ThemeColors.stage.windowBackground.ignoresSafeArea())
         .preferredColorScheme(ThemeColors.stage.scheme)
@@ -99,6 +81,51 @@ struct ModeSelectionView: View {
                 opensPlayAfterSheet = true
             }
         }
+    }
+
+    private func branding(wide: Bool, short: Bool) -> some View {
+        VStack(alignment: wide ? .leading : .center, spacing: 12) {
+            if short || typeSize.isAccessibilitySize {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 18) {
+                        KeyframeWordmark()
+                        appearanceButton
+                    }
+                    VStack(spacing: 10) {
+                        KeyframeWordmark()
+                        appearanceButton
+                    }
+                }
+            } else {
+                KeyframeWordmark()
+                Text("Version \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.1")")
+                    .panelFont(.footnote.monospacedDigit())
+                    .foregroundStyle(ThemeColors.stage.secondaryText)
+                appearanceButton
+            }
+        }
+        .frame(maxWidth: wide ? 260 : .infinity, alignment: wide ? .leading : .center)
+    }
+
+    private func modes(short: Bool) -> some View {
+        VStack(spacing: short ? 8 : 12) {
+            ModeButton(icon: "play.fill", title: "Play", subtitle: sessionStore.currentSession.name,
+                       primary: true, compact: short) {
+                showingLocalMode = true
+            }
+            .accessibilityIdentifier("home.play")
+            ModeButton(icon: "laptopcomputer.and.ipad", title: "Mac setlists", subtitle: macSyncSubtitle,
+                       compact: short) {
+                showingMacSync = true
+            }
+            .accessibilityIdentifier("home.sync")
+            ModeButton(icon: "slider.vertical.3", title: "Remote control",
+                       subtitle: "Control Keyframe on another device", compact: short) {
+                showingRemoteMode = true
+            }
+            .accessibilityIdentifier("home.remote")
+        }
+        .frame(maxWidth: typeSize.isAccessibilitySize ? 760 : 480)
     }
 
     private var appearanceButton: some View {

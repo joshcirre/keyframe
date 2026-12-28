@@ -1,4 +1,14 @@
-# Keyframe MK I
+# Keyframe for iPhone and iPad
+
+Open `Keyframe.xcodeproj` and choose the Keyframe scheme. The player targets iOS 18 or later. Use Xcode with the iOS 27.1 SDK or later for iPhone Duo hinge support. See the [current build and performance guide](../README.md) for setup and the Mac companion.
+
+For guitar, Keyframe hosts the input, the Bloom AUv3 and the instruments. Start with the [acoustic setup](../docs/Guitar-and-sounds.md#start-a-guitar-session-without-a-mac) and the [Duo soundcheck](../docs/Guitar-and-sounds.md#soundcheck-with-iphone-duo). To try the controls without hardware, use the [isolated Duo rehearsal](../docs/UI-walkthrough.md#rehearse-a-guitar-set-on-iphone-duo).
+
+---
+
+# Historical notes for Keyframe MK I
+
+The rest of this page describes the earlier AUM controller. Its project names, signing steps and deployment targets apply to that version.
 
 A custom iOS MIDI controller app designed for live performance with AUM. Features:
 

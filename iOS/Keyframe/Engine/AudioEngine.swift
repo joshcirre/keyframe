@@ -14,6 +14,35 @@ struct AudioOutputPair: Identifiable, Equatable {
     let isAvailable: Bool
 }
 
+/// The running route can negotiate a different buffer than the one we requested.
+/// This is one I/O buffer, not the round-trip delay through the guitar rig.
+struct AudioIOFormat: Equatable {
+    let sampleRate: Double
+    let bufferDuration: TimeInterval
+    let frames: Int
+
+    init?(sampleRate: Double, bufferDuration: TimeInterval) {
+        guard sampleRate.isFinite, sampleRate > 0, bufferDuration.isFinite, bufferDuration > 0,
+              let frames = Int(exactly: (sampleRate * bufferDuration).rounded()), frames > 0 else { return nil }
+        self.sampleRate = sampleRate
+        self.bufferDuration = bufferDuration
+        self.frames = frames
+    }
+}
+
+/// A local soundcheck preference. Playback-only sessions keep the original
+/// request, regardless of the input monitoring setting.
+enum InputBuffer: Int {
+    case standard = 10
+    case short = 5
+
+    static let preferenceKey = "audio.inputBufferMilliseconds"
+
+    func duration(allowsInput: Bool) -> TimeInterval {
+        Double((allowsInput ? self : .standard).rawValue) / 1_000
+    }
+}
+
 /// Where sound is coming out, reduced to what recovery needs to know.
 struct AudioOutputRoute: Equatable {
     let id: String
@@ -78,12 +107,17 @@ final class AudioEngine {
     private(set) var shouldBePlaying = false
 
     private(set) var cpuUsage: Float = 0.0      // App CPU, capped at the capacity of one core
-    private(set) var peakLevel: Float = -60.0
+    private(set) var ioFormat: AudioIOFormat?
+    private(set) var inputBuffer: InputBuffer
+    @ObservationIgnored private let bufferDefaults: UserDefaults?
+    @ObservationIgnored private var bufferRequestPending = false
+    var canChangeInputSetup: Bool { status == .stopped && !shouldBePlaying && !isRestoringPlugins }
     private(set) var isRestoringPlugins = false
     private(set) var restorationProgress: String = ""
-    private(set) var currentInputName = "No Input"
+    private(set) var currentInput: AudioRoutePort?
+    var currentInputName: String { currentInput?.name ?? "No Input" }
     private(set) var currentOutputName = "Main Output"
-    private(set) var inputChannelCount = 0
+    var inputChannelCount: Int { currentInput?.channelCount ?? 0 }
     private(set) var outputChannelCount = 2
     private(set) var availableAudioInputs: [AudioRoutePort] = []
     private(set) var availableOutputPairs: [AudioOutputPair] = [
@@ -100,11 +134,14 @@ final class AudioEngine {
     /// True while audio channels are kept silent because they would feed back.
     var isInputSilenced: Bool { isFeedbackRoute && channelStrips.contains { $0.kind == .audioInput } }
 
+    var hasLiveInput: Bool { inputChannelCount > 0 && connectedInputFormat != nil }
+
     /// A running output alone cannot drive Bloom. The button, pedal and
     /// plug-in editor must agree, even when iOS keeps the keys playing.
     var canArmBloom: Bool {
-        isRunning && inputPermission == .granted && !isInputSilenced &&
-            connectedInputFormat != nil && bloom.scene != nil && bloom.issue == nil
+        guard let scene = bloom.scene, let guitar = channel(id: scene.inputID) else { return false }
+        return isRunning && inputPermission == .granted && !isInputSilenced &&
+            hasLiveInput && !guitar.jackUnavailable && bloom.issue == nil
     }
 
     /// Goes up with every restore, so results from an older one can be ignored.
@@ -149,6 +186,7 @@ final class AudioEngine {
     // Formats the graph was last connected with
     @ObservationIgnored private var connectedOutputFormat: AVAudioFormat?
     @ObservationIgnored private var connectedInputFormat: AVAudioFormat?
+    @ObservationIgnored private var connectedInputPort: AudioRoutePort?
 
     // Recovery
     @ObservationIgnored private var activeOutput: AudioOutputRoute?
@@ -162,9 +200,12 @@ final class AudioEngine {
     
     // MARK: - Metering
 
-    private var meteringTimer: Timer?
-    private var cpuTimer: Timer?
-    @ObservationIgnored private let meter = SignalMeter()
+    @ObservationIgnored private var meteringTimer: Timer?
+    @ObservationIgnored private var statusTimer: Timer?
+    @ObservationIgnored private var showingLevels = false
+    @ObservationIgnored private var showingStatus = false
+    @ObservationIgnored private var invalidationObserver: NSObjectProtocol?
+    var isMetering: Bool { meteringTimer?.isValid == true }
     
     // MARK: - Initialization
     
@@ -172,6 +213,7 @@ final class AudioEngine {
     init(
         engine: AVAudioEngine = AVAudioEngine(),
         usesAudioSession: Bool = true,
+        bufferDefaults: UserDefaults? = nil,
         pluginLoadTimeout: TimeInterval = 10,
         pluginLoader: @escaping PluginLoader = { description, completion in
             AVAudioUnit.instantiate(with: description, options: [], completionHandler: completion)
@@ -179,8 +221,22 @@ final class AudioEngine {
     ) {
         self.engine = engine
         self.usesAudioSession = usesAudioSession
+        let defaults = bufferDefaults ?? (usesAudioSession ? UserDefaults.standard : nil)
+        self.bufferDefaults = defaults
+        self.inputBuffer = InputBuffer(rawValue: defaults?.integer(forKey: InputBuffer.preferenceKey) ?? 0) ?? .standard
         self.pluginLoadTimeout = pluginLoadTimeout
         self.pluginLoader = pluginLoader
+
+        // Extension invalidations also occur when hosting an AU offline. A
+        // notification can arrive on a Core Audio thread, or more than once.
+        invalidationObserver = NotificationCenter.default.addObserver(
+            forName: Notification.Name(kAudioComponentInstanceInvalidationNotification as String),
+            object: nil, queue: nil
+        ) { [weak self] notification in
+            DispatchQueue.main.async { [weak self] in
+                self?.handleUnitInvalidation(notification)
+            }
+        }
 
         if usesAudioSession {
             inputPermission = AVAudioApplication.shared.recordPermission
@@ -216,10 +272,9 @@ final class AudioEngine {
     }
     
     deinit {
-        // Note: Can't call stop() from deinit due to MainActor isolation
-        // Timer cleanup handled by ARC
+        if let invalidationObserver { NotificationCenter.default.removeObserver(invalidationObserver) }
     }
-    
+
     // MARK: - Audio Session Setup
     
     /// The first activation may wait on an interface. Keep the home screen
@@ -236,7 +291,7 @@ final class AudioEngine {
             let activated: Bool
             do {
                 activated = try await Task.detached(priority: .userInitiated) {
-                    try Self.configureSession(allowsInput: false)
+                    try Self.configureSession(allowsInput: false, buffer: .standard)
                     let session = AVAudioSession.sharedInstance()
                     #if compiler(>=6.4)
                     if #available(iOS 27, *) {
@@ -285,15 +340,32 @@ final class AudioEngine {
         isPreparedForPlay = true
     }
 
-    nonisolated private static func configureSession(allowsInput: Bool) throws {
+    func setInputBuffer(_ buffer: InputBuffer) {
+        guard canChangeInputSetup, buffer != inputBuffer else { return }
+        inputBuffer = buffer
+        bufferDefaults?.set(buffer.rawValue, forKey: InputBuffer.preferenceKey)
+        bufferRequestPending = true
+    }
+
+    nonisolated private static func configureSession(allowsInput: Bool, buffer: InputBuffer) throws {
         let session = AVAudioSession.sharedInstance()
         if allowsInput {
             try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
         } else {
             try session.setCategory(.playback, mode: .default, options: [])
         }
-        // The interface negotiates its own sample rate.
-        try session.setPreferredIOBufferDuration(0.010)
+        requestBuffer(buffer, allowsInput: allowsInput)
+    }
+
+    nonisolated private static func requestBuffer(_ buffer: InputBuffer, allowsInput: Bool) {
+        // A preference rejected by the route must never prevent activation.
+        // Show the negotiated format only after activating the session.
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setPreferredIOBufferDuration(buffer.duration(allowsInput: allowsInput))
+        } catch {
+            print("AudioEngine: Buffer request declined: \(error)")
+        }
     }
 
     private func setupAudioSession(allowsInput: Bool) {
@@ -304,7 +376,8 @@ final class AudioEngine {
         initialActivation = false
         let session = AVAudioSession.sharedInstance()
         do {
-            try Self.configureSession(allowsInput: allowsInput)
+            try Self.configureSession(allowsInput: allowsInput, buffer: inputBuffer)
+            bufferRequestPending = false
             try session.setActive(true, options: .notifyOthersOnDeactivation)
             audioInputEnabled = allowsInput
 
@@ -369,14 +442,17 @@ final class AudioEngine {
     func refreshAudioRouteInfo() {
         guard usesAudioSession else { return }
         let session = AVAudioSession.sharedInstance()
+        ioFormat = AudioIOFormat(sampleRate: session.sampleRate, bufferDuration: session.ioBufferDuration)
         let route = session.currentRoute
         silenceInputIfNeeded(inputs: route.inputs.map(\.portType), outputs: route.outputs.map(\.portType))
 
         let input = route.inputs.first
         let output = route.outputs.first
-        currentInputName = input?.portName ?? "No Input"
+        updateInputPort(input.map {
+            AudioRoutePort(id: $0.uid, name: $0.portName,
+                           channelCount: max($0.channels?.count ?? 0, Int(session.inputNumberOfChannels)))
+        })
         currentOutputName = output?.portName ?? "Main Output"
-        inputChannelCount = input?.channels?.count ?? (audioInputEnabled ? max(1, Int(session.inputNumberOfChannels)) : 0)
         outputChannelCount = output?.channels?.count ?? max(2, Int(session.outputNumberOfChannels))
 
         let inputs = session.availableInputs ?? []
@@ -395,6 +471,33 @@ final class AudioEngine {
             let name = index == 0 ? "MAIN \(first)/\(second)" : "OUT \(first)/\(second)"
             return AudioOutputPair(id: index, name: name, isAvailable: true)
         }
+    }
+
+    /// A port change need not change the sample rate or channel count.
+    /// Protect pinned inputs immediately, ahead of the graph reconciliation.
+    func updateInputPort(_ port: AudioRoutePort?) {
+        guard currentInput != port else { return }
+        // The output can stay live while iOS drops the input or falls back
+        // to a different microphone. Never arm the new source for the player.
+        if bloom.isEnabled && (currentInput?.id != port?.id || (port?.channelCount ?? 0) < 1) {
+            bloom.setEnabled(false)
+        }
+        currentInput = port
+        for strip in channelStrips where strip.kind == .audioInput && strip.inputJack != nil {
+            strip.checkInputPort(port)
+            if strip.jackUnavailable {
+                connectedInputPort = nil
+                if strip.id == bloom.scene?.inputID { bloom.setEnabled(false) }
+            }
+        }
+    }
+
+    /// Reject a stale picker after a replug, a restored session or a restart.
+    func selectInputJack(_ jack: AudioInputJack?, on strip: ChannelStrip) -> Bool {
+        guard canChangeInputSetup, channel(id: strip.id) === strip, strip.kind == .audioInput,
+              jack?.isAvailable(on: currentInput) != false else { return false }
+        strip.selectInputJack(jack)
+        return true
     }
 
     /// Instruments keep playing. Only live input goes silent, until the route is safe.
@@ -457,13 +560,7 @@ final class AudioEngine {
         }
         guard outputFormat != connectedOutputFormat else { return true }
 
-        // A tap keeps the format it was installed with, so it has to follow the connection
-        masterMixer.removeTap(onBus: 0)
         engine.connect(masterMixer, to: engine.outputNode, format: outputFormat)
-        // Enable metering on master mixer (smaller buffer for lower latency)
-        masterMixer.installTap(onBus: 0, bufferSize: 1024, format: nil) { [meter] buffer, _ in
-            meter.observe(buffer)
-        }
         connectKeepAliveSource(sampleRate: outputFormat.sampleRate)
         clock.setSampleRate(outputFormat.sampleRate)
         connectedOutputFormat = outputFormat
@@ -552,28 +649,30 @@ final class AudioEngine {
     /// channels that connected themselves cut each other off. Only call this while stopped:
     /// rewiring the input node during rendering can crash AVAudioEngine.
     private func rebuildInputFanOut() {
-        let mixers = channelStrips.compactMap(\.inputMixer)
-        guard inputPermission == .granted, !mixers.isEmpty else {
-            if connectedInputFormat != nil {
-                engine.disconnectNodeOutput(engine.inputNode)
-                connectedInputFormat = nil
-            }
-            return
+        let inputs = channelStrips.filter { $0.inputMixer != nil }
+        if connectedInputFormat != nil {
+            engine.disconnectNodeOutput(engine.inputNode)
+            connectedInputFormat = nil
+            connectedInputPort = nil
         }
+        guard inputPermission == .granted, !inputs.isEmpty else { return }
 
         let format = engine.inputNode.inputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0 else {
             print("AudioEngine: Input format not ready")
-            connectedInputFormat = nil
+            inputs.forEach { $0.checkInputPort(nil) }
             return
         }
-
-        engine.connect(
-            engine.inputNode,
-            to: mixers.map { AVAudioConnectionPoint(node: $0, bus: 0) },
-            fromBus: 0,
-            format: format
-        )
+        if !usesAudioSession {
+            updateInputPort(AudioRoutePort(id: "manual", name: "Test input", channelCount: Int(format.channelCount)))
+        }
+        let destinations = inputs.compactMap { $0.prepareInput(port: currentInput, format: format) }
+        if !destinations.isEmpty {
+            engine.connect(engine.inputNode, to: destinations.map { AVAudioConnectionPoint(node: $0, bus: 0) },
+                           fromBus: 0, format: format)
+            inputs.forEach { $0.finishInputConnection() }
+        }
+        connectedInputPort = currentInput
         connectedInputFormat = format
     }
 
@@ -591,6 +690,25 @@ final class AudioEngine {
     }
     
     // MARK: - Notifications
+
+    /// Match the live AU instance, never the component type or slot ID.
+    /// A duplicate notification for an earlier load must not take out its retry.
+    private func handleUnitInvalidation(_ notification: Notification) {
+        let instance = notification.object as? AUAudioUnit
+        let pointer = (notification.userInfo?["audioUnit"] as? NSValue)?.pointerValue
+        guard instance != nil || pointer != nil else { return }
+        for strip in channelStrips {
+            let units = [strip.instrument].compactMap { $0 } + strip.effects
+            guard let unit = units.first(where: {
+                if let instance { return $0.auAudioUnit === instance }
+                return UnsafeMutableRawPointer($0.audioUnit) == pointer
+            }) else { continue }
+            bloom.unitDisconnected(unit, in: strip.id)
+            strip.removeInvalidatedUnit(unit)
+            if isRunning && !engine.isRunning { scheduleReconcile(after: 0) }
+            return
+        }
+    }
 
     /// These arrive on Core Audio threads. Read what is needed there, then hop to the main
     /// queue. Never touch the engine from the posting thread, which can deadlock it.
@@ -677,6 +795,7 @@ final class AudioEngine {
         keepAliveSource = nil
         connectedOutputFormat = nil
         connectedInputFormat = nil
+        connectedInputPort = nil
         isInterrupted = false
 
         setupAudioSession(allowsInput: audioInputEnabled)
@@ -736,7 +855,9 @@ final class AudioEngine {
 
         let inputFormatChanged = inputPermission == .granted && channelStrips.contains { $0.kind == .audioInput }
             && engine.inputNode.inputFormat(forBus: 0) != connectedInputFormat
-        guard !engine.isRunning || !isRunning || inputFormatChanged
+        let jackRouteChanged = inputPermission == .granted && currentInput != connectedInputPort &&
+            channelStrips.contains { $0.kind == .audioInput && $0.inputJack != nil }
+        guard !engine.isRunning || !isRunning || inputFormatChanged || jackRouteChanged
                 || engine.hardwareOutputFormat != connectedOutputFormat else { return }
 
         pauseEngine()
@@ -805,6 +926,10 @@ final class AudioEngine {
 
     private func startGraph(activateSession: Bool) throws {
         if usesAudioSession {
+            if bufferRequestPending {
+                Self.requestBuffer(inputBuffer, allowsInput: audioInputEnabled)
+                bufferRequestPending = false
+            }
             if activateSession {
                 try AVAudioSession.sharedInstance().setActive(true, options: .notifyOthersOnDeactivation)
             }
@@ -878,6 +1003,7 @@ final class AudioEngine {
             self.onChannelMixerChanged?(channel)
         }
         channel.isInputSilenced = isFeedbackRoute
+        channel.setMetering(isMetering)
         channelStrips.append(channel)
         connectChannelToMaster(channel)
         if kind == .audioInput {
@@ -1032,43 +1158,49 @@ final class AudioEngine {
 
     // MARK: - Metering
 
-    private func startMetering() {
-        stopMetering()
-        // Consolidated timer for all metering (master + channels)
-        // 50ms interval for smooth channel meter animation
-        meteringTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self = self else { return }
+    /// Changing the visible controls must never stop the graph or touch its connections.
+    func setMeterVisibility(levels: Bool, status: Bool) {
+        showingStatus = status
+        guard showingLevels != levels else { return }
+        showingLevels = levels
+        updateLevelTimer()
+    }
 
-                // Update master level (with slower decay for 50ms interval)
-                let pending = self.meter.takeDecibels()
-                self.peakLevel = max(pending, self.peakLevel - 1.0)
-
-                // Update all channel strip meters
-                for channel in self.channelStrips {
-                    channel.updateMeterFromEngine()
-                }
-            }
-        }
-
-        // Separate slower timer for CPU load (expensive to compute)
-        cpuTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.bloom.reconcile(canArm: self.canArmBloom)
-                self.updateCPUUsage()
+    private func updateLevelTimer() {
+        meteringTimer?.invalidate()
+        meteringTimer = nil
+        // Discard peaks held while the mixer was hidden.
+        let enabled = isRunning && showingLevels
+        channelStrips.forEach { $0.setMetering(enabled) }
+        guard enabled else { return }
+        meteringTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else { timer.invalidate(); return }
+                for strip in self.channelStrips { strip.updateMeterFromEngine() }
             }
         }
     }
-    
+
+    private func startMetering() {
+        updateLevelTimer()
+        statusTimer?.invalidate()
+        // Bloom must follow its AU even with the screen off. Only the visible
+        // CPU readout needs to enumerate the process's threads.
+        statusTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else { timer.invalidate(); return }
+                self.bloom.reconcile(canArm: self.canArmBloom)
+                if self.showingStatus { self.updateCPUUsage() }
+            }
+        }
+    }
+
     private func stopMetering() {
         meteringTimer?.invalidate()
         meteringTimer = nil
-        cpuTimer?.invalidate()
-        cpuTimer = nil
-        _ = meter.takeDecibels()
-        peakLevel = SignalMeter.floor
-        channelStrips.forEach { $0.resetMeter() }
+        statusTimer?.invalidate()
+        statusTimer = nil
+        channelStrips.forEach { $0.setMetering(false) }
     }
 
     private func updateCPUUsage() {

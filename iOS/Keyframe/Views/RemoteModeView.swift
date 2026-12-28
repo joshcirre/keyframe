@@ -159,7 +159,7 @@ struct RemoteModeView: View {
             Image(systemName: icon).panelFont(.largeTitle).foregroundStyle(ThemeColors.stage.accentInk)
         }
         Text(title).panelFont(.title2.bold())
-        Text("Open Keyframe on the other device and join the same Wi-Fi network. On an iPad, choose Play to make it visible here.")
+        Text("Open Keyframe on the other device and join the same Wi-Fi network. On an iPhone or iPad, choose Play to make it visible here.")
             .panelFont(.body)
             .foregroundStyle(ThemeColors.stage.secondaryText)
             .fixedSize(horizontal: false, vertical: true)

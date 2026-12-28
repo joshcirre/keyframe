@@ -58,6 +58,25 @@ final class PersistenceTests: XCTestCase {
         XCTAssertNil(second.recoveryMessage)
     }
 
+    func testReorderKeepsThePlayingCueAndItsMixAcrossLaunches() {
+        let store = makeStore()
+        let guitar = ChannelConfiguration(kind: .audioInput, name: "Acoustic", volume: 0.74)
+        let songs = ["Intro", "Verse", "Chorus", "Ending"].enumerated().map {
+            PerformanceSong(name: $0.element, bpm: 86, order: $0.offset)
+        }
+        store.loadSession(Session(name: "Show", channels: [guitar], songs: songs, activeSongId: songs[0].id))
+        store.moveSong(from: 0, to: 1)
+        XCTAssertEqual(store.currentSession.activeSong?.name, "Intro")
+        XCTAssertEqual(store.currentSession.songs.map(\.name), ["Verse", "Intro", "Chorus", "Ending"])
+        store.moveSong(from: 3, to: 0)
+        store.flushPendingSave()
+        let restored = makeStore().currentSession
+        XCTAssertEqual(restored.songs.map(\.order), [0, 1, 2, 3])
+        XCTAssertEqual(restored.songs.map(\.name), ["Ending", "Verse", "Intro", "Chorus"])
+        XCTAssertEqual(restored.activeSongId, songs[0].id)
+        XCTAssertEqual(restored.channels, [guitar])
+    }
+
     func testDeletedSessionStaysDeleted() {
         let first = makeStore()
         store(named: "Delete", "Keep", in: first)

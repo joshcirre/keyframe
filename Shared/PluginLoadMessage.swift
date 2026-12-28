@@ -7,6 +7,7 @@ struct PluginLoadMessage: Equatable, Sendable {
     let status: Int?
 
     static let skipped = PluginLoadMessage(detail: "Skipped during startup.", status: nil)
+    static let disconnected = PluginLoadMessage(detail: "The plugin disconnected. Retry to reload its last saved sound.", status: nil)
 
     private init(detail: String, status: Int?) {
         self.detail = detail

@@ -50,21 +50,33 @@ struct ChannelDetailView: View {
                 EditorTabs(selection: $page, pages: pages) { $0.rawValue }
             }
             GeometryReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        switch page {
-                        case .sound: sound(wide: proxy.size.width >= 770)
-                        case .midi: midiSection
-                        case .mapping: ccMappingSection
+                ScrollViewReader { reader in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 16) {
+                            switch page {
+                            case .sound: sound(wide: proxy.size.width >= 770)
+                            case .midi: midiSection
+                            case .mapping: ccMappingSection
+                            }
+                        }
+                        .padding(proxy.size.width < 470 ? 12 : 20)
+                        .frame(maxWidth: page == .sound ? 1040 : 740)
+                        .frame(maxWidth: .infinity)
+                    }
+                    .id(page)
+                    .scrollDismissesKeyboard(.interactively)
+                    .scrollBounceBehavior(.basedOnSize)
+                    .onChange(of: channel.failedSlots.map(\.id)) { old, _ in
+                        // On a short display the closed AU sheet can leave
+                        // the explanation and Retry below the visible area.
+                        guard page == .sound, !editingName else { return }
+                        if let lost = channel.failedSlots.first(where: {
+                            !old.contains($0.id) && $0.status == .failed(.disconnected)
+                        }) {
+                            reader.scrollTo(lost.id, anchor: .center)
                         }
                     }
-                    .padding(proxy.size.width < 470 ? 12 : 20)
-                    .frame(maxWidth: page == .sound ? 1040 : 740)
-                    .frame(maxWidth: .infinity)
                 }
-                .id(page)
-                .scrollDismissesKeyboard(.interactively)
-                .scrollBounceBehavior(.basedOnSize)
             }
         }
         .foregroundStyle(ThemeColors.editor.ink)
@@ -81,6 +93,12 @@ struct ChannelDetailView: View {
         }
         .onChange(of: pages) { _, pages in
             if !pages.contains(page) { page = .sound }
+        }
+        .onChange(of: channel.loadedSlotIDs) { _, loaded in
+            if let request = waitingForEditor, !loaded.contains(request.plugin) { waitingForEditor = nil }
+            if let sheet = pluginPresentation, !loaded.contains(sheet.id) { pluginPresentation = nil }
+            if let target = effectControlTarget, !loaded.contains(target.id) { effectControlTarget = nil }
+            if !channel.isInstrumentLoaded { showingParameterPicker = false }
         }
         .sheet(isPresented: $showingInstrumentPicker) {
             PluginBrowserView(mode: .instrument, onSelect: loadInstrument)
@@ -282,6 +300,9 @@ struct ChannelDetailView: View {
                 audioEngine.setPreferredAudioInput(portUID: selectedID)
             }
         ), orderedOptions: audioInputOptions)
+        if audioEngine.inputChannelCount > 1 || config.inputJack != nil {
+            inputJackPicker
+        }
         Group {
             LabeledContent("Route", value: audioEngine.currentInputName)
             LabeledContent("Inputs", value: audioEngine.inputChannelCount > 0 ? "\(audioEngine.inputChannelCount)" : "None")
@@ -290,14 +311,42 @@ struct ChannelDetailView: View {
         .panelFont(.subheadline)
         .multilineTextAlignment(.trailing)
         if audioEngine.channelStrips.filter({ $0.kind == .audioInput }).count > 1 {
-            EditorHelp("All audio channels share this input. Changing it affects them together.")
+            EditorHelp("Audio channels share the interface. Each can use a different jack.")
         }
         if inputOffline {
             EditorHelp("The saved input is offline. Check the current route before playing.", color: ThemeColors.editor.accent)
         }
-        if let warning = audioEngine.liveInputWarning {
+        if let warning = audioEngine.liveInputWarning, warning != .jack || channel.jackUnavailable {
             EditorHelp(warning.detail, color: ThemeColors.editor.danger)
                 .accessibilityIdentifier("channel.inputWarning")
+        }
+    }
+
+    private var inputJackPicker: some View {
+        let port = audioEngine.currentInput
+        var options: [(key: AudioInputJack?, value: String)] = [(nil, "Full input")]
+        if let port, port.channelCount > 0 {
+            for number in 1...port.channelCount {
+                options.append((AudioInputJack(portID: port.id, number: number), "Input \(number) · Mono"))
+            }
+        }
+        if let jack = config.inputJack, !jack.isAvailable(on: port) {
+            options.append((jack, "Input \(jack.number) · Offline"))
+        }
+        return VStack(alignment: .leading, spacing: 6) {
+            TEPicker(label: "Input jack", selection: Binding(
+                get: { config.inputJack },
+                set: { jack in
+                    guard audioEngine.selectInputJack(jack, on: channel) else { return }
+                    config.inputJack = jack
+                }
+            ), orderedOptions: options)
+            .disabled(!audioEngine.canChangeInputSetup)
+            if audioEngine.canChangeInputSetup {
+                EditorHelp("Choose one jack to send it to both sides before effects. Full input keeps the interface mix.")
+            } else {
+                EditorHelp("Stop audio in Edit to choose one jack for mono guitar.")
+            }
         }
     }
 
@@ -465,7 +514,7 @@ struct ChannelDetailView: View {
             let present: (UIViewController?) -> Void = { controller in
                 guard waitingForEditor?.request == request else { return }
                 waitingForEditor = nil
-                guard instrument ? config.instrument?.id == plugin.id : channel.effectIndex(id: plugin.id) != nil else { return }
+                guard channel.loadedSlotIDs.contains(plugin.id) else { return }
                 if let controller {
                     pluginPresentation = PluginPresentation(id: plugin.id, title: displayName(plugin), controller: controller)
                 } else {
@@ -505,9 +554,13 @@ struct ChannelDetailView: View {
     @ViewBuilder
     private func pluginFailure(_ plugin: PluginConfiguration) -> some View {
         if let slot = channel.failedSlots.first(where: { $0.id == plugin.id }), case .failed(let issue) = slot.status {
-            let title = issue == .skipped ? "\(displayName(plugin)) was skipped during startup."
-                : "Couldn’t load \(displayName(plugin)). \(issue.detail)"
+            let title = switch issue {
+            case .skipped: "\(displayName(plugin)) was skipped during startup."
+            case .disconnected: "\(displayName(plugin)) disconnected. Retry to reload its last saved sound."
+            default: "Couldn’t load \(displayName(plugin)). \(issue.detail)"
+            }
             EditorHelp(title, color: ThemeColors.editor.danger)
+                .id(plugin.id)
             if plugin.presetData != nil {
                 EditorHelp("Your saved patch is still in this session.")
             }

@@ -26,6 +26,21 @@ final class SignalMeterTests: XCTestCase {
         XCTAssertEqual(meter.takeDecibels(), SignalMeter.floor)
     }
 
+    #if !os(macOS)
+    func testHiddenMeterSkipsBuffersAndResumesOnTheNextPeak() throws {
+        let meter = SignalMeter()
+        let audio = try buffer()
+        audio.floatChannelData![0][113] = 1
+        meter.setObserving(false)
+        meter.observe(audio)
+        XCTAssertEqual(meter.takeDecibels(), SignalMeter.floor)
+        meter.setObserving(true)
+        audio.floatChannelData![0][113] = 0.25
+        meter.observe(audio)
+        XCTAssertEqual(meter.takeDecibels(), -12.0412, accuracy: 0.001)
+    }
+    #endif
+
     func testLouderPeakWinsAcrossBuffersAndChannels() throws {
         let meter = SignalMeter()
         let audio = try buffer()

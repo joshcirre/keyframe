@@ -915,7 +915,7 @@ final class MIDIEngine {
                 startupFailure = .service(-304)
                 return
             }
-            if Walkthrough.keyboardProbe || ["settings", "controller", "thousand"].contains(Walkthrough.scenario) {
+            if Walkthrough.keyboardProbe || ["settings", "controller", "thousand", "duo-guitar"].contains(Walkthrough.scenario) {
                 connectedSources = [
                     MIDISourceInfo(endpoint: 1, name: "Stage keys", isConnected: true),
                     MIDISourceInfo(endpoint: 2, name: "Foot controller", isConnected: true)
